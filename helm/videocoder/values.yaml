@@ -1,0 +1,39 @@
+# ===========================================================================
+# values.yaml — valores por defecto del chart videocoder
+#
+# Despliegue normal (lo automatiza deploy.sh):
+#
+#   helm upgrade --install videocoder ./helm/videocoder \
+#     -n videocoder --create-namespace \
+#     -f helm/videocoder/values.yaml \
+#     --set-string image.tag=1
+#
+# Sitio estático: no hay base de datos, secretos ni volúmenes persistentes.
+# ===========================================================================
+
+replicaCount: 1
+
+image:
+  repository: gmr27/videocoder
+  tag: "1"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+app:
+  name: VC
+  host: videocoder.iguzman.com.mx
+  url: https://videocoder.iguzman.com.mx
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 16Mi
+  limits:
+    cpu: 100m
+    memory: 64Mi
+
+ingress:
+  className: public
+  clusterIssuer: letsencrypt-prod
+  tlsSecret: videocoder-cert

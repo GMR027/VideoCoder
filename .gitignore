@@ -1,0 +1,18 @@
+/target
+/apps/desktop/node_modules
+/apps/desktop/dist
+/apps/desktop/src-tauri/target
+/apps/desktop/src-tauri/gen
+*.log
+.DS_Store
+*.part.mp4
+/lab/audio/corpus/
+.env
+.env.local
+.env.*.local
+
+# Despliegue: el instalador se aloja en el clúster, no en GitHub
+.deploy-tag
+/landing/downloads/*.deb
+/landing/downloads/*.rpm
+/landing/downloads/*.AppImage

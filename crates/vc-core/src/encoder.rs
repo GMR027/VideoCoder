@@ -1,0 +1,458 @@
+use crate::error::{Error, Result};
+use crate::planner::EncodePlan;
+
+pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+
+    if let Some(start_sec) = plan.trim_start_sec
+        && start_sec > 0.0
+    {
+        args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+    }
+
+    args.extend(["-i".into(), plan.input.clone()]);
+
+    if let Some(watermark) = &plan.watermark {
+        args.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            "30".into(),
+            "-i".into(),
+            watermark.path.clone(),
+        ]);
+    }
+
+    let audio_input_index = plan.audio_input.as_ref().map(|path| {
+        let index = if plan.watermark.is_some() { 2 } else { 1 };
+        args.extend(["-i".into(), path.clone()]);
+        index
+    });
+
+    if let Some(trim_sec) = plan.trim_sec {
+        args.extend(["-t".into(), format!("{trim_sec:.3}")]);
+    }
+
+    let is_vaapi = plan.encoder.ends_with("_vaapi");
+    let mut filters = plan.filters.join(",");
+    let watermark_present = plan.watermark.is_some();
+
+    if is_vaapi {
+        let device = crate::hardware::vaapi_device().ok_or_else(|| {
+            Error::EncoderUnavailable("VA-API necesita /dev/dri/renderD*".to_string())
+        })?;
+        args.extend(["-vaapi_device".into(), device]);
+        if plan.filter_complex.is_none() && !watermark_present {
+            let hw_format = if plan.pix_fmt.contains("10") {
+                "p010"
+            } else {
+                "nv12"
+            };
+            if !filters.is_empty() {
+                filters.push(',');
+            }
+            filters.push_str(&format!("format={hw_format},hwupload"));
+        }
+    }
+
+    let mut graph = plan.filter_complex.clone();
+    let mut map_label = "[vout]".to_string();
+    if let Some(watermark) = &plan.watermark {
+        let wm_chain = watermark.filter_chain(1, "wm");
+        let x = watermark.overlay_x();
+        let y = watermark.overlay_y();
+        if let Some(existing) = graph.take() {
+            graph = Some(format!(
+                "{existing};{wm_chain};[vout][wm]overlay={x}:{y}:format=auto:shortest=1[vout_wm]"
+            ));
+        } else {
+            let base = if filters.is_empty() {
+                "null".to_string()
+            } else {
+                filters.clone()
+            };
+            graph = Some(format!(
+                "[0:v]{base}[base];{wm_chain};[base][wm]overlay={x}:{y}:format=auto:shortest=1[vout_wm]"
+            ));
+            filters.clear();
+        }
+        map_label = "[vout_wm]".to_string();
+    }
+
+    if let Some(graph) = &graph {
+        args.extend([
+            "-filter_complex".into(),
+            graph.clone(),
+            "-map".into(),
+            map_label,
+        ]);
+        if plan.audio.is_some() {
+            let audio_map = match audio_input_index {
+                Some(index) => format!("{index}:a:0"),
+                None => "0:a?".to_string(),
+            };
+            args.extend(["-map".into(), audio_map]);
+        }
+    } else if !filters.is_empty() {
+        args.extend(["-vf".into(), filters]);
+    }
+
+    if graph.is_none()
+        && let Some(index) = audio_input_index
+        && plan.audio.is_some()
+    {
+        args.extend([
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            format!("{index}:a:0"),
+        ]);
+    }
+
+    args.extend([
+        "-fps_mode".into(),
+        "cfr".into(),
+        "-r".into(),
+        plan.fps_arg.clone(),
+    ]);
+
+    let profile = if plan.codec == "hevc" && plan.pix_fmt.contains("10") {
+        "main10".to_string()
+    } else {
+        plan.profile.clone()
+    };
+
+    match plan.encoder.as_str() {
+        "libx264" => {
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "slow".into(),
+                "-crf".into(),
+                plan.crf.to_string(),
+                "-profile:v".into(),
+                profile,
+                "-level".into(),
+                plan.level.clone(),
+                "-pix_fmt".into(),
+                plan.pix_fmt.clone(),
+                "-g".into(),
+                plan.gop.to_string(),
+                "-keyint_min".into(),
+                plan.gop.to_string(),
+                "-sc_threshold".into(),
+                "0".into(),
+            ]);
+            push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
+        }
+        "libx265" => {
+            let mut params = format!(
+                "keyint={}:min-keyint={}:scenecut=0:open-gop=0",
+                plan.gop, plan.gop
+            );
+            if let Some(extra) = &plan.x265_params
+                && !extra.is_empty()
+            {
+                params.push(':');
+                params.push_str(extra);
+            }
+
+            args.extend([
+                "-c:v".into(),
+                "libx265".into(),
+                "-preset".into(),
+                "slow".into(),
+                "-crf".into(),
+                plan.crf.to_string(),
+                "-profile:v".into(),
+                profile,
+                "-pix_fmt".into(),
+                plan.pix_fmt.clone(),
+                "-x265-params".into(),
+                params,
+            ]);
+            push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
+        }
+        encoder if encoder.ends_with("_nvenc") => {
+            let cq = (plan.crf as i16 + 3).clamp(0, 51);
+            args.extend([
+                "-c:v".into(),
+                plan.encoder.clone(),
+                "-preset".into(),
+                "p6".into(),
+                "-tune".into(),
+                "hq".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                cq.to_string(),
+                "-b:v".into(),
+                "0".into(),
+                "-profile:v".into(),
+                profile,
+                "-level".into(),
+                plan.level.clone(),
+                "-g".into(),
+                plan.gop.to_string(),
+                "-pix_fmt".into(),
+                plan.pix_fmt.clone(),
+            ]);
+            push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
+        }
+        encoder if encoder.ends_with("_qsv") => {
+            args.extend([
+                "-c:v".into(),
+                plan.encoder.clone(),
+                "-preset".into(),
+                "veryslow".into(),
+            ]);
+            if let Some(maxrate) = plan.maxrate_kbps {
+                args.extend([
+                    "-b:v".into(),
+                    format!("{maxrate}k"),
+                    "-maxrate".into(),
+                    format!("{maxrate}k"),
+                ]);
+                if let Some(bufsize) = plan.bufsize_kbps {
+                    args.extend(["-bufsize".into(), format!("{bufsize}k")]);
+                }
+            } else {
+                let quality = (plan.crf as i16 + 3).clamp(0, 51);
+                args.extend(["-global_quality".into(), quality.to_string()]);
+            }
+            args.extend([
+                "-profile:v".into(),
+                profile,
+                "-g".into(),
+                plan.gop.to_string(),
+                "-pix_fmt".into(),
+                plan.pix_fmt.clone(),
+            ]);
+        }
+        encoder if encoder.ends_with("_vaapi") => {
+            args.extend([
+                "-c:v".into(),
+                plan.encoder.clone(),
+                "-profile:v".into(),
+                profile,
+                "-g".into(),
+                plan.gop.to_string(),
+            ]);
+            if plan.hdr {
+                args.extend(["-sei".into(), "hdr".into()]);
+            }
+            if let Some(maxrate) = plan.maxrate_kbps {
+                args.extend([
+                    "-rc_mode".into(),
+                    "VBR".into(),
+                    "-b:v".into(),
+                    format!("{maxrate}k"),
+                    "-maxrate".into(),
+                    format!("{maxrate}k"),
+                ]);
+                if let Some(bufsize) = plan.bufsize_kbps {
+                    args.extend(["-bufsize".into(), format!("{bufsize}k")]);
+                }
+            } else {
+                let qp = (plan.crf as i16 + 3).clamp(0, 51);
+                args.extend(["-qp".into(), qp.to_string()]);
+            }
+        }
+        encoder if encoder.ends_with("_amf") => {
+            args.extend([
+                "-c:v".into(),
+                plan.encoder.clone(),
+                "-quality".into(),
+                "quality".into(),
+                "-profile:v".into(),
+                profile,
+                "-g".into(),
+                plan.gop.to_string(),
+            ]);
+            if let Some(maxrate) = plan.maxrate_kbps {
+                args.extend([
+                    "-rc".into(),
+                    "vbr_peak".into(),
+                    "-b:v".into(),
+                    format!("{maxrate}k"),
+                    "-maxrate".into(),
+                    format!("{maxrate}k"),
+                ]);
+                if let Some(bufsize) = plan.bufsize_kbps {
+                    args.extend(["-bufsize".into(), format!("{bufsize}k")]);
+                }
+            } else {
+                let qp = (plan.crf as i16 + 3).clamp(0, 51);
+                args.extend([
+                    "-rc".into(),
+                    "cqp".into(),
+                    "-qp_i".into(),
+                    qp.to_string(),
+                    "-qp_p".into(),
+                    qp.to_string(),
+                ]);
+            }
+        }
+        other => {
+            return Err(Error::EncoderUnavailable(other.to_string()));
+        }
+    }
+
+    if plan.codec == "hevc" {
+        args.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+
+    if let Some(audio) = &plan.audio {
+        if let Some(filter) = plan.audio_filter.as_ref().filter(|value| !value.is_empty()) {
+            args.extend(["-af".into(), filter.clone()]);
+        }
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", audio.bitrate_kbps),
+            "-ar".into(),
+            audio.sample_rate.to_string(),
+            "-ac".into(),
+            audio.channels.to_string(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
+
+    args.extend(["-map_metadata".into(), "-1".into()]);
+
+    if plan.color_tags {
+        args.extend([
+            "-color_primaries".into(),
+            plan.color_primaries.clone(),
+            "-color_trc".into(),
+            plan.color_transfer.clone(),
+            "-colorspace".into(),
+            plan.colorspace.clone(),
+            "-color_range".into(),
+            plan.color_range.clone(),
+        ]);
+    }
+
+    if plan.faststart {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+
+    args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
+    args.push(plan.output.clone());
+
+    Ok(args)
+}
+
+fn push_rate(args: &mut Vec<String>, maxrate: Option<u32>, bufsize: Option<u32>) {
+    if let Some(maxrate) = maxrate {
+        args.extend(["-maxrate".into(), format!("{maxrate}k")]);
+    }
+    if let Some(bufsize) = bufsize {
+        args.extend(["-bufsize".into(), format!("{bufsize}k")]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::EncoderKind;
+    use crate::planner::{AudioPlan, EncodePlan};
+    use crate::watermark::{WatermarkOverlay, WatermarkPosition};
+
+    fn plan() -> EncodePlan {
+        EncodePlan {
+            input: "/tmp/origen.mp4".into(),
+            output: "/tmp/salida.mp4".into(),
+            preset_id: "youtube-1080p".into(),
+            preset_label: "YouTube 1080p".into(),
+            platform: "youtube".into(),
+            duration_sec: 10.0,
+            trim_sec: None,
+            trim_start_sec: None,
+            trim_end_sec: None,
+            trim_warning: None,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            fps_arg: "30".into(),
+            codec: "h264".into(),
+            profile: "high".into(),
+            level: "4.2".into(),
+            encoder: "libx264".into(),
+            encoder_kind: EncoderKind::Software,
+            crf: 18,
+            maxrate_kbps: None,
+            bufsize_kbps: None,
+            gop: 60,
+            pix_fmt: "yuv420p".into(),
+            filters: vec![],
+            filter_complex: None,
+            blur: false,
+            tonemap: false,
+            source_hdr: false,
+            hdr: false,
+            hdr_format: None,
+            color_primaries: "bt709".into(),
+            color_transfer: "bt709".into(),
+            colorspace: "bt709".into(),
+            color_range: "tv".into(),
+            color_tags: true,
+            x265_params: None,
+            audio: Some(AudioPlan {
+                bitrate_kbps: 192,
+                sample_rate: 48000,
+                channels: 2,
+            }),
+            audio_input: None,
+            audio_filter: None,
+            container: "mp4".into(),
+            faststart: true,
+            estimated_size_bytes: 0,
+            warnings: vec![],
+            watermark: None,
+        }
+    }
+
+    #[test]
+    fn audio_input_se_mapea_como_segundo_input() {
+        let mut plan = plan();
+        plan.audio_input = Some("/tmp/nivelado.wav".into());
+        plan.audio_filter = Some("volume=1.000dB,alimiter=limit=0.841:level=false".into());
+        let args = build_ffmpeg_args(&plan).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-i", "/tmp/nivelado.wav"])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "1:a:0"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-af", "volume=1.000dB,alimiter=limit=0.841:level=false"])
+        );
+    }
+
+    #[test]
+    fn audio_input_con_marca_de_agua_usa_el_tercer_input() {
+        let mut plan = plan();
+        plan.audio_input = Some("/tmp/nivelado.wav".into());
+        plan.audio_filter = Some("volume=1.000dB,alimiter=limit=0.841:level=false".into());
+        plan.watermark = Some(WatermarkOverlay {
+            path: "/tmp/logo.png".into(),
+            width: 100,
+            margin: 10,
+            opacity: 0.8,
+            position: WatermarkPosition::TopRight,
+        });
+        let args = build_ffmpeg_args(&plan).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-map", "2:a:0"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "[vout_wm]"]));
+    }
+}

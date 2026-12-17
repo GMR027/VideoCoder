@@ -1,0 +1,1051 @@
+<!DOCTYPE html>
+
+<html class="dark scroll-smooth" lang="es"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>VC — Suite local de video y audio para Linux</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Manrope:wght@600;700;800&amp;display=swap" rel="stylesheet"/>
+<meta content="VC es una suite local para Linux: prepara másters de subida para YouTube, Instagram, TikTok, Facebook y WhatsApp, edita en una timeline multipista y trabaja el audio en un estudio propio. Sin nube y sin suscripción." name="description"/>
+<meta content="#0a0e17" name="theme-color"/>
+<meta content="website" property="og:type"/>
+<meta content="VC — Suite local de video y audio para Linux" property="og:title"/>
+<meta content="Prepara másters de subida para todas tus redes, edita en multipista y pule el audio. Todo en tu equipo, sin nube." property="og:description"/>
+<meta content="es_ES" property="og:locale"/>
+<meta content="summary_large_image" name="twitter:card"/>
+<link href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%238b5cf6'/%3E%3Cpath d='M12 9.5v13l10-6.5z' fill='%23ffffff'/%3E%3C/svg%3E" rel="icon" type="image/svg+xml"/>
+<link href="./styles.css" rel="stylesheet"/>
+</head>
+<body class="bg-surface-container-lowest text-on-surface font-body-md antialiased selection:bg-primary-container selection:text-on-primary-fixed overflow-x-hidden">
+<!-- 1) STICKY NAV -->
+<header class="sticky top-0 w-full z-50 bg-surface/80 dark:bg-surface/80 backdrop-blur-md border-b border-outline-variant/40 dark:border-outline-variant/40">
+<div class="flex justify-between items-center max-w-7xl mx-auto px-6 py-4">
+<!-- Izquierda: Logo VC -->
+<a class="flex items-center gap-3 group" href="#">
+<div class="w-9 h-9 rounded-xl bg-gradient-to-br from-primary-container to-primary flex items-center justify-center shadow-lg shadow-primary-container/20 group-hover:scale-105 transition-transform duration-200">
+<svg aria-hidden="true" class="w-4 h-4 text-on-primary-fixed fill-current ml-0.5" viewbox="0 0 24 24">
+<path d="M8 5v14l11-7z"></path>
+</svg>
+</div>
+<div class="flex items-baseline gap-2.5">
+<span class="font-headline-md text-headline-md font-extrabold text-on-surface dark:text-on-surface tracking-tight">VC</span>
+<span class="hidden sm:inline-block font-label-sm text-label-sm text-on-surface-variant/80 border border-outline-variant/40 rounded-full px-2.5 py-0.5 bg-surface-container-low">Preparador de video</span>
+</div>
+</a>
+<!-- Centro: Enlaces -->
+<nav aria-label="Navegación principal" class="hidden md:flex items-center gap-7">
+<a class="font-body-md text-body-md text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface dark:hover:text-on-surface transition-colors duration-200" href="#funciones">Funciones</a>
+<a class="font-body-md text-body-md text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface dark:hover:text-on-surface transition-colors duration-200" href="#editor">Editor</a>
+<a class="font-body-md text-body-md text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface dark:hover:text-on-surface transition-colors duration-200" href="#estudio">Estudio</a>
+<a class="font-body-md text-body-md text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface dark:hover:text-on-surface transition-colors duration-200" href="#calidad">Calidad</a>
+<a class="font-body-md text-body-md text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface dark:hover:text-on-surface transition-colors duration-200" href="#instalacion">Instalación</a>
+<a class="font-body-md text-body-md text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface dark:hover:text-on-surface transition-colors duration-200" href="#faq">FAQ</a>
+</nav>
+<!-- Derecha: Píldora + CTA + Menú móvil -->
+<div class="flex items-center gap-3">
+<span class="hidden lg:inline-flex items-center px-3 py-1 rounded-full font-label-sm text-label-sm text-on-surface-variant bg-surface-container border border-outline-variant/40">
+          v0.1.0 · Linux
+        </span>
+<a class="hidden sm:inline-flex items-center gap-2 px-4 py-2 rounded-full bg-gradient-to-r from-primary-container to-primary text-on-primary-fixed font-label-sm text-label-sm hover:opacity-95 active:scale-95 transition-all duration-150 shadow-lg shadow-primary-container/20" href="https://videocoder.iguzman.com.mx/downloads/VC_0.1.0_amd64.deb" download="VC_0.1.0_amd64.deb">
+<svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewbox="0 0 24 24">
+<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+<polyline points="7 10 12 15 17 10"></polyline>
+<line x1="12" x2="12" y1="15" y2="3"></line>
+</svg>
+          Descargar .deb
+        </a>
+<button aria-expanded="false" aria-label="Abrir menú" class="md:hidden p-2 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container border border-outline-variant/40 transition-colors" id="mobile-menu-btn" type="button">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewbox="0 0 24 24">
+<line x1="4" x2="20" y1="7" y2="7"></line>
+<line x1="4" x2="20" y1="12" y2="12"></line>
+<line x1="4" x2="20" y1="17" y2="17"></line>
+</svg>
+</button>
+</div>
+</div>
+<!-- Menú móvil desplegable -->
+<div class="hidden md:hidden border-t border-outline-variant/40 bg-surface-container-low px-6 py-4 space-y-3" id="mobile-menu">
+<div class="flex flex-col space-y-2.5">
+<a class="mobile-nav-link font-body-md text-body-md text-on-surface-variant hover:text-on-surface py-1" href="#funciones">Funciones</a>
+<a class="mobile-nav-link font-body-md text-body-md text-on-surface-variant hover:text-on-surface py-1" href="#editor">Editor</a>
+<a class="mobile-nav-link font-body-md text-body-md text-on-surface-variant hover:text-on-surface py-1" href="#estudio">Estudio</a>
+<a class="mobile-nav-link font-body-md text-body-md text-on-surface-variant hover:text-on-surface py-1" href="#calidad">Calidad</a>
+<a class="mobile-nav-link font-body-md text-body-md text-on-surface-variant hover:text-on-surface py-1" href="#instalacion">Instalación</a>
+<a class="mobile-nav-link font-body-md text-body-md text-on-surface-variant hover:text-on-surface py-1" href="#faq">FAQ</a>
+</div>
+<div class="pt-3 border-t border-outline-variant/30 flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">v0.1.0 · Linux</span>
+<a class="mobile-nav-link inline-flex items-center gap-2 px-4 py-2 rounded-full bg-gradient-to-r from-primary-container to-primary text-on-primary-fixed font-label-sm text-label-sm" href="https://videocoder.iguzman.com.mx/downloads/VC_0.1.0_amd64.deb" download="VC_0.1.0_amd64.deb">
+          Descargar .deb
+        </a>
+</div>
+</div>
+</header>
+<main>
+<!-- 2) HERO -->
+<section class="relative pt-16 pb-20 lg:pt-24 lg:pb-28 overflow-hidden bg-grid-pattern">
+<!-- Brillos radiales suaves violeta/cian -->
+<div class="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-[900px] h-[500px] rounded-full bg-primary-container/15 blur-[120px]"></div>
+<div class="pointer-events-none absolute top-72 left-1/4 w-[420px] h-[320px] rounded-full bg-secondary/10 blur-[110px]"></div>
+<div class="relative max-w-[1200px] mx-auto px-6 text-center">
+<!-- Pill badge -->
+<div class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-surface-container border border-outline-variant/50 mb-8">
+<span class="w-2 h-2 rounded-full bg-tertiary animate-pulse"></span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">100 % local — tus archivos no salen de tu equipo</span>
+</div>
+<!-- H1 -->
+<h1 class="font-display-lg text-display-lg md:font-display-xl md:text-display-xl text-on-surface max-w-4xl mx-auto mb-6">
+          Tus videos, listos para cada red. <span class="bg-gradient-to-r from-primary to-primary-container bg-clip-text text-transparent">Sin perder calidad.</span>
+</h1>
+<!-- Subtítulo -->
+<p class="font-body-lg text-body-lg text-on-surface-variant max-w-2xl mx-auto mb-9">
+          VC prepara másters de subida para YouTube, Instagram, TikTok, Facebook y WhatsApp, los edita en una timeline multipista y pule el audio en un estudio propio. Todo en tu escritorio Linux, sin nube y sin suscripción.
+        </p>
+<!-- Botones -->
+<div class="flex flex-col sm:flex-row items-center justify-center gap-4 mb-10">
+<a class="w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-full bg-gradient-to-r from-primary-container to-primary text-on-primary-fixed font-label-sm text-label-sm hover:opacity-95 active:scale-95 transition-all duration-150 shadow-xl shadow-primary-container/25" href="https://videocoder.iguzman.com.mx/downloads/VC_0.1.0_amd64.deb" download="VC_0.1.0_amd64.deb">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewbox="0 0 24 24">
+<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+<polyline points="7 10 12 15 17 10"></polyline>
+<line x1="12" x2="12" y1="15" y2="3"></line>
+</svg>
+            Descargar para Linux
+          </a>
+<a class="w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-7 py-3.5 rounded-full bg-surface-container/60 border border-outline-variant/60 text-on-surface font-label-sm text-label-sm hover:bg-surface-container hover:border-outline transition-all duration-150" href="#funciones">
+            Ver funciones
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewbox="0 0 24 24">
+<line x1="12" x2="12" y1="5" y2="19"></line>
+<polyline points="19 12 12 19 5 12"></polyline>
+</svg>
+</a>
+</div>
+<!-- Fila de confianza -->
+<div class="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-on-surface-variant/80 font-body-md text-body-md mb-14">
+<span>FFmpeg nativo</span>
+<span class="text-outline-variant">·</span>
+<span>NVENC · QSV · VA-API · AMF</span>
+<span class="text-outline-variant">·</span>
+<span>.deb para Ubuntu/Debian</span>
+<span class="text-outline-variant">·</span>
+<span>Sin cuenta ni suscripción</span>
+</div>
+<!-- HERO APP MOCKUP -->
+<div class="relative max-w-[1120px] mx-auto text-left">
+<!-- Brillo detrás de la ventana -->
+<div class="pointer-events-none absolute -inset-4 bg-gradient-to-tr from-primary-container/20 via-transparent to-secondary/20 rounded-3xl blur-2xl"></div>
+<!-- Ventana principal -->
+<div class="relative rounded-2xl bg-surface-container-low border border-outline-variant/60 shadow-2xl overflow-hidden">
+<!-- Barra superior de ventana -->
+<div class="flex items-center justify-between px-4 py-3 bg-surface-container-lowest border-b border-outline-variant/40">
+<div class="flex items-center gap-2">
+<span class="w-3 h-3 rounded-full bg-error/80"></span>
+<span class="w-3 h-3 rounded-full bg-primary/60"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary/80"></span>
+<span class="ml-3 font-label-sm text-label-sm text-on-surface-variant">VC — Editor</span>
+</div>
+<!-- Pestañas -->
+<div class="hidden sm:flex items-center gap-1 bg-surface-container p-1 rounded-lg border border-outline-variant/40">
+<span class="px-3 py-1 rounded text-on-surface-variant font-label-sm text-label-sm">Preparador</span>
+<span class="px-3 py-1 rounded bg-primary-container/20 text-primary border border-primary/30 font-label-sm text-label-sm">Editor</span>
+<span class="px-3 py-1 rounded text-on-surface-variant font-label-sm text-label-sm">Estudio</span>
+<span class="px-3 py-1 rounded text-on-surface-variant font-label-sm text-label-sm">Lote</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="px-2.5 py-1 rounded-full bg-tertiary/15 text-tertiary font-label-sm text-label-sm">VA-API</span>
+</div>
+</div>
+<!-- Cuerpo del Editor: Biblioteca | Preview | Inspector -->
+<div class="grid grid-cols-1 lg:grid-cols-12 border-b border-outline-variant/40">
+<!-- Barra lateral de biblioteca -->
+<div class="hidden lg:block lg:col-span-3 p-4 border-r border-outline-variant/40 bg-surface-container-lowest/50 space-y-3">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">BIBLIOTECA</span>
+<span class="font-label-sm text-label-sm text-primary">4 clips</span>
+</div>
+<div class="space-y-2">
+<div class="p-2.5 rounded-lg bg-surface-container border border-primary/40 flex items-center gap-3">
+<div class="w-12 h-8 rounded bg-gradient-to-br from-primary-container/40 to-secondary/30 shrink-0"></div>
+<div class="min-w-0">
+<p class="font-body-md text-body-md text-on-surface truncate">cam_principal_4k.mov</p>
+<p class="font-label-sm text-label-sm text-on-surface-variant">04:18 · 60 fps</p>
+</div>
+</div>
+<div class="p-2.5 rounded-lg bg-surface-container-low border border-outline-variant/40 flex items-center gap-3">
+<div class="w-12 h-8 rounded bg-gradient-to-br from-secondary/30 to-surface-container-high shrink-0"></div>
+<div class="min-w-0">
+<p class="font-body-md text-body-md text-on-surface truncate">broll_escritorio.mp4</p>
+<p class="font-label-sm text-label-sm text-on-surface-variant">00:42 · 60 fps</p>
+</div>
+</div>
+<div class="p-2.5 rounded-lg bg-surface-container-low border border-outline-variant/40 flex items-center gap-3">
+<div class="w-12 h-8 rounded bg-surface-container-high flex items-center justify-center shrink-0">
+<svg class="w-4 h-4 text-secondary" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24">
+<path d="M9 18V5l12-2v13"></path>
+<circle cx="6" cy="18" r="3"></circle>
+<circle cx="18" cy="16" r="3"></circle>
+</svg>
+</div>
+<div class="min-w-0">
+<p class="font-body-md text-body-md text-on-surface truncate">voz_estudio.wav</p>
+<p class="font-label-sm text-label-sm text-secondary">−14.0 LUFS</p>
+</div>
+</div>
+</div>
+</div>
+<!-- Vista previa 16:9 -->
+<div class="lg:col-span-6 p-4 flex flex-col justify-between bg-surface-container-lowest">
+<div class="relative aspect-video rounded-xl overflow-hidden bg-gradient-to-br from-surface-container via-surface-container-lowest to-primary-container/20 border border-outline-variant/50 flex items-center justify-center">
+<!-- Guías de área segura -->
+<div class="absolute inset-4 border border-dashed border-on-surface-variant/20 rounded-lg pointer-events-none"></div>
+<!-- Texto de título de muestra -->
+<div class="text-center px-6 z-10">
+<span class="inline-block px-2.5 py-0.5 rounded bg-primary-container/30 text-primary font-label-sm text-label-sm mb-2">CAPÍTULO 02</span>
+<p class="font-headline-md text-headline-md text-on-surface">Flujo de trabajo local en Linux</p>
+</div>
+<!-- Recuadro PiP -->
+<div class="absolute bottom-3 right-3 w-28 aspect-video rounded-lg bg-surface-container-high border border-primary/60 shadow-lg flex items-center justify-center">
+<span class="font-label-sm text-label-sm text-on-surface-variant">PiP · V2</span>
+</div>
+<!-- Código de tiempo -->
+<div class="absolute top-3 left-3 px-2.5 py-1 rounded bg-surface-container-lowest/80 border border-outline-variant/40 font-mono text-xs text-on-surface">
+                    00:04:12:18
+                  </div>
+</div>
+<!-- Controles de transporte -->
+<div class="flex items-center justify-between pt-3 px-1">
+<div class="flex items-center gap-3 text-on-surface-variant">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20"></polygon><line x1="5" x2="5" y1="19" y2="5"></line></svg>
+<div class="w-7 h-7 rounded-full bg-primary-container text-on-primary-fixed flex items-center justify-center">
+<svg class="w-3.5 h-3.5 fill-current ml-0.5" viewbox="0 0 24 24"><path d="M8 5v14l11-7z"></path></svg>
+</div>
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4"></polygon><line x1="19" x2="19" y1="5" y2="19"></line></svg>
+</div>
+<span class="font-mono text-xs text-on-surface-variant">1920×1080 · 60 fps · Rec.709</span>
+</div>
+</div>
+<!-- Panel Inspector -->
+<div class="hidden lg:block lg:col-span-3 p-4 border-l border-outline-variant/40 bg-surface-container-lowest/50 space-y-4">
+<div class="flex items-center gap-2 border-b border-outline-variant/40 pb-2">
+<span class="font-label-sm text-label-sm text-primary">Transformar</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">Color</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">Audio</span>
+</div>
+<div class="space-y-3">
+<div>
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant mb-1">
+<span>Escala</span><span class="text-on-surface">100 %</span>
+</div>
+<div class="h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+<div class="h-full w-3/4 bg-primary-container rounded-full"></div>
+</div>
+</div>
+<div>
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant mb-1">
+<span>Opacidad</span><span class="text-on-surface">95 %</span>
+</div>
+<div class="h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+<div class="h-full w-11/12 bg-primary rounded-full"></div>
+</div>
+</div>
+<div>
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant mb-1">
+<span>Volumen pista</span><span class="text-secondary">−1.5 dB</span>
+</div>
+<div class="h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+<div class="h-full w-4/5 bg-secondary rounded-full"></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Timeline multipista inferior -->
+<div class="p-4 bg-surface-container-low space-y-2 relative">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-3">
+<span class="font-label-sm text-label-sm text-on-surface-variant">TIMELINE</span>
+<span class="font-mono text-xs text-on-surface-variant">00:00 — 04:30</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant">Zoom</span>
+<div class="w-20 h-1.5 rounded-full bg-surface-container-high">
+<div class="w-1/2 h-full bg-on-surface-variant rounded-full"></div>
+</div>
+</div>
+</div>
+<!-- Pista V2 -->
+<div class="flex items-center gap-3">
+<span class="w-8 font-label-sm text-label-sm text-on-surface-variant">V2</span>
+<div class="flex-1 h-8 rounded bg-surface-container-lowest border border-outline-variant/30 relative flex items-center px-2">
+<div class="ml-24 w-36 h-6 rounded bg-primary-container/30 border border-primary/50 flex items-center px-2">
+<span class="font-label-sm text-label-sm text-primary truncate">Título + PiP</span>
+</div>
+</div>
+</div>
+<!-- Pista V1 -->
+<div class="flex items-center gap-3">
+<span class="w-8 font-label-sm text-label-sm text-on-surface-variant">V1</span>
+<div class="flex-1 h-9 rounded bg-surface-container-lowest border border-outline-variant/30 relative flex items-center gap-1 px-1">
+<div class="w-2/5 h-7 rounded bg-surface-container-high border border-outline-variant/50 flex items-center px-2">
+<span class="font-label-sm text-label-sm text-on-surface truncate">cam_principal_4k.mov</span>
+</div>
+<div class="w-1/4 h-7 rounded bg-surface-container-high border border-outline-variant/50 flex items-center px-2">
+<span class="font-label-sm text-label-sm text-on-surface truncate">broll_escritorio</span>
+</div>
+<div class="w-1/4 h-7 rounded bg-surface-container-high border border-outline-variant/50 flex items-center px-2">
+<span class="font-label-sm text-label-sm text-on-surface truncate">cierre.mov</span>
+</div>
+</div>
+</div>
+<!-- Pista A1 (Violeta) -->
+<div class="flex items-center gap-3">
+<span class="w-8 font-label-sm text-label-sm text-primary">A1</span>
+<div class="flex-1 h-8 rounded bg-surface-container-lowest border border-outline-variant/30 flex items-center gap-1 px-2 overflow-hidden">
+<div class="flex items-end gap-0.5 h-5 w-full">
+<span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-primary/70 h-1 rounded-sm"></span>
+</div>
+</div>
+</div>
+<!-- Pista A2 (Cian) -->
+<div class="flex items-center gap-3">
+<span class="w-8 font-label-sm text-label-sm text-secondary">A2</span>
+<div class="flex-1 h-8 rounded bg-surface-container-lowest border border-outline-variant/30 flex items-center gap-1 px-2 overflow-hidden">
+<div class="flex items-end gap-0.5 h-5 w-full">
+<span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-3 rounded-sm"></span><span class="flex-1 min-w-[2px] bg-secondary/70 h-2 rounded-sm"></span>
+</div>
+</div>
+</div>
+<!-- Cabezal de reproducción -->
+<div class="pointer-events-none absolute top-10 bottom-3 left-[42%] w-0.5 bg-primary shadow-sm shadow-primary">
+<div class="w-2.5 h-2.5 -ml-1 -mt-1 bg-primary rotate-45"></div>
+</div>
+</div>
+</div>
+<!-- Tarjetas flotantes tipo vidrio en las esquinas -->
+<div class="hidden md:flex items-center gap-3 absolute -top-5 -right-4 px-4 py-2.5 rounded-xl bg-surface-container/90 backdrop-blur-md border border-tertiary/40 shadow-xl">
+<div class="w-8 h-8 rounded-full border-2 border-tertiary flex items-center justify-center font-label-sm text-label-sm text-tertiary">96</div>
+<div>
+<p class="font-label-sm text-label-sm text-tertiary">VMAF 96 — Excelente</p>
+<p class="font-body-md text-xs text-on-surface-variant">Calidad perceptual intacta</p>
+</div>
+</div>
+<div class="hidden md:block absolute -bottom-5 -left-4 px-4 py-2.5 rounded-xl bg-surface-container/90 backdrop-blur-md border border-outline-variant/60 shadow-xl">
+<p class="font-label-sm text-label-sm text-on-surface mb-1.5">Exportación 4K · VA-API · 148 fps</p>
+<div class="w-44 h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+<div class="w-4/5 h-full bg-gradient-to-r from-primary-container to-primary rounded-full"></div>
+</div>
+</div>
+<div class="hidden md:flex items-center gap-3 absolute -bottom-5 -right-4 px-4 py-2.5 rounded-xl bg-surface-container/90 backdrop-blur-md border border-secondary/40 shadow-xl">
+<div>
+<p class="font-label-sm text-label-sm text-secondary">Audio · −14 LUFS</p>
+<p class="font-body-md text-xs text-on-surface-variant">Limitador de pico activo</p>
+</div>
+<div class="flex items-end gap-1 h-5">
+<span class="w-1 h-3 bg-secondary rounded-sm"></span>
+<span class="w-1 h-5 bg-secondary rounded-sm"></span>
+<span class="w-1 h-4 bg-tertiary rounded-sm"></span>
+<span class="w-1 h-2 bg-secondary rounded-sm"></span>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 3) STATS STRIP -->
+<section class="border-y border-outline-variant/40 bg-surface-container-lowest">
+<div class="max-w-[1200px] mx-auto px-6 py-10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-outline-variant/40">
+<div class="py-4 sm:py-0 sm:pr-6">
+<p class="font-headline-md text-2xl leading-tight font-bold text-on-surface">5 redes sociales</p>
+<p class="font-body-md text-body-md text-on-surface-variant mt-1">YouTube, Instagram, TikTok, Facebook y WhatsApp</p>
+</div>
+<div class="py-4 sm:py-0 sm:px-6">
+<p class="font-headline-md text-2xl leading-tight font-bold text-on-surface">3 herramientas</p>
+<p class="font-body-md text-body-md text-on-surface-variant mt-1">Preparador · Editor · Estudio</p>
+</div>
+<div class="py-4 sm:py-0 sm:px-6">
+<p class="font-headline-md text-2xl leading-tight font-bold text-on-surface">Sin nube</p>
+<p class="font-body-md text-body-md text-on-surface-variant mt-1">Todo se procesa en tu equipo</p>
+</div>
+<div class="py-4 sm:py-0 sm:pl-6">
+<p class="font-headline-md text-2xl leading-tight font-bold text-on-surface">Audio multipista</p>
+<p class="font-body-md text-body-md text-on-surface-variant mt-1">Volumen, fundidos y nivelación de voz</p>
+</div>
+</div>
+</section>
+<!-- 4) SECCIÓN "Funciones" -->
+<section class="py-24 max-w-[1200px] mx-auto px-6" id="funciones">
+<div class="text-center max-w-2xl mx-auto mb-16">
+<h2 class="font-display-lg text-display-lg text-on-surface mb-4">Tres herramientas, un solo flujo de trabajo</h2>
+<p class="font-body-lg text-body-lg text-on-surface-variant">Del archivo original al máster final sin cambiar de aplicación.</p>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+<!-- Tarjeta A: Preparador para redes -->
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 flex flex-col justify-between hover:border-primary/50 transition-colors duration-200">
+<div>
+<div class="w-11 h-11 rounded-xl bg-primary-container/15 border border-primary/30 flex items-center justify-center text-primary mb-5">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewbox="0 0 24 24">
+<rect height="14" rx="2" width="20" x="2" y="3"></rect>
+<line x1="8" x2="16" y1="21" y2="21"></line>
+<line x1="12" x2="12" y1="17" y2="21"></line>
+</svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface mb-2">Preparador para redes</h3>
+<p class="font-body-md text-body-md text-on-surface-variant mb-5">
+              Genera el máster exacto que espera cada plataforma: resolución, fps, color y bitrate. Un archivo, todos los destinos o varios archivos en lote.
+            </p>
+<ul class="space-y-2.5 mb-6 font-body-md text-body-md text-on-surface-variant">
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Presets YouTube 1080p/4K y Shorts, Instagram, TikTok, Facebook y WhatsApp (máx. 90 s)</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Encuadre horizontal 16:9 o vertical 9:16 con fondo difuminado, recorte o barras</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>HDR10/HLG pass-through para YouTube</span>
+</li>
+</ul>
+</div>
+<!-- Mini mockup: cola con chips -->
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/40 p-3.5 space-y-2.5">
+<div class="flex items-center justify-between text-xs">
+<span class="px-2 py-0.5 rounded bg-primary-container/20 text-primary font-label-sm text-label-sm">YouTube 4K</span>
+<span class="text-tertiary font-mono">100 %</span>
+</div>
+<div class="h-1.5 rounded-full bg-surface-container-high"><div class="h-full w-full bg-tertiary rounded-full"></div></div>
+<div class="flex items-center justify-between text-xs pt-1">
+<span class="px-2 py-0.5 rounded bg-secondary/15 text-secondary font-label-sm text-label-sm">TikTok 9:16</span>
+<span class="text-on-surface-variant font-mono">72 %</span>
+</div>
+<div class="h-1.5 rounded-full bg-surface-container-high"><div class="h-full w-3/4 bg-primary-container rounded-full"></div></div>
+</div>
+</div>
+<!-- Tarjeta B: Editor multipista -->
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 flex flex-col justify-between hover:border-primary/50 transition-colors duration-200">
+<div>
+<div class="w-11 h-11 rounded-xl bg-primary-container/15 border border-primary/30 flex items-center justify-center text-primary mb-5">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewbox="0 0 24 24">
+<line x1="4" x2="20" y1="6" y2="6"></line>
+<line x1="4" x2="20" y1="12" y2="12"></line>
+<line x1="4" x2="20" y1="18" y2="18"></line>
+<circle cx="9" cy="6" fill="currentColor" r="2"></circle>
+<circle cx="15" cy="12" fill="currentColor" r="2"></circle>
+<circle cx="11" cy="18" fill="currentColor" r="2"></circle>
+</svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface mb-2">Editor multipista</h3>
+<p class="font-body-md text-body-md text-on-surface-variant mb-5">
+              Un editor no destructivo con timeline, capas y vista previa compuesta en tiempo real.
+            </p>
+<ul class="space-y-2.5 mb-6 font-body-md text-body-md text-on-surface-variant">
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Pistas de video V1/V2…, PiP arrastrable, transiciones y títulos</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Retiming 0.25×–4×, keyframes, auto-reframe y color con LUT .cube</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Exportación MP4/MKV/WebM en H.264, H.265/HEVC y VP9 con AAC/Opus/FLAC</span>
+</li>
+</ul>
+</div>
+<!-- Mini mockup: clips apilados -->
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/40 p-3.5 space-y-2">
+<div class="h-6 rounded bg-primary-container/25 border border-primary/40 w-2/3 ml-8 flex items-center px-2">
+<span class="font-label-sm text-label-sm text-primary">V2 · Título</span>
+</div>
+<div class="flex gap-1.5">
+<div class="h-7 rounded bg-surface-container-high border border-outline-variant/50 w-1/2 flex items-center px-2">
+<span class="font-label-sm text-label-sm text-on-surface">V1 · Clip A</span>
+</div>
+<div class="h-7 rounded bg-surface-container-high border border-outline-variant/50 w-1/2 flex items-center px-2">
+<span class="font-label-sm text-label-sm text-on-surface">V1 · Clip B</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Tarjeta C: Estudio de audio -->
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 flex flex-col justify-between hover:border-secondary/50 transition-colors duration-200">
+<div>
+<div class="w-11 h-11 rounded-xl bg-secondary/15 border border-secondary/30 flex items-center justify-center text-secondary mb-5">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewbox="0 0 24 24">
+<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+<path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+<line x1="12" x2="12" y1="19" y2="22"></line>
+</svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface mb-2">Estudio de audio</h3>
+<p class="font-body-md text-body-md text-on-surface-variant mb-5">
+              Una sección dedicada para esculpir el sonido con precisión de estudio.
+            </p>
+<ul class="space-y-2.5 mb-6 font-body-md text-body-md text-on-surface-variant">
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Multipista real con volumen, silencio y solo por pista</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Forma de onda clara, zoom y paneo, fundidos, recorte con vista previa y nivelación de voz</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Envío al Editor como pista combinada o pistas separadas</span>
+</li>
+</ul>
+</div>
+<!-- Mini mockup: waveform cian/violeta -->
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/40 p-3.5 space-y-2">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm">M</span>
+<span class="px-1.5 py-0.5 rounded bg-secondary/20 text-secondary font-label-sm text-label-sm">S</span>
+<span class="font-label-sm text-label-sm text-on-surface ml-1">Voz</span>
+</div>
+<span class="font-mono text-xs text-secondary">−14 LUFS</span>
+</div>
+<div class="flex items-end gap-1 h-7 pt-1">
+<span class="flex-1 bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 bg-secondary/70 h-5 rounded-sm"></span><span class="flex-1 bg-secondary/70 h-6 rounded-sm"></span><span class="flex-1 bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 bg-primary/70 h-5 rounded-sm"></span><span class="flex-1 bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 bg-secondary/70 h-6 rounded-sm"></span><span class="flex-1 bg-secondary/70 h-4 rounded-sm"></span><span class="flex-1 bg-secondary/70 h-2 rounded-sm"></span><span class="flex-1 bg-primary/70 h-5 rounded-sm"></span>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 5) SHOWCASE — "Editor" -->
+<section class="py-24 border-t border-outline-variant/30 bg-surface-container-lowest/40" id="editor">
+<div class="max-w-[1200px] mx-auto px-6 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+<!-- Texto izquierda -->
+<div class="lg:col-span-5 space-y-6">
+<span class="inline-block font-label-sm text-label-sm text-primary">EDITOR MULTIPISTA</span>
+<h2 class="font-display-lg text-display-lg text-on-surface">Corta, compón y exporta sin salir de VC.</h2>
+<p class="font-body-lg text-body-lg text-on-surface-variant">
+            Envía cualquier clip al Editor tras prepararlo y trabaja sobre una timeline no destructiva con capas de video, títulos, retiming, auto-reframe, corrección de color, stickers y exportación acelerada por hardware.
+          </p>
+<div class="flex flex-wrap gap-2 pt-2">
+<span class="px-3 py-1.5 rounded-full bg-surface-container border border-outline-variant/50 font-label-sm text-label-sm text-on-surface">Transiciones</span>
+<span class="px-3 py-1.5 rounded-full bg-surface-container border border-outline-variant/50 font-label-sm text-label-sm text-on-surface">Títulos y lower thirds</span>
+<span class="px-3 py-1.5 rounded-full bg-surface-container border border-outline-variant/50 font-label-sm text-label-sm text-on-surface">Ken Burns</span>
+<span class="px-3 py-1.5 rounded-full bg-surface-container border border-outline-variant/50 font-label-sm text-label-sm text-on-surface">LUT .cube</span>
+<span class="px-3 py-1.5 rounded-full bg-surface-container border border-outline-variant/50 font-label-sm text-label-sm text-on-surface">Chroma key</span>
+<span class="px-3 py-1.5 rounded-full bg-surface-container border border-outline-variant/50 font-label-sm text-label-sm text-on-surface">Audio con ducking</span>
+</div>
+</div>
+<!-- Mockup derecha -->
+<div class="lg:col-span-7">
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/60 p-4 shadow-2xl space-y-4">
+<div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+<div class="sm:col-span-2 aspect-video rounded-xl bg-gradient-to-br from-surface-container-lowest to-primary-container/20 border border-outline-variant/50 flex items-center justify-center relative">
+<span class="font-headline-md text-headline-md text-on-surface">Vista previa 16:9</span>
+<span class="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-surface-container/80 font-mono text-xs text-primary">LUT: Cine_Dark.cube</span>
+</div>
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/40 p-3 space-y-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant">CAPAS</span>
+<div class="p-2 rounded bg-primary-container/20 border border-primary/40 font-label-sm text-label-sm text-primary">Lower Third</div>
+<div class="p-2 rounded bg-surface-container font-label-sm text-label-sm text-on-surface">PiP Cámara</div>
+<div class="p-2 rounded bg-surface-container font-label-sm text-label-sm text-on-surface-variant">Fondo 4K</div>
+</div>
+</div>
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/40 p-3 space-y-2">
+<div class="h-6 rounded bg-primary-container/25 border border-primary/40 w-1/2 ml-16"></div>
+<div class="h-7 rounded bg-surface-container-high border border-outline-variant/50 w-full"></div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 6) SHOWCASE — "Estudio de audio" -->
+<section class="py-24 border-t border-outline-variant/30" id="estudio">
+<div class="max-w-[1200px] mx-auto px-6 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+<!-- Mockup izquierda -->
+<div class="lg:col-span-7 order-2 lg:order-1">
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/60 p-5 shadow-2xl space-y-4">
+<div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-outline-variant/40 pb-3">
+<span class="font-label-sm text-label-sm text-secondary">ESTUDIO DE AUDIO · 48 kHz</span>
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded bg-surface-container font-label-sm text-label-sm text-on-surface-variant">Zoom 2×</span>
+<span class="px-2 py-0.5 rounded bg-secondary/15 text-secondary font-label-sm text-label-sm">−14 LUFS</span>
+</div>
+</div>
+<!-- 3 Pistas -->
+<div class="space-y-2.5">
+<!-- Pista Voz -->
+<div class="p-3 rounded-xl bg-surface-container-lowest border border-outline-variant/40 flex items-center gap-4">
+<div class="w-24 shrink-0">
+<p class="font-label-sm text-label-sm text-on-surface mb-1">Voz</p>
+<div class="flex gap-1">
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">M</span>
+<span class="px-1.5 py-0.5 rounded bg-secondary/20 text-secondary font-label-sm text-label-sm">S</span>
+</div>
+</div>
+<div class="flex-1 flex items-end gap-1 h-8">
+<span class="flex-1 bg-secondary h-3 rounded-sm"></span><span class="flex-1 bg-secondary h-7 rounded-sm"></span><span class="flex-1 bg-secondary h-5 rounded-sm"></span><span class="flex-1 bg-secondary h-8 rounded-sm"></span><span class="flex-1 bg-secondary h-4 rounded-sm"></span><span class="flex-1 bg-secondary h-6 rounded-sm"></span><span class="flex-1 bg-secondary h-3 rounded-sm"></span><span class="flex-1 bg-secondary h-7 rounded-sm"></span>
+</div>
+</div>
+<!-- Pista Música -->
+<div class="p-3 rounded-xl bg-surface-container-lowest border border-outline-variant/40 flex items-center gap-4">
+<div class="w-24 shrink-0">
+<p class="font-label-sm text-label-sm text-on-surface mb-1">Música</p>
+<div class="flex gap-1">
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">M</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">S</span>
+</div>
+</div>
+<div class="flex-1 flex items-end gap-1 h-8">
+<span class="flex-1 bg-primary/70 h-2 rounded-sm"></span><span class="flex-1 bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 bg-primary/70 h-5 rounded-sm"></span><span class="flex-1 bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 bg-primary/70 h-3 rounded-sm"></span><span class="flex-1 bg-primary/70 h-4 rounded-sm"></span><span class="flex-1 bg-primary/70 h-2 rounded-sm"></span>
+</div>
+</div>
+<!-- Pista Ambiente -->
+<div class="p-3 rounded-xl bg-surface-container-lowest border border-outline-variant/40 flex items-center gap-4">
+<div class="w-24 shrink-0">
+<p class="font-label-sm text-label-sm text-on-surface mb-1">Ambiente</p>
+<div class="flex gap-1">
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">M</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">S</span>
+</div>
+</div>
+<div class="flex-1 flex items-end gap-1 h-8">
+<span class="flex-1 bg-tertiary/60 h-2 rounded-sm"></span><span class="flex-1 bg-tertiary/60 h-2 rounded-sm"></span><span class="flex-1 bg-tertiary/60 h-3 rounded-sm"></span><span class="flex-1 bg-tertiary/60 h-2 rounded-sm"></span><span class="flex-1 bg-tertiary/60 h-3 rounded-sm"></span><span class="flex-1 bg-tertiary/60 h-2 rounded-sm"></span><span class="flex-1 bg-tertiary/60 h-2 rounded-sm"></span><span class="flex-1 bg-tertiary/60 h-3 rounded-sm"></span>
+</div>
+</div>
+</div>
+<!-- Envío al Editor -->
+<div class="pt-2 flex flex-wrap items-center justify-between gap-3">
+<div class="flex flex-wrap gap-2">
+<span class="px-3 py-1.5 rounded-full bg-secondary/15 border border-secondary/40 text-secondary font-label-sm text-label-sm">→ Pista combinada</span>
+<span class="px-3 py-1.5 rounded-full bg-primary-container/20 border border-primary/40 text-primary font-label-sm text-label-sm">→ Pistas separadas</span>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface-variant">Destino: Editor</span>
+</div>
+</div>
+</div>
+<!-- Texto derecha -->
+<div class="lg:col-span-5 order-1 lg:order-2 space-y-6">
+<span class="inline-block font-label-sm text-label-sm text-secondary">ESTUDIO DE AUDIO</span>
+<h2 class="font-display-lg text-display-lg text-on-surface">Audio de nivel profesional, dentro del mismo proyecto.</h2>
+<p class="font-body-lg text-body-lg text-on-surface-variant">
+            Importa audio o el audio de tus videos, trabaja en pistas independientes y envía el resultado al Editor con un clic.
+          </p>
+<ul class="space-y-3 font-body-md text-body-md text-on-surface-variant">
+<li class="flex items-start gap-3">
+<svg class="w-5 h-5 text-secondary shrink-0 mt-0.5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Forma de onda en barras con zonas de alta y baja claridad</span>
+</li>
+<li class="flex items-start gap-3">
+<svg class="w-5 h-5 text-secondary shrink-0 mt-0.5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Fundidos, recorte con vista previa, volumen y velocidad</span>
+</li>
+<li class="flex items-start gap-3">
+<svg class="w-5 h-5 text-secondary shrink-0 mt-0.5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Nivelación de voz con presets y análisis automático</span>
+</li>
+<li class="flex items-start gap-3">
+<svg class="w-5 h-5 text-secondary shrink-0 mt-0.5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Envío al Editor: pista combinada o pistas separadas alineadas</span>
+</li>
+</ul>
+</div>
+</div>
+</section>
+<!-- 7) QUALITY SECTION -->
+<section class="py-24 border-t border-outline-variant/30 bg-surface-container-lowest relative overflow-hidden" id="calidad">
+<div class="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-[700px] h-[300px] bg-secondary/10 blur-[120px] rounded-full"></div>
+<div class="relative max-w-[1200px] mx-auto px-6">
+<div class="text-center max-w-2xl mx-auto mb-16">
+<h2 class="font-display-lg text-display-lg text-on-surface">La calidad no se negocia</h2>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 space-y-3">
+<div class="w-10 h-10 rounded-lg bg-tertiary/15 text-tertiary flex items-center justify-center">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface">VMAF integrado</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">Puntuación 0–100 con botón Calcular VMAF para verificar cada exportación. 95–100 indica calidad excelente.</p>
+</div>
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 space-y-3">
+<div class="w-10 h-10 rounded-lg bg-primary-container/15 text-primary flex items-center justify-center">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><rect height="16" rx="2" width="16" x="4" y="4"></rect><rect height="6" width="6" x="9" y="9"></rect></svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface">Codificación por hardware</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">NVENC, QSV, AMF y VA-API con fallback automático a software cuando no hay GPU compatible.</p>
+</div>
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 space-y-3">
+<div class="w-10 h-10 rounded-lg bg-primary-container/15 text-primary flex items-center justify-center">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><circle cx="12" cy="12" r="5"></circle><line x1="12" x2="12" y1="1" y2="3"></line><line x1="12" x2="12" y1="21" y2="23"></line><line x1="4.22" x2="5.64" y1="4.22" y2="5.64"></line><line x1="18.36" x2="19.78" y1="18.36" y2="19.78"></line></svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface">HDR pass-through</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">HDR10/HLG para YouTube con tonemapping HDR→SDR configurable para redes estándar.</p>
+</div>
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 space-y-3">
+<div class="w-10 h-10 rounded-lg bg-secondary/15 text-secondary flex items-center justify-center">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface">Nivelación de voz</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">Presets Suave, Equilibrado, Fuerte, Música/ambiente y Automático, target −14 LUFS con limitador de pico.</p>
+</div>
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 space-y-3">
+<div class="w-10 h-10 rounded-lg bg-primary-container/15 text-primary flex items-center justify-center">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface">Formatos profesionales</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">MP4, MKV, WebM · H.264, H.265/HEVC, VP9 · AAC, Opus, FLAC.</p>
+</div>
+<div class="rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6 space-y-3">
+<div class="w-10 h-10 rounded-lg bg-tertiary/15 text-tertiary flex items-center justify-center">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><rect height="11" rx="2" width="18" x="3" y="11"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+</div>
+<h3 class="font-headline-md text-headline-md text-on-surface">Todo local y privado</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">Sin subidas, sin cuentas, sin marcas de agua.</p>
+</div>
+</div>
+</div>
+</section>
+<!-- 8) HOW IT WORKS -->
+<section class="py-24 max-w-[1200px] mx-auto px-6">
+<div class="text-center max-w-2xl mx-auto mb-16">
+<h2 class="font-display-lg text-display-lg text-on-surface">De la cámara a la red en tres pasos</h2>
+</div>
+<div class="relative grid grid-cols-1 md:grid-cols-3 gap-8">
+<div class="hidden md:block absolute top-10 left-16 right-16 h-px bg-outline-variant/40"></div>
+<div class="relative rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6">
+<span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-surface-container border border-primary/50 text-primary font-label-sm text-label-sm mb-5">01</span>
+<h3 class="font-headline-md text-headline-md text-on-surface mb-2">Arrastra tu video</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">O varios a la vez: el lote se guarda automáticamente y se reanuda cuando quieras.</p>
+</div>
+<div class="relative rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6">
+<span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-surface-container border border-primary/50 text-primary font-label-sm text-label-sm mb-5">02</span>
+<h3 class="font-headline-md text-headline-md text-on-surface mb-2">Elige destino y calidad</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">Máxima, Nitidez máxima, Equilibrada o Archivo; para una red o todas a la vez.</p>
+</div>
+<div class="relative rounded-2xl bg-surface-container-low border border-outline-variant/50 p-6">
+<span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-surface-container border border-tertiary/50 text-tertiary font-label-sm text-label-sm mb-5">03</span>
+<h3 class="font-headline-md text-headline-md text-on-surface mb-2">Sube el máster</h3>
+<p class="font-body-md text-body-md text-on-surface-variant">Revisa con VMAF y abre la carpeta de salida; el archivo está listo para subir tal cual.</p>
+</div>
+</div>
+</section>
+<!-- 9) PRIVACY / COMPARISON -->
+<section class="py-20 max-w-[1200px] mx-auto px-6">
+<div class="text-center mb-12">
+<h2 class="font-display-lg text-display-lg text-on-surface">VC vs. editores en la nube</h2>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+<!-- Columna izquierda: VC -->
+<div class="rounded-2xl bg-surface-container-low border border-primary/50 p-8 shadow-xl shadow-primary-container/10">
+<div class="flex items-center gap-3 mb-6">
+<div class="w-8 h-8 rounded-lg bg-gradient-to-br from-primary-container to-primary flex items-center justify-center">
+<svg class="w-4 h-4 text-on-primary-fixed fill-current ml-0.5" viewbox="0 0 24 24"><path d="M8 5v14l11-7z"></path></svg>
+</div>
+<span class="font-headline-md text-headline-md text-on-surface">VC</span>
+</div>
+<ul class="space-y-3.5 font-body-md text-body-md text-on-surface">
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-tertiary shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>Tus archivos nunca salen de tu equipo</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-tertiary shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>Sin límites de minutos ni marcas de agua</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-tertiary shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>Velocidad de tu GPU, sin colas ni esperas</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-tertiary shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>Funciona sin conexión y sin cuenta</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-tertiary shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>Pago único, sin suscripción mensual</li>
+</ul>
+</div>
+<!-- Columna derecha: Editores en la nube -->
+<div class="rounded-2xl bg-surface-container-lowest border border-outline-variant/40 p-8 opacity-80">
+<div class="flex items-center gap-3 mb-6">
+<span class="font-headline-md text-headline-md text-on-surface-variant">Editores en la nube</span>
+</div>
+<ul class="space-y-3.5 font-body-md text-body-md text-on-surface-variant">
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-error shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="18" x2="6" y1="6" y2="18"></line><line x1="6" x2="18" y1="6" y2="18"></line></svg>Subes cientos de MB antes de empezar</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-error shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="18" x2="6" y1="6" y2="18"></line><line x1="6" x2="18" y1="6" y2="18"></line></svg>Límites de exportación y marcas de agua</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-error shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="18" x2="6" y1="6" y2="18"></line><line x1="6" x2="18" y1="6" y2="18"></line></svg>Dependes de la velocidad de tu conexión</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-error shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="18" x2="6" y1="6" y2="18"></line><line x1="6" x2="18" y1="6" y2="18"></line></svg>Requiere cuenta y conexión permanente</li>
+<li class="flex items-center gap-3"><svg class="w-5 h-5 text-error shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="18" x2="6" y1="6" y2="18"></line><line x1="6" x2="18" y1="6" y2="18"></line></svg>Suscripción recurrente</li>
+</ul>
+</div>
+</div>
+<p class="text-center font-body-md text-body-md text-on-surface-variant mt-8">
+        VC usa FFmpeg y codificación por hardware local. Nada se envía a ningún servidor.
+      </p>
+</section>
+<!-- 10) INSTALL SECTION -->
+<section class="py-24 border-t border-outline-variant/30 bg-surface-container-lowest/60" id="instalacion">
+<div class="max-w-[1200px] mx-auto px-6 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
+<!-- Izquierda: Terminal -->
+<div class="lg:col-span-7 space-y-6">
+<span class="inline-block font-label-sm text-label-sm text-primary">INSTALACIÓN</span>
+<h2 class="font-display-lg text-display-lg text-on-surface">Listo en un comando.</h2>
+<p class="font-body-lg text-body-lg text-on-surface-variant">
+            Paquete .deb para Ubuntu y Debian. También puedes compilarlo desde el código con Rust, Node y FFmpeg.
+          </p>
+<div class="rounded-2xl bg-surface-container-lowest border border-outline-variant/50 overflow-hidden shadow-xl">
+<div class="flex items-center justify-between px-4 py-3 bg-surface-container-low border-b border-outline-variant/40">
+<div class="flex items-center gap-2">
+<span class="w-2.5 h-2.5 rounded-full bg-outline-variant"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-outline-variant"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-outline-variant"></span>
+<span class="ml-2 font-mono text-xs text-on-surface-variant">bash</span>
+</div>
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant/40 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" id="copy-cmd-btn" type="button">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><rect height="13" rx="2" width="13" x="9" y="9"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+<span id="copy-cmd-text">Copiar</span>
+</button>
+</div>
+<pre class="p-5 font-mono text-sm text-on-surface overflow-x-auto leading-relaxed" id="install-code"><code><span class="text-on-surface-variant"># Instala VC y sus dependencias</span>
+sudo apt install ./VC_0.1.0_amd64.deb
+
+<span class="text-on-surface-variant"># O compílalo desde el código</span>
+npm install
+npm run tauri build -- --bundles deb</code></pre>
+</div>
+</div>
+<!-- Derecha: Requisitos -->
+<div class="lg:col-span-5 rounded-2xl bg-surface-container-low border border-outline-variant/50 p-7 space-y-6">
+<h3 class="font-headline-md text-headline-md text-on-surface">Requisitos</h3>
+<ul class="space-y-3 font-body-md text-body-md text-on-surface-variant">
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>Ubuntu o Debian (Linux x86_64)</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>FFmpeg y ffprobe en el PATH</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>WebKitGTK 4.1 y GTK 3</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>GPU opcional: NVIDIA NVENC, Intel QSV, AMD AMF o VA-API</span>
+</li>
+<li class="flex items-start gap-2.5">
+<svg class="w-4 h-4 text-tertiary shrink-0 mt-1" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+<span>VMAF requiere un FFmpeg con libvmaf (opcional)</span>
+</li>
+</ul>
+<div class="pt-2 flex flex-col gap-3">
+<a class="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-full bg-gradient-to-r from-primary-container to-primary text-on-primary-fixed font-label-sm text-label-sm hover:opacity-95 transition-opacity" href="https://videocoder.iguzman.com.mx/downloads/VC_0.1.0_amd64.deb" download="VC_0.1.0_amd64.deb">
+              Descargar .deb — v0.1.0 · 3,3 MB
+            </a>
+<a class="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-full bg-surface-container border border-outline-variant/60 text-on-surface font-label-sm text-label-sm hover:bg-surface-container-high transition-colors" href="https://github.com/GMR027/VideoCoder" target="_blank" rel="noopener noreferrer">
+              Ver código fuente
+            </a>
+</div>
+</div>
+</div>
+</section>
+<!-- 11) FAQ -->
+<section class="py-24 max-w-[1200px] mx-auto px-6" id="faq">
+<div class="text-center max-w-2xl mx-auto mb-14">
+<h2 class="font-display-lg text-display-lg text-on-surface">Preguntas frecuentes</h2>
+</div>
+<div class="max-w-3xl mx-auto space-y-3" id="faq-accordion">
+<!-- Item 1 (abierto por defecto) -->
+<div class="faq-item rounded-2xl bg-surface-container-low border border-outline-variant/50 overflow-hidden">
+<button aria-expanded="true" class="faq-trigger w-full flex items-center justify-between px-6 py-5 text-left" type="button">
+<span class="font-headline-md text-headline-md text-on-surface">¿VC sube mis videos a algún servidor?</span>
+<svg class="faq-icon w-5 h-5 text-primary shrink-0 rotate-45 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
+</button>
+<div class="faq-content px-6 pb-5 font-body-md text-body-md text-on-surface-variant">
+            No. Todo el procesamiento ocurre en tu equipo con FFmpeg; la app no necesita conexión ni cuenta.
+          </div>
+</div>
+<!-- Item 2 -->
+<div class="faq-item rounded-2xl bg-surface-container-low border border-outline-variant/50 overflow-hidden">
+<button aria-expanded="false" class="faq-trigger w-full flex items-center justify-between px-6 py-5 text-left" type="button">
+<span class="font-headline-md text-headline-md text-on-surface">¿Qué redes y formatos admite?</span>
+<svg class="faq-icon w-5 h-5 text-on-surface-variant shrink-0 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
+</button>
+<div class="faq-content hidden px-6 pb-5 font-body-md text-body-md text-on-surface-variant">
+            YouTube (1080p, 4K y Shorts), Instagram, TikTok, Facebook y WhatsApp (90 s máx.), con exportación MP4/MKV/WebM en H.264, H.265/HEVC y VP9.
+          </div>
+</div>
+<!-- Item 3 -->
+<div class="faq-item rounded-2xl bg-surface-container-low border border-outline-variant/50 overflow-hidden">
+<button aria-expanded="false" class="faq-trigger w-full flex items-center justify-between px-6 py-5 text-left" type="button">
+<span class="font-headline-md text-headline-md text-on-surface">¿Necesito una GPU?</span>
+<svg class="faq-icon w-5 h-5 text-on-surface-variant shrink-0 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
+</button>
+<div class="faq-content hidden px-6 pb-5 font-body-md text-body-md text-on-surface-variant">
+            No. Si hay NVENC, QSV, AMF o VA-API se usa por hardware; si no, VC recurre automáticamente a la codificación por software.
+          </div>
+</div>
+<!-- Item 4 -->
+<div class="faq-item rounded-2xl bg-surface-container-low border border-outline-variant/50 overflow-hidden">
+<button aria-expanded="false" class="faq-trigger w-full flex items-center justify-between px-6 py-5 text-left" type="button">
+<span class="font-headline-md text-headline-md text-on-surface">¿Qué es el VMAF?</span>
+<svg class="faq-icon w-5 h-5 text-on-surface-variant shrink-0 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
+</button>
+<div class="faq-content hidden px-6 pb-5 font-body-md text-body-md text-on-surface-variant">
+            Una métrica de calidad de 0 a 100 que compara tu exportación con el original para saber cuánta calidad se perdió.
+          </div>
+</div>
+<!-- Item 5 -->
+<div class="faq-item rounded-2xl bg-surface-container-low border border-outline-variant/50 overflow-hidden">
+<button aria-expanded="false" class="faq-trigger w-full flex items-center justify-between px-6 py-5 text-left" type="button">
+<span class="font-headline-md text-headline-md text-on-surface">¿Puedo trabajar solo el audio y llevarlo al Editor?</span>
+<svg class="faq-icon w-5 h-5 text-on-surface-variant shrink-0 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
+</button>
+<div class="faq-content hidden px-6 pb-5 font-body-md text-body-md text-on-surface-variant">
+            Sí. El Estudio permite editar pistas, fundidos y niveles, y enviar el resultado al Editor como pista combinada o como pistas separadas.
+          </div>
+</div>
+<!-- Item 6 -->
+<div class="faq-item rounded-2xl bg-surface-container-low border border-outline-variant/50 overflow-hidden">
+<button aria-expanded="false" class="faq-trigger w-full flex items-center justify-between px-6 py-5 text-left" type="button">
+<span class="font-headline-md text-headline-md text-on-surface">¿Dónde se guardan mis proyectos?</span>
+<svg class="faq-icon w-5 h-5 text-on-surface-variant shrink-0 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="1.5" viewbox="0 0 24 24"><line x1="12" x2="12" y1="5" y2="19"></line><line x1="5" x2="19" y1="12" y2="12"></line></svg>
+</button>
+<div class="faq-content hidden px-6 pb-5 font-body-md text-body-md text-on-surface-variant">
+            En ~/.config/com.vc.desktop (editor.json, studio.json) con autoguardado; los archivos originales nunca se modifican.
+          </div>
+</div>
+</div>
+</section>
+<!-- 12) FINAL CTA -->
+<section class="py-20 max-w-[1200px] mx-auto px-6">
+<div class="relative rounded-3xl bg-surface-container-low border border-outline-variant/60 p-10 md:p-16 text-center overflow-hidden">
+<div class="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-[500px] h-[260px] bg-primary-container/20 blur-[100px] rounded-full"></div>
+<div class="pointer-events-none absolute -bottom-24 right-1/4 w-[360px] h-[220px] bg-secondary/15 blur-[100px] rounded-full"></div>
+<div class="relative max-w-2xl mx-auto space-y-6">
+<h2 class="font-display-lg text-display-lg text-on-surface">Tu próximo video merece salir limpio.</h2>
+<p class="font-body-lg text-body-lg text-on-surface-variant">Descarga VC y prepara tu primer máster en menos de un minuto.</p>
+<div class="flex flex-col sm:flex-row items-center justify-center gap-4 pt-2">
+<a class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3.5 rounded-full bg-gradient-to-r from-primary-container to-primary text-on-primary-fixed font-label-sm text-label-sm hover:opacity-95 transition-opacity" href="https://videocoder.iguzman.com.mx/downloads/VC_0.1.0_amd64.deb" download="VC_0.1.0_amd64.deb">
+              Descargar para Linux
+            </a>
+<a class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3.5 rounded-full bg-surface-container border border-outline-variant/60 text-on-surface font-label-sm text-label-sm hover:bg-surface-container-high transition-colors" href="https://github.com/GMR027/VideoCoder#readme" target="_blank" rel="noopener noreferrer">
+              Leer la documentación
+            </a>
+</div>
+<p class="font-label-sm text-label-sm text-on-surface-variant pt-2">Gratis · Código abierto · Ubuntu/Debian x86_64</p>
+</div>
+</div>
+</section>
+</main>
+<!-- 13) FOOTER -->
+<footer class="bg-surface-container-lowest dark:bg-surface-container-lowest border-t border-outline-variant/40 dark:border-outline-variant/40">
+<div class="max-w-7xl mx-auto px-6 py-12 grid grid-cols-1 md:grid-cols-4 gap-8">
+<div class="space-y-3">
+<div class="flex items-center gap-2.5">
+<div class="w-8 h-8 rounded-lg bg-gradient-to-br from-primary-container to-primary flex items-center justify-center shadow-lg shadow-primary-container/20">
+<svg aria-hidden="true" class="w-3.5 h-3.5 text-on-primary-fixed fill-current ml-0.5" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"></path></svg>
+</div>
+<span class="font-headline-md text-headline-md font-extrabold text-on-surface dark:text-on-surface">VC</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface-variant">Suite local de video y audio para creadores en Linux.</p>
+</div>
+<div class="space-y-3">
+<p class="font-label-sm text-label-sm text-on-surface">PRODUCTO</p>
+<ul class="space-y-2 font-body-md text-body-md text-on-surface-variant">
+<li><a class="hover:text-on-surface transition-colors" href="#funciones">Preparador</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#editor">Editor</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#estudio">Estudio</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#funciones">Lote</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#calidad">Ajustes</a></li>
+</ul>
+</div>
+<div class="space-y-3">
+<p class="font-label-sm text-label-sm text-on-surface">RECURSOS</p>
+<ul class="space-y-2 font-body-md text-body-md text-on-surface-variant">
+<li><a class="hover:text-on-surface transition-colors" href="https://github.com/GMR027/VideoCoder#readme" target="_blank" rel="noopener noreferrer">Documentación</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#instalacion">Novedades</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="https://github.com/GMR027/VideoCoder" target="_blank" rel="noopener noreferrer">Código fuente</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#funciones">Presets</a></li>
+</ul>
+</div>
+<div class="space-y-3">
+<p class="font-label-sm text-label-sm text-on-surface">LEGAL</p>
+<ul class="space-y-2 font-body-md text-body-md text-on-surface-variant">
+<li><a class="hover:text-on-surface transition-colors" href="#faq">Licencia</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#faq">Privacidad</a></li>
+<li><a class="hover:text-on-surface transition-colors" href="#instalacion">Contacto</a></li>
+</ul>
+</div>
+</div>
+<div class="border-t border-outline-variant/30">
+<div class="max-w-7xl mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 font-body-md text-xs text-on-surface-variant">
+<span>© 2026 VC · Hecho con Rust, Tauri, React y FFmpeg</span>
+<div class="flex items-center gap-6">
+<a class="hover:text-on-surface transition-colors" href="#funciones">Funciones</a>
+<a class="hover:text-on-surface transition-colors" href="#instalacion">Instalación</a>
+<a class="hover:text-on-surface transition-colors" href="#faq">FAQ</a>
+</div>
+</div>
+</div>
+</footer>
+<script>
+    // Menú móvil
+    const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+    const mobileMenu = document.getElementById('mobile-menu');
+    const mobileNavLinks = document.querySelectorAll('.mobile-nav-link');
+
+    mobileMenuBtn.addEventListener('click', () => {
+      const isExpanded = mobileMenuBtn.getAttribute('aria-expanded') === 'true';
+      mobileMenuBtn.setAttribute('aria-expanded', String(!isExpanded));
+      mobileMenu.classList.toggle('hidden');
+    });
+
+    mobileNavLinks.forEach(link => {
+      link.addEventListener('click', () => {
+        mobileMenu.classList.add('hidden');
+        mobileMenuBtn.setAttribute('aria-expanded', 'false');
+      });
+    });
+
+    // Copiar comando de instalación
+    const copyCmdBtn = document.getElementById('copy-cmd-btn');
+    const copyCmdText = document.getElementById('copy-cmd-text');
+    const installCode = document.getElementById('install-code');
+
+    copyCmdBtn.addEventListener('click', async () => {
+      const text = installCode.innerText;
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch (err) {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        try {
+          copied = document.execCommand('copy');
+        } catch (fallbackErr) {
+          copied = false;
+        }
+        document.body.removeChild(area);
+      }
+      if (!copied) {
+        const range = document.createRange();
+        range.selectNodeContents(installCode);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      copyCmdText.textContent = copied ? 'Copiado' : 'Pulsa Ctrl+C';
+      setTimeout(() => {
+        copyCmdText.textContent = 'Copiar';
+      }, 2500);
+    });
+
+    // Acordeón FAQ
+    const faqTriggers = document.querySelectorAll('.faq-trigger');
+    faqTriggers.forEach(trigger => {
+      trigger.addEventListener('click', () => {
+        const item = trigger.closest('.faq-item');
+        const content = item.querySelector('.faq-content');
+        const icon = trigger.querySelector('.faq-icon');
+        const isOpen = trigger.getAttribute('aria-expanded') === 'true';
+
+        trigger.setAttribute('aria-expanded', String(!isOpen));
+        content.classList.toggle('hidden');
+        icon.classList.toggle('rotate-45');
+        icon.classList.toggle('text-primary');
+        icon.classList.toggle('text-on-surface-variant');
+      });
+    });
+  </script>
+</body></html>

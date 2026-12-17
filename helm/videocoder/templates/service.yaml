@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: videocoder
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: videocoder
+spec:
+  type: ClusterIP
+  selector:
+    app: videocoder
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

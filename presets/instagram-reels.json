@@ -1,0 +1,36 @@
+{
+  "id": "instagram-reels",
+  "platform": "instagram",
+  "label": "Instagram",
+  "description": "Reels 9:16 o feed 16:9. H.264, 10–24 Mbps, AAC 192k.",
+  "kind": "social",
+  "container": "mp4",
+  "video": {
+    "codec": "h264",
+    "profile": "high",
+    "level": "4.2",
+    "width": 1080,
+    "height": 1920,
+    "fpsMax": 60,
+    "crf": 16,
+    "maxrateMbps": 24,
+    "bufsizeMbps": 48,
+    "gopSeconds": 2,
+    "pixFmt": "yuv420p"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateKbps": 192,
+    "sampleRate": 48000,
+    "channels": 2,
+    "targetLufs": -14
+  },
+  "limits": {
+    "maxFileSizeMb": 300,
+    "maxDurationSec": 900
+  },
+  "faststart": true,
+  "defaultFill": true,
+  "allowHdr": false,
+  "allowUpscale": false
+}

@@ -1,0 +1,37 @@
+{
+  "id": "whatsapp-status",
+  "platform": "whatsapp",
+  "label": "WhatsApp",
+  "description": "Estado 9:16 o video 16:9. H.264, 8 Mbps, máx. 90 s.",
+  "kind": "social",
+  "container": "mp4",
+  "video": {
+    "codec": "h264",
+    "profile": "high",
+    "level": "4.2",
+    "width": 1080,
+    "height": 1920,
+    "fpsMax": 30,
+    "crf": 18,
+    "maxrateMbps": 8,
+    "bufsizeMbps": 16,
+    "gopSeconds": 2,
+    "pixFmt": "yuv420p"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateKbps": 128,
+    "sampleRate": 48000,
+    "channels": 2,
+    "targetLufs": -14
+  },
+  "limits": {
+    "maxFileSizeMb": null,
+    "maxDurationSec": 90,
+    "trimToLimit": true
+  },
+  "faststart": true,
+  "defaultFill": true,
+  "allowHdr": false,
+  "allowUpscale": false
+}

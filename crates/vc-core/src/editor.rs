@@ -1,0 +1,4563 @@
+use crate::audio::{
+    AudioFx, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP, loudness_normalization_filters,
+};
+use crate::error::{Error, Result};
+use crate::graphics::{
+    EditorGraphic, EditorGraphicKind, color_to_ffmpeg, graphic_pixel_box, graphic_svg,
+    validate_graphic,
+};
+use crate::util::{even, filter_path};
+use crate::watermark::WatermarkOverlay;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MAX_TRANSITION_SEC: f64 = 10.0;
+pub const EDITOR_SCHEMA_VERSION: u32 = 2;
+pub const MIN_CLIP_SPEED: f64 = 0.25;
+pub const MAX_CLIP_SPEED: f64 = 4.0;
+pub const SPEED_RAMP_STEPS: usize = 24;
+
+const TONEMAP_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorExportQuality {
+    Ultra,
+    High,
+    Balanced,
+}
+
+impl EditorExportQuality {
+    pub fn crf(self) -> u8 {
+        match self {
+            Self::Ultra => 16,
+            Self::High => 18,
+            Self::Balanced => 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorExportContainer {
+    #[default]
+    Mp4,
+    Mkv,
+    Webm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorExportVideoCodec {
+    #[default]
+    H264,
+    Hevc,
+    Vp9,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorExportAudioCodec {
+    #[default]
+    Aac,
+    Opus,
+    Flac,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorOutputFormat {
+    pub container: EditorExportContainer,
+    pub video_codec: EditorExportVideoCodec,
+    pub audio_codec: EditorExportAudioCodec,
+    pub audio_bitrate_kbps: Option<u32>,
+}
+
+impl Default for EditorOutputFormat {
+    fn default() -> Self {
+        Self {
+            container: EditorExportContainer::Mp4,
+            video_codec: EditorExportVideoCodec::H264,
+            audio_codec: EditorExportAudioCodec::Aac,
+            audio_bitrate_kbps: None,
+        }
+    }
+}
+
+impl EditorOutputFormat {
+    pub fn normalized(self) -> Result<Self> {
+        let valid = match (self.container, self.video_codec, self.audio_codec) {
+            (
+                EditorExportContainer::Mp4,
+                EditorExportVideoCodec::Hevc,
+                EditorExportAudioCodec::Aac,
+            )
+            | (
+                EditorExportContainer::Mp4,
+                EditorExportVideoCodec::H264,
+                EditorExportAudioCodec::Aac,
+            )
+            | (EditorExportContainer::Mkv, _, _)
+            | (
+                EditorExportContainer::Webm,
+                EditorExportVideoCodec::Vp9,
+                EditorExportAudioCodec::Opus,
+            ) => true,
+            _ => false,
+        };
+        if !valid {
+            return Err(Error::Other(
+                "Combinación de contenedor, vídeo y audio no compatible.".to_string(),
+            ));
+        }
+        Ok(Self {
+            audio_bitrate_kbps: self.audio_bitrate_kbps.map(|value| value.clamp(32, 512)),
+            ..self
+        })
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self.container {
+            EditorExportContainer::Mp4 => "mp4",
+            EditorExportContainer::Mkv => "mkv",
+            EditorExportContainer::Webm => "webm",
+        }
+    }
+
+    pub fn video_codec_name(self) -> &'static str {
+        match self.video_codec {
+            EditorExportVideoCodec::H264 => "h264",
+            EditorExportVideoCodec::Hevc => "hevc",
+            EditorExportVideoCodec::Vp9 => "vp9",
+        }
+    }
+
+    pub fn audio_codec_name(self) -> &'static str {
+        match self.audio_codec {
+            EditorExportAudioCodec::Aac => "aac",
+            EditorExportAudioCodec::Opus => "opus",
+            EditorExportAudioCodec::Flac => "flac",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorExportFill {
+    Fit,
+    Fill,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EditorExportTarget {
+    pub width: u32,
+    pub height: u32,
+    pub fill: EditorExportFill,
+    pub maxrate_kbps: Option<u32>,
+    pub bufsize_kbps: Option<u32>,
+    pub audio_bitrate_kbps: u32,
+    pub fps_max: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorCanvas {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_fps")]
+    pub fps: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorVideoTrack {
+    pub id: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorAudioTrackRole {
+    #[default]
+    Neutral,
+    Voz,
+    Musica,
+    Efectos,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorDucking {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_duck_amount")]
+    pub reduction_db: f64,
+    #[serde(default = "default_duck_attack")]
+    pub attack_ms: f64,
+    #[serde(default = "default_duck_release")]
+    pub release_ms: f64,
+    #[serde(default = "default_duck_sensitivity")]
+    pub sensitivity: f64,
+}
+
+impl Default for EditorDucking {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reduction_db: default_duck_amount(),
+            attack_ms: default_duck_attack(),
+            release_ms: default_duck_release(),
+            sensitivity: default_duck_sensitivity(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorAudioTrack {
+    pub id: String,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub role: EditorAudioTrackRole,
+    #[serde(default)]
+    pub ducking: EditorDucking,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorVolumeKeyframe {
+    pub time_sec: f64,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSpeedKeyframe {
+    pub progress: f64,
+    pub speed: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorAudioClip {
+    pub id: String,
+    pub asset_id: String,
+    pub track_id: String,
+    pub start_sec: f64,
+    #[serde(default)]
+    pub trim_start_sec: f64,
+    pub trim_end_sec: f64,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub fade_in_sec: f64,
+    #[serde(default)]
+    pub fade_out_sec: f64,
+    #[serde(default)]
+    pub volume_keyframes: Vec<EditorVolumeKeyframe>,
+    #[serde(default)]
+    pub audio_fx: AudioFx,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorAssetKind {
+    #[default]
+    Video,
+    Audio,
+    Image,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorAsset {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub kind: EditorAssetKind,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default)]
+    pub is_hdr: bool,
+    #[serde(default)]
+    pub animated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorChromaKey {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_chroma_color")]
+    pub color: String,
+    #[serde(default = "default_chroma_similarity")]
+    pub similarity: f64,
+    #[serde(default = "default_chroma_blend")]
+    pub blend: f64,
+    #[serde(default)]
+    pub spill: f64,
+}
+
+impl Default for EditorChromaKey {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: default_chroma_color(),
+            similarity: default_chroma_similarity(),
+            blend: default_chroma_blend(),
+            spill: 0.0,
+        }
+    }
+}
+
+impl EditorChromaKey {
+    fn normalized(&self) -> Self {
+        let color = crate::graphics::sanitize_color(&self.color, "#00ff00");
+        Self {
+            enabled: self.enabled,
+            color,
+            similarity: if self.similarity.is_finite() {
+                self.similarity.clamp(0.01, 1.0)
+            } else {
+                default_chroma_similarity()
+            },
+            blend: if self.blend.is_finite() {
+                self.blend.clamp(0.0, 1.0)
+            } else {
+                default_chroma_blend()
+            },
+            spill: if self.spill.is_finite() {
+                self.spill.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorFit {
+    #[default]
+    Fit,
+    Fill,
+    Blur,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EditorTransitionType {
+    Fade,
+    Fadeblack,
+    Fadewhite,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    Circle,
+    Zoom,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorTransition {
+    #[serde(rename = "type")]
+    pub kind: EditorTransitionType,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorTitle {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub font_size: f64,
+    pub color: String,
+    #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: f64,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_true")]
+    pub bold: bool,
+    #[serde(default)]
+    pub fade_in_sec: f64,
+    #[serde(default)]
+    pub fade_out_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorTransform {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorTransformKeyframe {
+    pub time_sec: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorCrop {
+    #[serde(default)]
+    pub left: f64,
+    #[serde(default)]
+    pub top: f64,
+    #[serde(default)]
+    pub right: f64,
+    #[serde(default)]
+    pub bottom: f64,
+}
+
+impl Default for EditorCrop {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        }
+    }
+}
+
+impl EditorCrop {
+    fn is_default(&self) -> bool {
+        self.left <= 0.0001 && self.top <= 0.0001 && self.right <= 0.0001 && self.bottom <= 0.0001
+    }
+
+    fn normalized(&self) -> Self {
+        let sanitize = |value: f64| {
+            if value.is_finite() {
+                value.clamp(0.0, 0.45)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            left: sanitize(self.left),
+            top: sanitize(self.top),
+            right: sanitize(self.right),
+            bottom: sanitize(self.bottom),
+        }
+    }
+
+    fn width_factor(&self) -> f64 {
+        (1.0 - self.left - self.right).max(0.05)
+    }
+
+    fn height_factor(&self) -> f64 {
+        (1.0 - self.top - self.bottom).max(0.05)
+    }
+}
+
+fn default_saturation() -> f64 {
+    100.0
+}
+
+fn default_lut_intensity() -> f64 {
+    100.0
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorColor {
+    #[serde(default)]
+    pub brightness: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default = "default_saturation")]
+    pub saturation: f64,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default)]
+    pub tint: f64,
+    #[serde(default)]
+    pub sharpness: f64,
+}
+
+impl Default for EditorColor {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 100.0,
+            temperature: 0.0,
+            tint: 0.0,
+            sharpness: 0.0,
+        }
+    }
+}
+
+impl EditorColor {
+    fn normalized(&self) -> Self {
+        let safe = |value: f64, fallback: f64| {
+            if value.is_finite() { value } else { fallback }
+        };
+        Self {
+            brightness: safe(self.brightness, 0.0).clamp(-100.0, 100.0),
+            contrast: safe(self.contrast, 0.0).clamp(-100.0, 100.0),
+            saturation: safe(self.saturation, 100.0).clamp(0.0, 200.0),
+            temperature: safe(self.temperature, 0.0).clamp(-100.0, 100.0),
+            tint: safe(self.tint, 0.0).clamp(-100.0, 100.0),
+            sharpness: safe(self.sharpness, 0.0).clamp(0.0, 100.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorTonemapAlgorithm {
+    #[default]
+    Hable,
+    Mobius,
+    Reinhard,
+    Clip,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorTonemap {
+    #[serde(default)]
+    pub algorithm: EditorTonemapAlgorithm,
+    #[serde(default)]
+    pub desat: f64,
+    #[serde(default)]
+    pub peak: f64,
+}
+
+impl Default for EditorTonemap {
+    fn default() -> Self {
+        Self {
+            algorithm: EditorTonemapAlgorithm::Hable,
+            desat: 0.0,
+            peak: 0.0,
+        }
+    }
+}
+
+impl EditorTonemap {
+    pub fn filter_string(self) -> String {
+        let algorithm = match self.algorithm {
+            EditorTonemapAlgorithm::Hable => "hable",
+            EditorTonemapAlgorithm::Mobius => "mobius",
+            EditorTonemapAlgorithm::Reinhard => "reinhard",
+            EditorTonemapAlgorithm::Clip => "clip",
+        };
+        let desat = if self.desat.is_finite() {
+            self.desat.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let peak = if self.peak.is_finite() {
+            self.peak.clamp(0.0, 4000.0)
+        } else {
+            0.0
+        };
+        if algorithm == "hable" && desat <= 0.0001 && peak <= 0.0001 {
+            return TONEMAP_FILTER.to_string();
+        }
+        let mut tonemap = format!("tonemap=tonemap={algorithm}:desat={desat:.2}");
+        if peak > 0.0001 {
+            tonemap.push_str(&format!(":peak={peak:.1}"));
+        }
+        format!(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,{tonemap},zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorClip {
+    pub id: String,
+    pub asset_id: String,
+    pub track_id: String,
+    pub start_sec: f64,
+    #[serde(default)]
+    pub trim_start_sec: f64,
+    pub trim_end_sec: f64,
+    #[serde(default)]
+    pub fit: EditorFit,
+    pub transform: EditorTransform,
+    #[serde(default)]
+    pub transform_keyframes: Vec<EditorTransformKeyframe>,
+    #[serde(default)]
+    pub crop: EditorCrop,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub flip_v: bool,
+    #[serde(default)]
+    pub rotation: i32,
+    #[serde(default)]
+    pub color: EditorColor,
+    #[serde(default)]
+    pub chroma_key: EditorChromaKey,
+    #[serde(default)]
+    pub lut_path: Option<String>,
+    #[serde(default = "default_lut_intensity")]
+    pub lut_intensity: f64,
+    #[serde(default)]
+    pub transition_in: Option<EditorTransition>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub video_fade_in_sec: f64,
+    #[serde(default)]
+    pub video_fade_out_sec: f64,
+    #[serde(default)]
+    pub audio_fade_in_sec: f64,
+    #[serde(default)]
+    pub audio_fade_out_sec: f64,
+    #[serde(default)]
+    pub volume_keyframes: Vec<EditorVolumeKeyframe>,
+    #[serde(default)]
+    pub audio_fx: AudioFx,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub speed_keyframes: Vec<EditorSpeedKeyframe>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorProject {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub name: String,
+    pub canvas: EditorCanvas,
+    #[serde(default)]
+    pub video_tracks: Vec<EditorVideoTrack>,
+    #[serde(default)]
+    pub clips: Vec<EditorClip>,
+    #[serde(default)]
+    pub audio_tracks: Vec<EditorAudioTrack>,
+    #[serde(default)]
+    pub audio_clips: Vec<EditorAudioClip>,
+    #[serde(default)]
+    pub titles: Vec<EditorTitle>,
+    #[serde(default)]
+    pub graphics: Vec<EditorGraphic>,
+    #[serde(default)]
+    pub assets: Vec<EditorAsset>,
+}
+
+pub fn editor_duration(project: &EditorProject) -> f64 {
+    let video_end = project
+        .clips
+        .iter()
+        .map(|clip| clip.start_sec + clip_timeline_duration(clip))
+        .fold(0.0, f64::max);
+    let audio_end = project
+        .audio_clips
+        .iter()
+        .map(|clip| clip.start_sec + audio_clip_timeline_duration(clip))
+        .fold(0.0, f64::max);
+    let title_end = project
+        .titles
+        .iter()
+        .filter(|title| title.start_sec.is_finite() && title.end_sec.is_finite())
+        .map(|title| title.end_sec.max(0.0))
+        .fold(0.0, f64::max);
+    let graphics_end = project
+        .graphics
+        .iter()
+        .filter(|graphic| graphic.start_sec.is_finite() && graphic.end_sec.is_finite())
+        .map(|graphic| graphic.end_sec.max(0.0))
+        .fold(0.0, f64::max);
+    video_end.max(audio_end).max(title_end).max(graphics_end)
+}
+
+pub fn validate_editor_project(project: &EditorProject) -> Result<()> {
+    if project.clips.is_empty() {
+        return Err(Error::Other(
+            "El proyecto no tiene clips para exportar.".to_string(),
+        ));
+    }
+    if project.canvas.width == 0 || project.canvas.height == 0 {
+        return Err(Error::Other(
+            "El lienzo del proyecto no es válido.".to_string(),
+        ));
+    }
+    if !project.canvas.fps.is_finite() || project.canvas.fps <= 0.0 {
+        return Err(Error::Other(
+            "El frame rate del proyecto no es válido.".to_string(),
+        ));
+    }
+    for clip in &project.clips {
+        if !clip.start_sec.is_finite() || clip.start_sec < 0.0 {
+            return Err(Error::Other(
+                "Hay un clip con un tiempo de inicio inválido.".to_string(),
+            ));
+        }
+        if !clip.trim_start_sec.is_finite()
+            || !clip.trim_end_sec.is_finite()
+            || clip.trim_end_sec - clip.trim_start_sec <= 0.01
+        {
+            return Err(Error::Other(
+                "Hay un clip con un recorte inválido.".to_string(),
+            ));
+        }
+        if !clip.speed.is_finite() || clip.speed < MIN_CLIP_SPEED || clip.speed > MAX_CLIP_SPEED {
+            return Err(Error::Other(
+                "Hay un clip con una velocidad inválida.".to_string(),
+            ));
+        }
+        for point in &clip.speed_keyframes {
+            if !point.progress.is_finite()
+                || !point.speed.is_finite()
+                || point.speed < MIN_CLIP_SPEED
+                || point.speed > MAX_CLIP_SPEED
+            {
+                return Err(Error::Other(
+                    "Hay una rampa de velocidad inválida.".to_string(),
+                ));
+            }
+        }
+    }
+    for clip in &project.audio_clips {
+        if !clip.start_sec.is_finite() || clip.start_sec < 0.0 {
+            return Err(Error::Other(
+                "Hay un audio con un tiempo de inicio inválido.".to_string(),
+            ));
+        }
+        if !clip.trim_start_sec.is_finite()
+            || !clip.trim_end_sec.is_finite()
+            || clip.trim_end_sec - clip.trim_start_sec <= 0.01
+        {
+            return Err(Error::Other(
+                "Hay un audio con un recorte inválido.".to_string(),
+            ));
+        }
+        if !clip.speed.is_finite() || clip.speed < MIN_CLIP_SPEED || clip.speed > MAX_CLIP_SPEED {
+            return Err(Error::Other(
+                "Hay un audio con una velocidad inválida.".to_string(),
+            ));
+        }
+    }
+    for title in &project.titles {
+        if !title.start_sec.is_finite()
+            || title.start_sec < 0.0
+            || !title.end_sec.is_finite()
+            || title.end_sec - title.start_sec <= 0.01
+        {
+            return Err(Error::Other(
+                "Hay un título con un tiempo inválido.".to_string(),
+            ));
+        }
+        if !title.font_size.is_finite() || title.font_size <= 0.0 {
+            return Err(Error::Other(
+                "Hay un título con un tamaño de letra inválido.".to_string(),
+            ));
+        }
+    }
+    for graphic in &project.graphics {
+        validate_graphic(graphic)?;
+    }
+    Ok(())
+}
+
+pub fn validate_editor_files(project: &EditorProject) -> Result<()> {
+    let assets: HashMap<&str, &EditorAsset> = project
+        .assets
+        .iter()
+        .map(|asset| (asset.id.as_str(), asset))
+        .collect();
+    for clip in &project.clips {
+        if let Some(asset) = assets.get(clip.asset_id.as_str())
+            && !Path::new(&asset.path).is_file()
+        {
+            return Err(Error::FileNotFound(asset.path.clone().into()));
+        }
+        if clip.lut_intensity > 0.001
+            && let Some(lut_path) = clip
+                .lut_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            && !Path::new(lut_path).is_file()
+        {
+            return Err(Error::FileNotFound(lut_path.into()));
+        }
+    }
+    for clip in &project.audio_clips {
+        if let Some(asset) = assets.get(clip.asset_id.as_str())
+            && !Path::new(&asset.path).is_file()
+        {
+            return Err(Error::FileNotFound(asset.path.clone().into()));
+        }
+    }
+    Ok(())
+}
+
+fn clamp_fade_values(duration: f64, fade_in: f64, fade_out: f64) -> (f64, f64) {
+    let total = duration.max(0.0);
+    let mut input = if fade_in.is_finite() {
+        fade_in.clamp(0.0, total)
+    } else {
+        0.0
+    };
+    let mut output = if fade_out.is_finite() {
+        fade_out.clamp(0.0, total)
+    } else {
+        0.0
+    };
+    if input + output > total && input + output > 0.0001 {
+        let scale = total / (input + output);
+        input *= scale;
+        output *= scale;
+    }
+    (input, output)
+}
+
+fn overlay_progress(start: f64, duration: f64) -> String {
+    let raw = format!("min(1\\,max(0\\,(t-{start:.3})/{duration:.3}))");
+    format!("({raw}*{raw}*(3-2*{raw}))")
+}
+
+fn local_progress(duration: f64) -> String {
+    let raw = format!("min(1\\,max(0\\,T/{duration:.3}))");
+    format!("({raw}*{raw}*(3-2*{raw}))")
+}
+
+fn transition_mask_filter(
+    kind: EditorTransitionType,
+    width: u32,
+    height: u32,
+    duration: f64,
+) -> Option<String> {
+    if !matches!(
+        kind,
+        EditorTransitionType::WipeLeft
+            | EditorTransitionType::WipeRight
+            | EditorTransitionType::WipeUp
+            | EditorTransitionType::WipeDown
+            | EditorTransitionType::Circle
+    ) {
+        return None;
+    }
+    let progress = local_progress(duration);
+    let alpha = match kind {
+        EditorTransitionType::WipeLeft => {
+            format!("if(lt(X\\,{width}*{progress})\\,255\\,0)")
+        }
+        EditorTransitionType::WipeRight => {
+            format!("if(gt(X\\,{width}*(1-{progress}))\\,255\\,0)")
+        }
+        EditorTransitionType::WipeUp => {
+            format!("if(lt(Y\\,{height}*{progress})\\,255\\,0)")
+        }
+        EditorTransitionType::WipeDown => {
+            format!("if(gt(Y\\,{height}*(1-{progress}))\\,255\\,0)")
+        }
+        EditorTransitionType::Circle => {
+            let cx = width as f64 / 2.0;
+            let cy = height as f64 / 2.0;
+            let radius = (cx * cx + cy * cy).sqrt();
+            format!(
+                "if(lte(pow(X-{cx:.3}\\,2)+pow(Y-{cy:.3}\\,2)\\,pow({radius:.3}*{progress}\\,2))\\,255\\,0)"
+            )
+        }
+        _ => return None,
+    };
+    Some(format!(
+        ",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha}':enable='lte(t\\,{duration:.3})'"
+    ))
+}
+
+fn transition_zoom_filter(
+    kind: EditorTransitionType,
+    width: u32,
+    height: u32,
+    fps: f64,
+    duration: f64,
+) -> Option<String> {
+    if kind != EditorTransitionType::Zoom {
+        return None;
+    }
+    let frames = (fps * duration).max(1.0);
+    Some(format!(
+        ",zoompan=z='1+0.12*(1-min(1\\,on/{frames:.3}))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps:.3}"
+    ))
+}
+
+fn build_alpha_filters(
+    clip_duration: f64,
+    clip_fade_in: f64,
+    clip_fade_out: f64,
+    transition_in: Option<(f64, EditorTransitionType)>,
+    transition_out: Option<(f64, EditorTransitionType)>,
+) -> String {
+    let mut filters = String::new();
+    if clip_fade_in > 0.001 {
+        filters.push_str(&format!(",fade=t=in:st=0:d={clip_fade_in:.3}:alpha=1"));
+    }
+    if clip_fade_out > 0.001 {
+        let start = (clip_duration - clip_fade_out).max(0.0);
+        filters.push_str(&format!(
+            ",fade=t=out:st={start:.3}:d={clip_fade_out:.3}:alpha=1"
+        ));
+    }
+
+    if let Some((fade, kind)) = transition_in {
+        match kind {
+            EditorTransitionType::Fade | EditorTransitionType::Zoom => {
+                filters.push_str(&format!(",fade=t=in:st=0:d={fade:.3}:alpha=1"));
+            }
+            EditorTransitionType::Fadeblack => {
+                filters.push_str(&format!(
+                    ",fade=t=in:st={:.3}:d={:.3}:alpha=1",
+                    fade / 2.0,
+                    fade / 2.0
+                ));
+            }
+            EditorTransitionType::Fadewhite => {
+                filters.push_str(&format!(
+                    ",fade=t=in:st={:.3}:d={:.3}:alpha=1",
+                    fade / 2.0,
+                    fade / 2.0
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((fade, kind)) = transition_out {
+        let start = (clip_duration - fade).max(0.0);
+        match kind {
+            EditorTransitionType::Fadeblack => {
+                filters.push_str(&format!(
+                    ",fade=t=out:st={start:.3}:d={:.3}:alpha=1",
+                    fade / 2.0
+                ));
+            }
+            EditorTransitionType::Fadewhite => {
+                filters.push_str(&format!(
+                    ",fade=t=out:st={start:.3}:d={:.3}:alpha=0:color=white",
+                    fade / 2.0
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    filters
+}
+
+fn volume_envelope_expression(keyframes: &[EditorVolumeKeyframe], duration: f64) -> Option<String> {
+    let total = duration.max(0.01);
+    let mut points: Vec<(f64, f64)> = keyframes
+        .iter()
+        .filter(|point| point.time_sec.is_finite() && point.volume.is_finite())
+        .map(|point| {
+            (
+                point.time_sec.clamp(0.0, total),
+                point.volume.clamp(0.0, 1.0),
+            )
+        })
+        .collect();
+    if points.is_empty() {
+        return None;
+    }
+    points.sort_by(|left, right| left.0.total_cmp(&right.0));
+    points.dedup_by(|left, right| (left.0 - right.0).abs() < 0.0005);
+    if points.len() == 1 {
+        return Some(format!("{:.4}", points[0].1));
+    }
+
+    let last = points[points.len() - 1];
+    let mut expression = format!("{:.4}", last.1);
+    for pair in points.windows(2).rev() {
+        let (start, start_volume) = pair[0];
+        let (end, end_volume) = pair[1];
+        let span = (end - start).max(0.0001);
+        let segment = format!(
+            "({start_volume:.4}+({end_volume:.4}-{start_volume:.4})*(t-{start:.3})/{span:.3})"
+        );
+        expression = format!("if(lt(t\\,{end:.3})\\,{segment}\\,{expression})");
+    }
+    let first = points[0];
+    if first.0 > 0.0005 {
+        expression = format!("if(lt(t\\,{:.3})\\,{:.4}\\,{expression})", first.0, first.1);
+    }
+    Some(expression)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EditorAudioExportOptions {
+    pub normalize_loudness: bool,
+    pub target_lufs: f64,
+    pub true_peak_dbtp: f64,
+    /// Ganancia lineal (dB) medida en una pasada previa sobre la mezcla.
+    pub linear_gain_db: Option<f64>,
+}
+
+impl Default for EditorAudioExportOptions {
+    fn default() -> Self {
+        Self {
+            normalize_loudness: false,
+            target_lufs: DEFAULT_TARGET_LUFS,
+            true_peak_dbtp: DEFAULT_TRUE_PEAK_DBTP,
+            linear_gain_db: None,
+        }
+    }
+}
+
+pub fn build_editor_args(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    output: &Path,
+) -> Result<Vec<String>> {
+    build_editor_args_with_target(project, quality, None, output)
+}
+
+pub fn build_editor_args_with_target(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    output: &Path,
+) -> Result<Vec<String>> {
+    build_editor_args_with_audio_options(
+        project,
+        quality,
+        target,
+        EditorAudioExportOptions::default(),
+        output,
+    )
+}
+
+pub fn build_editor_args_with_audio_options(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    output: &Path,
+) -> Result<Vec<String>> {
+    build_editor_args_with_render_options(
+        project,
+        quality,
+        target,
+        audio_options,
+        EditorTonemap::default(),
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_render_options(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    output: &Path,
+) -> Result<Vec<String>> {
+    build_editor_args_with_all_options(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        None,
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_all_options(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    output: &Path,
+) -> Result<Vec<String>> {
+    build_editor_args_with_encoder(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        watermark,
+        "libx264",
+        output,
+    )
+}
+
+/// Construye la exportación del Editor con un encoder de vídeo concreto
+/// (`libx264`, `h264_vaapi`, `h264_nvenc`, `h264_qsv` o `h264_amf`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_encoder(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    encoder_name: &str,
+    output: &Path,
+) -> Result<Vec<String>> {
+    build_editor_args_with_encoder_and_format(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        watermark,
+        encoder_name,
+        EditorOutputFormat::default(),
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_encoder_and_format(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    encoder_name: &str,
+    output_format: EditorOutputFormat,
+    output: &Path,
+) -> Result<Vec<String>> {
+    validate_editor_project(project)?;
+    let output_format = output_format.normalized()?;
+    let encoder_codec = if encoder_name.contains("265") || encoder_name.contains("hevc") {
+        EditorExportVideoCodec::Hevc
+    } else if encoder_name.contains("vp9") || encoder_name.contains("vpx") {
+        EditorExportVideoCodec::Vp9
+    } else {
+        EditorExportVideoCodec::H264
+    };
+    if encoder_codec != output_format.video_codec {
+        return Err(Error::Other(format!(
+            "El encoder {encoder_name} no corresponde al códec de vídeo {}.",
+            output_format.video_codec_name()
+        )));
+    }
+
+    let width = even(project.canvas.width);
+    let height = even(project.canvas.height);
+    let output_width = target
+        .map(|target| even(target.width.max(2)))
+        .unwrap_or(width);
+    let output_height = target
+        .map(|target| even(target.height.max(2)))
+        .unwrap_or(height);
+    let fps = target
+        .map(|target| target.fps_max.min(project.canvas.fps))
+        .unwrap_or(project.canvas.fps)
+        .clamp(1.0, 240.0);
+    let fps_arg = format_fps(fps);
+    let duration = editor_duration(project);
+    if duration <= 0.0 {
+        return Err(Error::InvalidDuration(duration));
+    }
+
+    let assets: HashMap<&str, &EditorAsset> = project
+        .assets
+        .iter()
+        .map(|asset| (asset.id.as_str(), asset))
+        .collect();
+    let tracks: HashMap<&str, (usize, bool, f64)> = project
+        .video_tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            (
+                track.id.as_str(),
+                (index, track.hidden, track.opacity.clamp(0.0, 1.0)),
+            )
+        })
+        .collect();
+    let audio_tracks: HashMap<&str, &EditorAudioTrack> = project
+        .audio_tracks
+        .iter()
+        .map(|track| (track.id.as_str(), track))
+        .collect();
+
+    let render_clips = collect_render_clips(project, &tracks, &assets)?;
+    let (previous_indices, next_indices) = neighbor_indices(&render_clips);
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+
+    let hardware_upload = encoder_name.ends_with("_vaapi") || encoder_name.ends_with("_qsv");
+    if encoder_name.ends_with("_vaapi") {
+        let device = crate::hardware::vaapi_device().ok_or_else(|| {
+            Error::EncoderUnavailable("VA-API necesita /dev/dri/renderD*".to_string())
+        })?;
+        args.extend(["-vaapi_device".into(), device]);
+    } else if encoder_name.ends_with("_qsv") {
+        args.extend([
+            "-init_hw_device".into(),
+            "qsv=hw".into(),
+            "-filter_hw_device".into(),
+            "hw".into(),
+        ]);
+    }
+
+    push_video_inputs(&mut args, &render_clips, &fps_arg);
+    let (prepared_graphics, next_input_index) = prepare_graphics_inputs(
+        project,
+        &mut args,
+        &fps_arg,
+        render_clips.len(),
+        output,
+        width,
+        height,
+        duration,
+    )?;
+    let watermark_input = if let Some(overlay) = watermark.as_ref() {
+        args.push("-loop".into());
+        args.push("1".into());
+        args.push("-framerate".into());
+        args.push(fps_arg.clone());
+        args.push("-t".into());
+        args.push(format!("{duration:.3}"));
+        args.push("-i".into());
+        args.push(overlay.path.clone());
+        let index = next_input_index;
+        Some((overlay, index))
+    } else {
+        None
+    };
+    let audio_input_base = next_input_index + usize::from(watermark_input.is_some());
+
+    let mut graph = build_video_graph(
+        project,
+        &render_clips,
+        &previous_indices,
+        &next_indices,
+        width,
+        height,
+        output_width,
+        output_height,
+        fps,
+        &fps_arg,
+        duration,
+        target,
+        tonemap,
+        &prepared_graphics,
+        watermark_input,
+        hardware_upload,
+        output,
+    )?;
+
+    let mut audio_sources: Vec<AudioSource> = Vec::new();
+    for (index, entry) in render_clips.iter().enumerate() {
+        if !entry.asset.has_audio || entry.clip.muted || entry.clip.volume <= 0.001 {
+            continue;
+        }
+        let transition_in = previous_indices[index]
+            .and_then(|previous| effective_transition(&render_clips, previous, index));
+        let transition_out =
+            next_indices[index].and_then(|next| effective_transition(&render_clips, index, next));
+        audio_sources.push(AudioSource {
+            input_index: index,
+            kind: AudioSourceKind::Clip {
+                clip: entry.clip,
+                transition_in: transition_in.map(|(duration, _)| duration),
+                transition_out: transition_out.map(|(duration, _)| duration),
+            },
+        });
+    }
+
+    let mut extra_audio_inputs = 0usize;
+    for audio_clip in &project.audio_clips {
+        let Some(track) = audio_tracks.get(audio_clip.track_id.as_str()).copied() else {
+            continue;
+        };
+        if track.muted || audio_clip.volume <= 0.001 {
+            continue;
+        }
+        let Some(asset) = assets.get(audio_clip.asset_id.as_str()).copied() else {
+            continue;
+        };
+        let duration = (audio_clip.trim_end_sec - audio_clip.trim_start_sec).max(0.01);
+        let input_index = audio_input_base + extra_audio_inputs;
+
+        if audio_clip.trim_start_sec > 0.0 {
+            args.push("-ss".into());
+            args.push(format!("{:.3}", audio_clip.trim_start_sec));
+        }
+        args.push("-t".into());
+        args.push(format!("{duration:.3}"));
+        args.push("-i".into());
+        args.push(asset.path.clone());
+        extra_audio_inputs += 1;
+
+        audio_sources.push(AudioSource {
+            input_index,
+            kind: AudioSourceKind::External {
+                clip: audio_clip,
+                track,
+            },
+        });
+    }
+
+    let audio_label = append_audio_graph(&audio_sources, duration, audio_options, &mut graph);
+
+    args.extend(["-filter_complex".into(), graph]);
+    args.extend(["-map".into(), "[vout]".into()]);
+    if let Some(label) = audio_label {
+        args.extend(["-map".into(), format!("[{label}]")]);
+    } else {
+        args.push("-an".into());
+    }
+
+    let gop = (fps * 2.0).round().max(1.0) as u32;
+    let crf = quality.crf();
+    let maxrate = target.and_then(|target| target.maxrate_kbps);
+    let bufsize = target.and_then(|target| target.bufsize_kbps);
+    let profile = if output_format.video_codec == EditorExportVideoCodec::Hevc {
+        "main"
+    } else {
+        "high"
+    };
+    match encoder_name {
+        "libx264" => {
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "medium".into(),
+                "-crf".into(),
+                crf.to_string(),
+                "-profile:v".into(),
+                "high".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-g".into(),
+                gop.to_string(),
+            ]);
+            push_editor_rate(&mut args, maxrate, bufsize);
+        }
+        "libx265" => {
+            args.extend([
+                "-c:v".into(),
+                "libx265".into(),
+                "-preset".into(),
+                "medium".into(),
+                "-crf".into(),
+                crf.to_string(),
+                "-profile:v".into(),
+                "main".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-x265-params".into(),
+                format!("keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0"),
+            ]);
+            push_editor_rate(&mut args, maxrate, bufsize);
+        }
+        "libvpx-vp9" => {
+            args.extend([
+                "-c:v".into(),
+                "libvpx-vp9".into(),
+                "-deadline".into(),
+                "good".into(),
+                "-cpu-used".into(),
+                "2".into(),
+                "-row-mt".into(),
+                "1".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-g".into(),
+                gop.to_string(),
+            ]);
+            if let Some(kbps) = maxrate {
+                args.extend([
+                    "-b:v".into(),
+                    format!("{kbps}k"),
+                    "-maxrate".into(),
+                    format!("{kbps}k"),
+                ]);
+                if let Some(kbps) = bufsize {
+                    args.extend(["-bufsize".into(), format!("{kbps}k")]);
+                }
+            } else {
+                args.extend(["-crf".into(), crf.to_string(), "-b:v".into(), "0".into()]);
+            }
+        }
+        name if name.ends_with("_nvenc") => {
+            let cq = (crf as i16 + 3).clamp(0, 51);
+            args.extend([
+                "-c:v".into(),
+                name.into(),
+                "-preset".into(),
+                "p6".into(),
+                "-tune".into(),
+                "hq".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                cq.to_string(),
+                "-b:v".into(),
+                "0".into(),
+                "-profile:v".into(),
+                profile.into(),
+                "-g".into(),
+                gop.to_string(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]);
+            push_editor_rate(&mut args, maxrate, bufsize);
+        }
+        name if name.ends_with("_qsv") => {
+            args.extend([
+                "-c:v".into(),
+                name.into(),
+                "-preset".into(),
+                "veryslow".into(),
+            ]);
+            if let Some(kbps) = maxrate {
+                args.extend([
+                    "-b:v".into(),
+                    format!("{kbps}k"),
+                    "-maxrate".into(),
+                    format!("{kbps}k"),
+                ]);
+                if let Some(kbps) = bufsize {
+                    args.extend(["-bufsize".into(), format!("{kbps}k")]);
+                }
+            } else {
+                args.extend([
+                    "-global_quality".into(),
+                    ((crf as i16 + 3).clamp(0, 51)).to_string(),
+                ]);
+            }
+            args.extend([
+                "-profile:v".into(),
+                profile.into(),
+                "-g".into(),
+                gop.to_string(),
+            ]);
+        }
+        name if name.ends_with("_vaapi") => {
+            args.extend([
+                "-c:v".into(),
+                name.into(),
+                "-profile:v".into(),
+                profile.into(),
+                "-g".into(),
+                gop.to_string(),
+            ]);
+            if let Some(kbps) = maxrate {
+                args.extend([
+                    "-rc_mode".into(),
+                    "VBR".into(),
+                    "-b:v".into(),
+                    format!("{kbps}k"),
+                    "-maxrate".into(),
+                    format!("{kbps}k"),
+                ]);
+                if let Some(kbps) = bufsize {
+                    args.extend(["-bufsize".into(), format!("{kbps}k")]);
+                }
+            } else {
+                args.extend([
+                    "-rc_mode".into(),
+                    "CQP".into(),
+                    "-qp".into(),
+                    ((crf as i16 + 3).clamp(0, 51)).to_string(),
+                ]);
+            }
+        }
+        name if name.ends_with("_amf") => {
+            args.extend([
+                "-c:v".into(),
+                name.into(),
+                "-quality".into(),
+                "quality".into(),
+                "-profile:v".into(),
+                profile.into(),
+                "-g".into(),
+                gop.to_string(),
+            ]);
+            if let Some(kbps) = maxrate {
+                args.extend([
+                    "-rc".into(),
+                    "vbr_peak".into(),
+                    "-b:v".into(),
+                    format!("{kbps}k"),
+                    "-maxrate".into(),
+                    format!("{kbps}k"),
+                ]);
+                if let Some(kbps) = bufsize {
+                    args.extend(["-bufsize".into(), format!("{kbps}k")]);
+                }
+            } else {
+                let qp = (crf as i16 + 3).clamp(0, 51);
+                args.extend([
+                    "-rc".into(),
+                    "cqp".into(),
+                    "-qp_i".into(),
+                    qp.to_string(),
+                    "-qp_p".into(),
+                    qp.to_string(),
+                ]);
+            }
+        }
+        other => {
+            return Err(Error::EncoderUnavailable(other.to_string()));
+        }
+    }
+    args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps_arg]);
+    if output_format.video_codec == EditorExportVideoCodec::Hevc
+        && output_format.container == EditorExportContainer::Mp4
+    {
+        args.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+
+    if audio_label.is_some() {
+        let audio_bitrate = output_format.audio_bitrate_kbps.unwrap_or_else(|| {
+            target
+                .map(|target| target.audio_bitrate_kbps)
+                .unwrap_or(192)
+        });
+        match output_format.audio_codec {
+            EditorExportAudioCodec::Aac => {
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{audio_bitrate}k"),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            }
+            EditorExportAudioCodec::Opus => {
+                args.extend([
+                    "-c:a".into(),
+                    "libopus".into(),
+                    "-b:a".into(),
+                    format!("{audio_bitrate}k"),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            }
+            EditorExportAudioCodec::Flac => {
+                args.extend([
+                    "-c:a".into(),
+                    "flac".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            }
+        }
+    }
+
+    args.extend([
+        "-map_metadata".into(),
+        "-1".into(),
+        "-color_primaries".into(),
+        "bt709".into(),
+        "-color_trc".into(),
+        "bt709".into(),
+        "-colorspace".into(),
+        "bt709".into(),
+        "-color_range".into(),
+        "tv".into(),
+    ]);
+    if output_format.container == EditorExportContainer::Mp4 {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.extend([
+        "-t".into(),
+        format!("{duration:.3}"),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        output.to_string_lossy().to_string(),
+    ]);
+
+    Ok(args)
+}
+
+#[derive(Clone, Copy)]
+struct RenderClip<'a> {
+    clip: &'a EditorClip,
+    asset: &'a EditorAsset,
+    track_index: usize,
+    track_opacity: f64,
+}
+
+fn clip_span(clip: &EditorClip) -> f64 {
+    clip_timeline_duration(clip).max(0.01)
+}
+
+fn clip_source_span(clip: &EditorClip) -> f64 {
+    (clip.trim_end_sec - clip.trim_start_sec).max(0.01)
+}
+
+fn audio_clip_source_span(clip: &EditorAudioClip) -> f64 {
+    (clip.trim_end_sec - clip.trim_start_sec).max(0.01)
+}
+
+fn audio_clip_span(clip: &EditorAudioClip) -> f64 {
+    audio_clip_timeline_duration(clip).max(0.01)
+}
+
+fn canonical_rotation(rotation: i32) -> i32 {
+    let normalized = rotation.rem_euclid(360);
+    match normalized {
+        45..=134 => 90,
+        135..=224 => 180,
+        225..=314 => 270,
+        _ => 0,
+    }
+}
+
+fn normalize_transform_keyframes(clip: &EditorClip, duration: f64) -> Vec<EditorTransformKeyframe> {
+    let total = duration.max(0.01);
+    let mut points: Vec<EditorTransformKeyframe> = clip
+        .transform_keyframes
+        .iter()
+        .filter(|point| {
+            point.time_sec.is_finite()
+                && point.x.is_finite()
+                && point.y.is_finite()
+                && point.width.is_finite()
+                && point.height.is_finite()
+                && point.opacity.is_finite()
+        })
+        .map(|point| EditorTransformKeyframe {
+            time_sec: point.time_sec.clamp(0.0, total),
+            x: point.x.clamp(-10.0, 10.0),
+            y: point.y.clamp(-10.0, 10.0),
+            width: point.width.clamp(0.02, 10.0),
+            height: point.height.clamp(0.02, 10.0),
+            opacity: point.opacity.clamp(0.0, 1.0),
+        })
+        .collect();
+    points.sort_by(|left, right| left.time_sec.total_cmp(&right.time_sec));
+    points.dedup_by(|left, right| (left.time_sec - right.time_sec).abs() < 0.0005);
+    points.truncate(32);
+    points
+}
+
+fn transform_value_expression(
+    points: &[EditorTransformKeyframe],
+    time_var: &str,
+    field: fn(&EditorTransformKeyframe) -> f64,
+) -> String {
+    if points.len() == 1 {
+        return format!("{:.5}", field(&points[0]));
+    }
+    let last = points[points.len() - 1];
+    let mut expression = format!("{:.5}", field(&last));
+    for pair in points.windows(2).rev() {
+        let (start, end) = (pair[0], pair[1]);
+        let start_value = field(&start);
+        let end_value = field(&end);
+        let span = (end.time_sec - start.time_sec).max(0.0001);
+        let segment = format!(
+            "{start_value:.5}+({end_value:.5}-{start_value:.5})*({time_var}-{:.3})/{span:.3}",
+            start.time_sec
+        );
+        expression = format!(
+            "if(lt({time_var}\\,{:.3})\\,{segment}\\,{expression})",
+            end.time_sec
+        );
+    }
+    let first = points[0];
+    if first.time_sec > 0.0005 {
+        expression = format!(
+            "if(lt({time_var}\\,{:.3})\\,{:.5}\\,{expression})",
+            first.time_sec,
+            field(&first)
+        );
+    }
+    expression
+}
+
+fn clip_geometry_filters(clip: &EditorClip) -> String {
+    let mut filters = String::new();
+    let crop = clip.crop.normalized();
+    if !crop.is_default() {
+        filters.push_str(&format!(
+            ",crop=iw*{:.4}:ih*{:.4}:iw*{:.4}:ih*{:.4}",
+            crop.width_factor(),
+            crop.height_factor(),
+            crop.left,
+            crop.top
+        ));
+    }
+    if clip.flip_h {
+        filters.push_str(",hflip");
+    }
+    if clip.flip_v {
+        filters.push_str(",vflip");
+    }
+    match canonical_rotation(clip.rotation) {
+        90 => filters.push_str(",transpose=1"),
+        180 => filters.push_str(",transpose=1,transpose=1"),
+        270 => filters.push_str(",transpose=2"),
+        _ => {}
+    }
+    filters
+}
+
+fn clip_chroma_filters(chroma: &EditorChromaKey) -> String {
+    let chroma = chroma.normalized();
+    if !chroma.enabled {
+        return String::new();
+    }
+    let hex = color_to_ffmpeg(&chroma.color, "#00ff00");
+    let mut filters = format!(
+        ",chromakey=color=0x{hex}:similarity={:.3}:blend={:.3}",
+        chroma.similarity, chroma.blend
+    );
+    if chroma.spill > 0.01 {
+        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
+        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(255);
+        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
+        let screen = if b > g && b > r { "blue" } else { "green" };
+        filters.push_str(&format!(",despill=type={screen}:mix={:.2}", chroma.spill));
+    }
+    filters
+}
+
+fn clip_color_filters(color: &EditorColor) -> String {
+    let color = color.normalized();
+    let mut filters = String::new();
+    if color.brightness.abs() > 0.001
+        || color.contrast.abs() > 0.001
+        || (color.saturation - 100.0).abs() > 0.001
+    {
+        let contrast = (1.0 + color.contrast / 100.0).clamp(0.05, 2.5);
+        let brightness = (color.brightness / 100.0).clamp(-1.0, 1.0);
+        let saturation = (color.saturation / 100.0).clamp(0.0, 2.0);
+        filters.push_str(&format!(
+            ",eq=contrast={contrast:.4}:brightness={brightness:.4}:saturation={saturation:.4}"
+        ));
+    }
+    if color.temperature.abs() > 0.001 || color.tint.abs() > 0.001 {
+        let warm = (color.temperature / 100.0 * 0.35).clamp(-1.0, 1.0);
+        let tint = (-(color.tint / 100.0) * 0.3).clamp(-1.0, 1.0);
+        filters.push_str(&format!(
+            ",colorbalance=rm={warm:.4}:bm={:.4}:gm={tint:.4}",
+            -warm
+        ));
+    }
+    if color.sharpness > 0.001 {
+        let amount = (color.sharpness / 100.0 * 1.5).clamp(0.0, 2.0);
+        filters.push_str(&format!(",unsharp=5:5:{amount:.3}:5:5:0"));
+    }
+    filters
+}
+
+fn append_lut_filter(
+    clip: &EditorClip,
+    index: usize,
+    graph: &mut String,
+    mut chain: String,
+) -> String {
+    let Some(path) = clip
+        .lut_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return chain;
+    };
+    let intensity = if clip.lut_intensity.is_finite() {
+        clip.lut_intensity.clamp(0.0, 100.0) / 100.0
+    } else {
+        1.0
+    };
+    if intensity <= 0.001 {
+        return chain;
+    }
+    let lut = format!(
+        "lut3d=file={}:interp=tetrahedral",
+        filter_path(Path::new(path))
+    );
+    if intensity >= 0.995 {
+        chain.push(',');
+        chain.push_str(&lut);
+        return chain;
+    }
+    let color_in = format!("colorin{index}");
+    let base = format!("colorbase{index}");
+    let lut_in = format!("colorlutin{index}");
+    let lut_out = format!("colorlut{index}");
+    let out = format!("colorout{index}");
+    graph.push_str(&format!(";{chain}[{color_in}]"));
+    graph.push_str(&format!(";[{color_in}]split=2[{base}][{lut_in}]"));
+    graph.push_str(&format!(";[{lut_in}]{lut}[{lut_out}]"));
+    graph.push_str(&format!(
+        ";[{base}][{lut_out}]blend=all_expr='A*(1-{intensity:.4})+B*{intensity:.4}':shortest=1[{out}]"
+    ));
+    format!("[{out}]null")
+}
+
+fn atempo_filters(speed: f64) -> String {
+    let mut speed = normalize_speed(speed);
+    if (speed - 1.0).abs() < 0.0005 {
+        return String::new();
+    }
+    let mut filters = Vec::new();
+    while speed > 2.0 {
+        filters.push("atempo=2.0".to_string());
+        speed /= 2.0;
+    }
+    while speed < 0.5 {
+        filters.push("atempo=0.5".to_string());
+        speed /= 0.5;
+    }
+    filters.push(format!("atempo={speed:.4}"));
+    format!(",{}", filters.join(","))
+}
+
+fn collect_render_clips<'a>(
+    project: &'a EditorProject,
+    tracks: &HashMap<&str, (usize, bool, f64)>,
+    assets: &HashMap<&str, &'a EditorAsset>,
+) -> Result<Vec<RenderClip<'a>>> {
+    let mut render_clips = Vec::new();
+    for clip in &project.clips {
+        let Some((track_index, hidden, track_opacity)) = tracks.get(clip.track_id.as_str()) else {
+            return Err(Error::Other(format!(
+                "El clip {} apunta a una pista que no existe.",
+                clip.id
+            )));
+        };
+        if *hidden {
+            continue;
+        }
+        let Some(asset) = assets.get(clip.asset_id.as_str()).copied() else {
+            return Err(Error::Other(format!(
+                "El clip {} apunta a un archivo que no está en el proyecto.",
+                clip.id
+            )));
+        };
+        render_clips.push(RenderClip {
+            clip,
+            asset,
+            track_index: *track_index,
+            track_opacity: *track_opacity,
+        });
+    }
+
+    render_clips.sort_by(|left, right| {
+        left.track_index
+            .cmp(&right.track_index)
+            .then_with(|| left.clip.start_sec.total_cmp(&right.clip.start_sec))
+    });
+
+    if render_clips.is_empty() {
+        return Err(Error::Other(
+            "Todas las pistas del proyecto están ocultas.".to_string(),
+        ));
+    }
+    Ok(render_clips)
+}
+
+fn neighbor_indices(render_clips: &[RenderClip]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut previous_indices: Vec<Option<usize>> = vec![None; render_clips.len()];
+    let mut next_indices: Vec<Option<usize>> = vec![None; render_clips.len()];
+    let mut last_by_track: HashMap<usize, usize> = HashMap::new();
+    for (index, entry) in render_clips.iter().enumerate() {
+        if let Some(previous) = last_by_track.get(&entry.track_index) {
+            previous_indices[index] = Some(*previous);
+        }
+        last_by_track.insert(entry.track_index, index);
+    }
+    for (index, previous) in previous_indices.iter().enumerate() {
+        if let Some(previous) = previous {
+            next_indices[*previous] = Some(index);
+        }
+    }
+    (previous_indices, next_indices)
+}
+
+fn effective_transition(
+    render_clips: &[RenderClip],
+    previous_index: usize,
+    current_index: usize,
+) -> Option<(f64, EditorTransitionType)> {
+    let previous = &render_clips[previous_index];
+    let current = &render_clips[current_index];
+    let transition = current.clip.transition_in.as_ref()?;
+    let previous_span = clip_span(previous.clip);
+    let current_span = clip_span(current.clip);
+    let overlap = previous.clip.start_sec + previous_span - current.clip.start_sec;
+    let duration = transition
+        .duration_sec
+        .min(MAX_TRANSITION_SEC)
+        .min(overlap)
+        .min(previous_span)
+        .min(current_span);
+    if duration <= 0.01 {
+        None
+    } else {
+        Some((duration, transition.kind))
+    }
+}
+
+fn push_video_inputs(args: &mut Vec<String>, render_clips: &[RenderClip], fps_arg: &str) {
+    for entry in render_clips {
+        if entry.asset.kind == EditorAssetKind::Image {
+            if entry.asset.animated {
+                if entry.clip.trim_start_sec > 0.0 {
+                    args.push("-ss".into());
+                    args.push(format!("{:.3}", entry.clip.trim_start_sec));
+                }
+                args.push("-stream_loop".into());
+                args.push("-1".into());
+            } else {
+                args.push("-loop".into());
+                args.push("1".into());
+                args.push("-framerate".into());
+                args.push(fps_arg.to_string());
+            }
+        } else if entry.clip.trim_start_sec > 0.0 {
+            args.push("-ss".into());
+            args.push(format!("{:.3}", entry.clip.trim_start_sec));
+        }
+        let duration = clip_source_span(entry.clip);
+        args.push("-t".into());
+        args.push(format!("{duration:.3}"));
+        args.push("-i".into());
+        args.push(entry.asset.path.clone());
+    }
+}
+
+struct PreparedGraphic<'a> {
+    graphic: &'a EditorGraphic,
+    background_input: usize,
+    fill_input: Option<usize>,
+    start: f64,
+    duration: f64,
+    box_x: i32,
+    box_y: i32,
+    box_w: u32,
+    box_h: u32,
+}
+
+fn editor_graphic_path(output: &Path, index: usize) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    output.hash(&mut hasher);
+    index.hash(&mut hasher);
+    std::env::temp_dir().join(format!("vc-graphic-{:016x}.svg", hasher.finish()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_graphics_inputs<'a>(
+    project: &'a EditorProject,
+    args: &mut Vec<String>,
+    fps_arg: &str,
+    base_input_index: usize,
+    output: &Path,
+    canvas_width: u32,
+    canvas_height: u32,
+    duration_total: f64,
+) -> Result<(Vec<PreparedGraphic<'a>>, usize)> {
+    let mut prepared = Vec::new();
+    let mut next_input = base_input_index;
+    for (graphic_index, graphic) in project.graphics.iter().enumerate() {
+        validate_graphic(graphic)?;
+        let Some((start, end)) = graphic.clamp_times(duration_total) else {
+            continue;
+        };
+        let duration = (end - start).max(0.05);
+        let (box_x, box_y, box_w, box_h) = graphic_pixel_box(graphic, canvas_width, canvas_height);
+        if graphic.kind == EditorGraphicKind::Sticker {
+            let Some(path) = graphic
+                .asset_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            let extension = Path::new(path)
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(extension.as_str(), "gif" | "apng" | "webp") {
+                args.push("-stream_loop".into());
+                args.push("-1".into());
+                args.push("-t".into());
+                args.push(format!("{duration:.3}"));
+            } else {
+                args.push("-loop".into());
+                args.push("1".into());
+                args.push("-framerate".into());
+                args.push(fps_arg.to_string());
+                args.push("-t".into());
+                args.push(format!("{duration:.3}"));
+            }
+            args.push("-i".into());
+            args.push(path.to_string());
+            prepared.push(PreparedGraphic {
+                graphic,
+                background_input: next_input,
+                fill_input: None,
+                start,
+                duration,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+            });
+            next_input += 1;
+            continue;
+        }
+        let Some(svg) = graphic_svg(graphic, canvas_width, canvas_height)? else {
+            continue;
+        };
+        let path = editor_graphic_path(output, graphic_index);
+        fs::write(&path, svg).map_err(|error| {
+            Error::Other(format!(
+                "No se pudo escribir el gráfico temporal {}: {error}",
+                path.display()
+            ))
+        })?;
+        args.push("-loop".into());
+        args.push("1".into());
+        args.push("-framerate".into());
+        args.push(fps_arg.to_string());
+        args.push("-t".into());
+        args.push(format!("{duration:.3}"));
+        args.push("-i".into());
+        args.push(path.to_string_lossy().to_string());
+        let background_input = next_input;
+        next_input += 1;
+        let fill_input = if graphic.kind == EditorGraphicKind::Progress {
+            let hex = color_to_ffmpeg(&graphic.color, "#d8d3c8");
+            args.push("-f".into());
+            args.push("lavfi".into());
+            args.push("-i".into());
+            args.push(format!(
+                "color=c=0x{hex}:s={box_w}x{box_h}:r={fps_arg}:d={duration:.3}"
+            ));
+            let input = next_input;
+            next_input += 1;
+            Some(input)
+        } else {
+            None
+        };
+        prepared.push(PreparedGraphic {
+            graphic,
+            background_input,
+            fill_input,
+            start,
+            duration,
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+        });
+    }
+    Ok((prepared, next_input))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_video_graph(
+    project: &EditorProject,
+    render_clips: &[RenderClip],
+    previous_indices: &[Option<usize>],
+    next_indices: &[Option<usize>],
+    width: u32,
+    height: u32,
+    output_width: u32,
+    output_height: u32,
+    fps: f64,
+    fps_arg: &str,
+    duration: f64,
+    target: Option<EditorExportTarget>,
+    tonemap: EditorTonemap,
+    graphics: &[PreparedGraphic],
+    watermark: Option<(&WatermarkOverlay, usize)>,
+    hardware_upload: bool,
+    output: &Path,
+) -> Result<String> {
+    let mut graph =
+        format!("color=c=black:s={width}x{height}:r={fps_arg}:d={duration:.3},format=rgba[bg]");
+    let mut last_label = "bg".to_string();
+    let tonemap_filter = tonemap.filter_string();
+
+    for (index, entry) in render_clips.iter().enumerate() {
+        let clip = entry.clip;
+        let layer_label = format!("v{index}");
+        let overlay_label = format!("o{index}");
+        let clip_duration = clip_span(clip);
+        let transition_in = previous_indices[index]
+            .and_then(|previous| effective_transition(render_clips, previous, index));
+        let transition_out =
+            next_indices[index].and_then(|next| effective_transition(render_clips, index, next));
+
+        let is_base = entry.track_index == 0;
+        let is_image = entry.asset.kind == EditorAssetKind::Image;
+        let transform_keyframes = normalize_transform_keyframes(clip, clip_duration);
+        let animated_transform = !transform_keyframes.is_empty();
+        let layer_opacity =
+            (clip.transform.opacity.clamp(0.0, 1.0) * entry.track_opacity).clamp(0.0, 1.0);
+        let box_width = if is_base {
+            width
+        } else {
+            even(((clip.transform.width.clamp(0.01, 4.0) * width as f64).round() as u32).max(2))
+                .min(width)
+        };
+        let box_height = if is_base {
+            height
+        } else {
+            even(((clip.transform.height.clamp(0.01, 4.0) * height as f64).round() as u32).max(2))
+                .min(height)
+        };
+        let box_x = if is_base {
+            0
+        } else {
+            (clip.transform.x * width as f64)
+                .round()
+                .clamp(0.0, (width.saturating_sub(box_width)) as f64) as u32
+        };
+        let box_y = if is_base {
+            0
+        } else {
+            (clip.transform.y * height as f64)
+                .round()
+                .clamp(0.0, (height.saturating_sub(box_height)) as f64) as u32
+        };
+
+        let (clip_fade_in, clip_fade_out) = clamp_fade_values(
+            clip_duration,
+            clip.video_fade_in_sec,
+            clip.video_fade_out_sec,
+        );
+        let alpha_filters = build_alpha_filters(
+            clip_duration,
+            clip_fade_in,
+            clip_fade_out,
+            transition_in,
+            transition_out,
+        );
+        let mask_filter = transition_in
+            .and_then(|(duration, kind)| {
+                transition_mask_filter(kind, box_width, box_height, duration)
+            })
+            .unwrap_or_default();
+        let zoom_filter = transition_in
+            .and_then(|(duration, kind)| {
+                transition_zoom_filter(kind, box_width, box_height, fps, duration)
+            })
+            .unwrap_or_default();
+
+        let mut overlay_x = box_x.to_string();
+        let mut overlay_y = box_y.to_string();
+        if let Some((slide, kind)) = transition_in
+            && matches!(
+                kind,
+                EditorTransitionType::SlideLeft
+                    | EditorTransitionType::SlideRight
+                    | EditorTransitionType::SlideUp
+                    | EditorTransitionType::SlideDown
+            )
+        {
+            let progress = overlay_progress(clip.start_sec, slide);
+            match kind {
+                EditorTransitionType::SlideLeft => {
+                    overlay_x = format!("{box_x}+({width}-{box_x})*(1-{progress})");
+                }
+                EditorTransitionType::SlideRight => {
+                    overlay_x = format!("{box_x}-({box_x}+{box_width})*(1-{progress})");
+                }
+                EditorTransitionType::SlideUp => {
+                    overlay_y = format!("{box_y}+({height}-{box_y})*(1-{progress})");
+                }
+                EditorTransitionType::SlideDown => {
+                    overlay_y = format!("{box_y}-({box_y}+{box_height})*(1-{progress})");
+                }
+                _ => {}
+            }
+        }
+
+        let source_span = clip_source_span(clip);
+        let speed = if is_image {
+            1.0
+        } else {
+            normalize_speed(clip.speed)
+        };
+        let speed_points = if is_image {
+            Vec::new()
+        } else {
+            normalized_speed_points(&clip.speed_keyframes)
+        };
+        let mut chain = if !speed_points.is_empty() {
+            let remap_label = format!("vremap{index}");
+            let step_source = source_span / SPEED_RAMP_STEPS as f64;
+            let split_outputs = (0..SPEED_RAMP_STEPS)
+                .map(|step| format!("[vs{step}]"))
+                .collect::<String>();
+            graph.push_str(&format!(
+                ";[{index}:v]split={SPEED_RAMP_STEPS}{split_outputs}"
+            ));
+            let mut concat_inputs = String::new();
+            for step in 0..SPEED_RAMP_STEPS {
+                let progress = (step as f64 + 0.5) / SPEED_RAMP_STEPS as f64;
+                let segment_speed = speed_on_curve(&speed_points, speed, progress);
+                let start = step as f64 * step_source;
+                let end = if step + 1 == SPEED_RAMP_STEPS {
+                    source_span
+                } else {
+                    (step + 1) as f64 * step_source
+                };
+                graph.push_str(&format!(
+                    ";[vs{step}]trim=start={start:.4}:end={end:.4},setpts=(PTS-STARTPTS)/{segment_speed:.4},fps={fps_arg}[vr{step}]"
+                ));
+                concat_inputs.push_str(&format!("[vr{step}]"));
+            }
+            graph.push_str(&format!(
+                ";{concat_inputs}concat=n={SPEED_RAMP_STEPS}:v=1:a=0[{remap_label}]"
+            ));
+            format!("[{remap_label}]setpts=PTS-STARTPTS")
+        } else if (speed - 1.0).abs() >= 0.0005 {
+            format!("[{index}:v]setpts=(PTS-STARTPTS)/{speed:.4}")
+        } else {
+            format!("[{index}:v]setpts=PTS-STARTPTS")
+        };
+        if entry.asset.is_hdr {
+            chain.push(',');
+            chain.push_str(&tonemap_filter);
+        }
+        chain.push_str(&clip_geometry_filters(clip));
+        chain.push_str(&clip_chroma_filters(&clip.chroma_key));
+        chain.push_str(&clip_color_filters(&clip.color));
+        chain = append_lut_filter(clip, index, &mut graph, chain);
+
+        if animated_transform {
+            let time_overlay = format!("(t-{:.3})", clip.start_sec);
+            let width_scale = transform_value_expression(&transform_keyframes, "t", |k| k.width);
+            let height_scale = transform_value_expression(&transform_keyframes, "t", |k| k.height);
+            let width_overlay =
+                transform_value_expression(&transform_keyframes, &time_overlay, |k| k.width);
+            let height_overlay =
+                transform_value_expression(&transform_keyframes, &time_overlay, |k| k.height);
+            let x_overlay =
+                transform_value_expression(&transform_keyframes, &time_overlay, |k| k.x);
+            let y_overlay =
+                transform_value_expression(&transform_keyframes, &time_overlay, |k| k.y);
+            let opacity_local =
+                transform_value_expression(&transform_keyframes, "T", |k| k.opacity);
+
+            if is_base {
+                if clip.fit == EditorFit::Blur {
+                    let split_a = format!("bg{index}");
+                    let split_b = format!("fg{index}");
+                    let blur = format!("blur{index}");
+                    let scaled = format!("scaled{index}");
+                    let full = format!("basefull{index}");
+                    graph.push_str(&format!(";{chain},split=2[{split_a}][{split_b}]"));
+                    graph.push_str(&format!(
+                        ";[{split_a}]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},gblur=sigma=30[{blur}]"
+                    ));
+                    graph.push_str(&format!(
+                        ";[{split_b}]scale={width}:{height}:force_original_aspect_ratio=decrease[{scaled}]"
+                    ));
+                    graph.push_str(&format!(
+                        ";[{blur}][{scaled}]overlay=(W-w)/2:(H-h)/2:format=auto[{full}]"
+                    ));
+                    chain = format!("[{full}]");
+                } else {
+                    match clip.fit {
+                        EditorFit::Fill => chain.push_str(&format!(
+                            ",scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+                        )),
+                        EditorFit::Fit => chain.push_str(&format!(
+                            ",scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+                        )),
+                        EditorFit::Blur => {}
+                    }
+                }
+                chain.push_str(&format!(
+                    ",format=rgba,scale=w='iw*({width_scale})':h='ih*({height_scale})':eval=frame,format=rgba{mask_filter},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity_local})*{:.5}'{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                    entry.track_opacity, clip.start_sec
+                ));
+                graph.push_str(&format!(";{chain}"));
+                let animated_x = format!("({x_overlay})*{width}");
+                let animated_y = format!("({y_overlay})*{height}");
+                graph.push_str(&format!(
+                    ";[{last_label}][{layer_label}]overlay={animated_x}:{animated_y}:eof_action=pass:shortest=0[{overlay_label}]"
+                ));
+            } else {
+                chain.push_str(&format!(
+                    ",format=rgba,scale=w={width}*({width_scale}):h={height}*({height_scale}):force_original_aspect_ratio=decrease:eval=frame,format=rgba{mask_filter},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity_local})*{:.5}'{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                    entry.track_opacity, clip.start_sec
+                ));
+                graph.push_str(&format!(";{chain}"));
+                let animated_x = format!("({x_overlay})*{width}+(({width_overlay})*{width}-w)/2");
+                let animated_y =
+                    format!("({y_overlay})*{height}+(({height_overlay})*{height}-h)/2");
+                graph.push_str(&format!(
+                    ";[{last_label}][{layer_label}]overlay={animated_x}:{animated_y}:eof_action=pass:shortest=0[{overlay_label}]"
+                ));
+            }
+        } else if is_base {
+            match clip.fit {
+                EditorFit::Fill => {
+                    chain.push_str(&format!(
+                        ",scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+                    ));
+                }
+                EditorFit::Blur => {
+                    let split_a = format!("bg{index}");
+                    let split_b = format!("fg{index}");
+                    let blur = format!("blur{index}");
+                    let scaled = format!("scaled{index}");
+                    graph.push_str(&format!(";{chain},split=2[{split_a}][{split_b}]"));
+                    graph.push_str(&format!(
+                        ";[{split_a}]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},gblur=sigma=30[{blur}]"
+                    ));
+                    graph.push_str(&format!(
+                        ";[{split_b}]scale={width}:{height}:force_original_aspect_ratio=decrease[{scaled}]"
+                    ));
+                    graph.push_str(&format!(
+                        ";[{blur}][{scaled}]overlay=(W-w)/2:(H-h)/2:format=auto{zoom_filter},format=rgba{mask_filter},colorchannelmixer=aa={layer_opacity:.3}{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                        clip.start_sec
+                    ));
+                    graph.push_str(&format!(
+                        ";[{last_label}][{layer_label}]overlay={overlay_x}:{overlay_y}:eof_action=pass:shortest=0[{overlay_label}]"
+                    ));
+                    last_label = overlay_label;
+                    continue;
+                }
+                EditorFit::Fit => {
+                    chain.push_str(&format!(
+                        ",scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+                    ));
+                }
+            }
+            chain.push_str(&format!(
+                "{zoom_filter},format=rgba{mask_filter},colorchannelmixer=aa={layer_opacity:.3}{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                clip.start_sec
+            ));
+            graph.push_str(&format!(";{chain}"));
+            graph.push_str(&format!(
+                ";[{last_label}][{layer_label}]overlay={overlay_x}:{overlay_y}:eof_action=pass:shortest=0[{overlay_label}]"
+            ));
+        } else {
+            let pad_color = if is_image { "black@0" } else { "black" };
+            if is_image {
+                chain.push_str(",format=rgba");
+            }
+            chain.push_str(&format!(
+                ",scale={box_width}:{box_height}:force_original_aspect_ratio=decrease,pad={box_width}:{box_height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}{zoom_filter},format=rgba{mask_filter},colorchannelmixer=aa={layer_opacity:.3}{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                clip.start_sec
+            ));
+            graph.push_str(&format!(";{chain}"));
+            graph.push_str(&format!(
+                ";[{last_label}][{layer_label}]overlay={overlay_x}:{overlay_y}:eof_action=pass:shortest=0[{overlay_label}]"
+            ));
+        }
+
+        last_label = overlay_label;
+    }
+    for (graphic_index, prepared) in graphics.iter().enumerate() {
+        let graphic = prepared.graphic;
+        let opacity = graphic.safe_opacity();
+        let fade_in = if graphic.fade_in_sec.is_finite() {
+            graphic.fade_in_sec.clamp(0.0, prepared.duration)
+        } else {
+            0.0
+        };
+        let fade_out = if graphic.fade_out_sec.is_finite() {
+            graphic.fade_out_sec.clamp(0.0, prepared.duration)
+        } else {
+            0.0
+        };
+        let background_label = format!("graphic{graphic_index}");
+        let mut chain = format!(
+            "[{}:v]format=rgba,scale={}:{}:force_original_aspect_ratio=decrease",
+            prepared.background_input, prepared.box_w, prepared.box_h
+        );
+        if fade_in > 0.001 {
+            chain.push_str(&format!(",fade=t=in:st=0:d={fade_in:.3}:alpha=1"));
+        }
+        if fade_out > 0.001 {
+            let fade_start = (prepared.duration - fade_out).max(0.0);
+            chain.push_str(&format!(
+                ",fade=t=out:st={fade_start:.3}:d={fade_out:.3}:alpha=1"
+            ));
+        }
+        chain.push_str(&format!(
+            ",colorchannelmixer=aa={opacity:.3},setpts=PTS+{:.3}/TB[{background_label}]",
+            prepared.start
+        ));
+        graph.push_str(&format!(";{chain}"));
+        let x_expr = format!("{}+({}-w)/2", prepared.box_x, prepared.box_w);
+        let y_expr = format!("{}+({}-h)/2", prepared.box_y, prepared.box_h);
+        let enable = format!(
+            "enable='between(t\\,{:.3}\\,{:.3})'",
+            prepared.start,
+            prepared.start + prepared.duration
+        );
+        let background_out = format!("graphicout{graphic_index}");
+        graph.push_str(&format!(
+            ";[{last_label}][{background_label}]overlay={x_expr}:{y_expr}:eof_action=pass:shortest=0:{enable}[{background_out}]"
+        ));
+        last_label = background_out;
+
+        if let Some(fill_input) = prepared.fill_input {
+            let fill_label = format!("graphicfill{graphic_index}");
+            let fill_out = format!("graphicfillout{graphic_index}");
+            let progress = format!("min(1\\,max(0\\,T/{:.3}))", prepared.duration);
+            let alpha_expr = format!("if(lt(X\\,{}*{progress})\\,alpha(X,Y)\\,0)", prepared.box_w);
+            let mut fill_chain = format!(
+                "[{fill_input}:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{alpha_expr}'"
+            );
+            if fade_in > 0.001 {
+                fill_chain.push_str(&format!(",fade=t=in:st=0:d={fade_in:.3}:alpha=1"));
+            }
+            if fade_out > 0.001 {
+                let fade_start = (prepared.duration - fade_out).max(0.0);
+                fill_chain.push_str(&format!(
+                    ",fade=t=out:st={fade_start:.3}:d={fade_out:.3}:alpha=1"
+                ));
+            }
+            fill_chain.push_str(&format!(
+                ",colorchannelmixer=aa={opacity:.3},setpts=PTS+{:.3}/TB[{fill_label}]",
+                prepared.start
+            ));
+            graph.push_str(&format!(";{fill_chain}"));
+            graph.push_str(&format!(
+                ";[{last_label}][{fill_label}]overlay={}:{}:eof_action=pass:shortest=0:{enable}[{fill_out}]",
+                prepared.box_x, prepared.box_y
+            ));
+            last_label = fill_out;
+        }
+    }
+
+    let titles_path = write_editor_titles(project, output)?;
+    let mut video_chain = format!("[{last_label}]format=yuv420p");
+    if let Some(titles_path) = &titles_path {
+        video_chain.push_str(&format!(",ass=filename={}", filter_path(titles_path)));
+    }
+    if output_width != width || output_height != height {
+        let fill = target
+            .map(|target| target.fill)
+            .unwrap_or(EditorExportFill::Fill);
+        match fill {
+            EditorExportFill::Fit => video_chain.push_str(&format!(
+                ",scale={output_width}:{output_height}:force_original_aspect_ratio=decrease,pad={output_width}:{output_height}:(ow-iw)/2:(oh-ih)/2:color=black"
+            )),
+            EditorExportFill::Fill => video_chain.push_str(&format!(
+                ",scale={output_width}:{output_height}:force_original_aspect_ratio=increase,crop={output_width}:{output_height}"
+            )),
+        }
+    }
+    let upload = if hardware_upload {
+        ",format=nv12,hwupload"
+    } else {
+        ""
+    };
+    if let Some((overlay, watermark_input)) = watermark {
+        video_chain.push_str("[vpre]");
+        graph.push_str(&format!(";{video_chain}"));
+        graph.push_str(&format!(
+            ";{};[vpre][wm]overlay={}:{}:format=auto{upload}[vout]",
+            overlay.filter_chain(watermark_input, "wm"),
+            overlay.overlay_x(),
+            overlay.overlay_y()
+        ));
+    } else {
+        video_chain.push_str(upload);
+        video_chain.push_str("[vout]");
+        graph.push_str(&format!(";{video_chain}"));
+    }
+    Ok(graph)
+}
+
+struct AudioSource<'a> {
+    input_index: usize,
+    kind: AudioSourceKind<'a>,
+}
+
+enum AudioSourceKind<'a> {
+    Clip {
+        clip: &'a EditorClip,
+        transition_in: Option<f64>,
+        transition_out: Option<f64>,
+    },
+    External {
+        clip: &'a EditorAudioClip,
+        track: &'a EditorAudioTrack,
+    },
+}
+
+fn audio_source_chain(source: &AudioSource, label: &str) -> (Vec<String>, String) {
+    match &source.kind {
+        AudioSourceKind::Clip {
+            clip,
+            transition_in,
+            transition_out,
+        } => {
+            let source_duration = clip_source_span(clip);
+            let timeline_duration = clip_span(clip);
+            let speed = normalize_speed(clip.speed);
+            let speed_points = normalized_speed_points(&clip.speed_keyframes);
+            let fx = clip.audio_fx.filters();
+            let mut pre_segments = Vec::new();
+            let mut chain = if !speed_points.is_empty() {
+                let remap_label = format!("aremapped{label}");
+                let step_source = source_duration / SPEED_RAMP_STEPS as f64;
+                let split_outputs = (0..SPEED_RAMP_STEPS)
+                    .map(|step| format!("[as{label}_{step}]"))
+                    .collect::<String>();
+                pre_segments.push(format!(
+                    "[{}:a]asplit={SPEED_RAMP_STEPS}{split_outputs}",
+                    source.input_index
+                ));
+                let mut concat_inputs = String::new();
+                for step in 0..SPEED_RAMP_STEPS {
+                    let progress = (step as f64 + 0.5) / SPEED_RAMP_STEPS as f64;
+                    let segment_speed = speed_on_curve(&speed_points, speed, progress);
+                    let start = step as f64 * step_source;
+                    let end = if step + 1 == SPEED_RAMP_STEPS {
+                        source_duration
+                    } else {
+                        (step + 1) as f64 * step_source
+                    };
+                    pre_segments.push(format!(
+                        "[as{label}_{step}]atrim=start={start:.4}:end={end:.4},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atempo={segment_speed:.4}[ar{label}_{step}]"
+                    ));
+                    concat_inputs.push_str(&format!("[ar{label}_{step}]"));
+                }
+                pre_segments.push(format!(
+                    "{concat_inputs}concat=n={SPEED_RAMP_STEPS}:v=0:a=1[{remap_label}]"
+                ));
+                format!(
+                    "[{remap_label}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fx}"
+                )
+            } else {
+                let atempo = atempo_filters(speed);
+                format!(
+                    "[{}:a]atrim=end={source_duration:.3},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fx}{atempo}",
+                    source.input_index
+                )
+            };
+            let (audio_fade_in, audio_fade_out) = clamp_fade_values(
+                timeline_duration,
+                clip.audio_fade_in_sec,
+                clip.audio_fade_out_sec,
+            );
+            if audio_fade_in > 0.001 {
+                chain.push_str(&format!(",afade=t=in:st=0:d={audio_fade_in:.3}"));
+            }
+            if audio_fade_out > 0.001 {
+                let fade_start = (timeline_duration - audio_fade_out).max(0.0);
+                chain.push_str(&format!(
+                    ",afade=t=out:st={fade_start:.3}:d={audio_fade_out:.3}"
+                ));
+            }
+            if let Some(fade) = transition_in {
+                chain.push_str(&format!(",afade=t=in:st=0:d={fade:.3}"));
+            }
+            if let Some(fade) = transition_out {
+                let fade_start = (timeline_duration - fade).max(0.0);
+                chain.push_str(&format!(",afade=t=out:st={fade_start:.3}:d={fade:.3}"));
+            }
+            chain.push_str(&format!(",volume={:.3}", clip.volume.clamp(0.0, 1.0)));
+            if let Some(expression) =
+                volume_envelope_expression(&clip.volume_keyframes, timeline_duration)
+            {
+                chain.push_str(&format!(",volume='{expression}':eval=frame"));
+            }
+            let delay_ms = (clip.start_sec.max(0.0) * 1000.0).round() as u64;
+            if delay_ms > 0 {
+                chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+            }
+            chain.push_str(&format!("[{label}]"));
+            (pre_segments, chain)
+        }
+        AudioSourceKind::External { clip, track } => {
+            let source_duration = audio_clip_source_span(clip);
+            let timeline_duration = audio_clip_span(clip);
+            let speed = normalize_speed(clip.speed);
+            let atempo = atempo_filters(speed);
+            let gain = (clip.volume * track.volume).clamp(0.0, 1.0);
+            let fx = clip.audio_fx.filters();
+            let mut chain = format!(
+                "[{}:a]atrim=end={source_duration:.3},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fx}{atempo},volume={gain:.3}",
+                source.input_index
+            );
+            let fade_in = clip.fade_in_sec.clamp(0.0, timeline_duration);
+            if fade_in > 0.001 {
+                chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.3}"));
+            }
+            let fade_out = clip.fade_out_sec.clamp(0.0, timeline_duration);
+            if fade_out > 0.001 {
+                let fade_start = (timeline_duration - fade_out).max(0.0);
+                chain.push_str(&format!(",afade=t=out:st={fade_start:.3}:d={fade_out:.3}"));
+            }
+            if let Some(expression) =
+                volume_envelope_expression(&clip.volume_keyframes, timeline_duration)
+            {
+                chain.push_str(&format!(",volume='{expression}':eval=frame"));
+            }
+            let delay_ms = (clip.start_sec.max(0.0) * 1000.0).round() as u64;
+            if delay_ms > 0 {
+                chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+            }
+            chain.push_str(&format!("[{label}]"));
+            (Vec::new(), chain)
+        }
+    }
+}
+
+fn sidechain_compress_filter(ducking: &EditorDucking) -> String {
+    let sensitivity = if ducking.sensitivity.is_finite() {
+        ducking.sensitivity.clamp(0.0, 1.0)
+    } else {
+        default_duck_sensitivity()
+    };
+    let threshold_db = -30.0 + sensitivity * 18.0;
+    let threshold_lin = 10f64.powf(threshold_db / 20.0).clamp(0.000976563, 1.0);
+    let reduction = if ducking.reduction_db.is_finite() {
+        ducking.reduction_db.clamp(0.0, 24.0)
+    } else {
+        default_duck_amount()
+    };
+    let ratio = (2.0 + reduction).clamp(1.0, 20.0);
+    let attack = if ducking.attack_ms.is_finite() {
+        ducking.attack_ms.clamp(0.01, 2000.0)
+    } else {
+        default_duck_attack()
+    };
+    let release = if ducking.release_ms.is_finite() {
+        ducking.release_ms.clamp(0.01, 9000.0)
+    } else {
+        default_duck_release()
+    };
+    format!(
+        "sidechaincompress=threshold={threshold_lin:.6}:ratio={ratio:.2}:attack={attack:.1}:release={release:.1}:makeup=1:level_sc=1:knee=2.82843"
+    )
+}
+
+enum AudioMastering<'a> {
+    Raw,
+    Standard,
+    Normalized(&'a EditorAudioExportOptions),
+}
+
+fn append_audio_graph(
+    sources: &[AudioSource],
+    duration: f64,
+    options: EditorAudioExportOptions,
+    graph: &mut String,
+) -> Option<&'static str> {
+    if options.normalize_loudness {
+        let mastering = AudioMastering::Normalized(&options);
+        append_audio_graph_with_mastering(sources, duration, mastering, graph)
+    } else {
+        append_audio_graph_with_mastering(sources, duration, AudioMastering::Standard, graph)
+    }
+}
+
+fn append_audio_graph_with_mastering(
+    sources: &[AudioSource],
+    duration: f64,
+    mastering: AudioMastering,
+    graph: &mut String,
+) -> Option<&'static str> {
+    if sources.is_empty() {
+        return None;
+    }
+
+    let mut labels: Vec<String> = Vec::with_capacity(sources.len());
+    let mut voice_indices: Vec<usize> = Vec::new();
+    let mut duck_groups: Vec<(&str, EditorDucking, Vec<usize>)> = Vec::new();
+
+    for (index, source) in sources.iter().enumerate() {
+        let label = format!("a{index}");
+        let (pre_segments, chain) = audio_source_chain(source, &label);
+        for segment in pre_segments {
+            graph.push_str(&format!(";{segment}"));
+        }
+        graph.push_str(&format!(";{chain}"));
+        labels.push(label);
+        if let AudioSourceKind::External { track, .. } = &source.kind {
+            if track.role == EditorAudioTrackRole::Voz {
+                voice_indices.push(index);
+            }
+            if track.ducking.enabled && track.role != EditorAudioTrackRole::Voz {
+                if let Some(group) = duck_groups
+                    .iter_mut()
+                    .find(|(track_id, _, _)| *track_id == track.id.as_str())
+                {
+                    group.2.push(index);
+                } else {
+                    duck_groups.push((track.id.as_str(), track.ducking.clone(), vec![index]));
+                }
+            }
+        }
+    }
+
+    let mut final_labels: Vec<Option<String>> = labels.iter().cloned().map(Some).collect();
+    let ducking_active = !voice_indices.is_empty() && !duck_groups.is_empty();
+
+    if ducking_active {
+        let mut sidechain_labels: Vec<String> = Vec::new();
+        for &index in &voice_indices {
+            let label = &labels[index];
+            let main_label = format!("{label}main");
+            let sc_label = format!("{label}sc");
+            graph.push_str(&format!(";[{label}]asplit=2[{main_label}][{sc_label}]"));
+            final_labels[index] = Some(main_label);
+            sidechain_labels.push(sc_label);
+        }
+
+        let bus_label = if sidechain_labels.len() == 1 {
+            sidechain_labels[0].clone()
+        } else {
+            let inputs = sidechain_labels
+                .iter()
+                .map(|label| format!("[{label}]"))
+                .collect::<String>();
+            graph.push_str(&format!(
+                ";{inputs}amix=inputs={}:duration=longest:normalize=0[voicebus]",
+                sidechain_labels.len()
+            ));
+            "voicebus".to_string()
+        };
+
+        let sidechain_for_group: Vec<String> = if duck_groups.len() == 1 {
+            vec![bus_label]
+        } else {
+            let outputs = (0..duck_groups.len())
+                .map(|index| format!("[scg{index}]"))
+                .collect::<String>();
+            graph.push_str(&format!(
+                ";[{bus_label}]asplit={}{outputs}",
+                duck_groups.len()
+            ));
+            (0..duck_groups.len())
+                .map(|index| format!("scg{index}"))
+                .collect()
+        };
+
+        for (group_index, (_, ducking, source_indices)) in duck_groups.iter().enumerate() {
+            let bed_label = if source_indices.len() == 1 {
+                labels[source_indices[0]].clone()
+            } else {
+                let bed = format!("duckbed{group_index}");
+                let inputs = source_indices
+                    .iter()
+                    .map(|index| format!("[{}]", labels[*index]))
+                    .collect::<String>();
+                graph.push_str(&format!(
+                    ";{inputs}amix=inputs={}:duration=longest:normalize=0[{bed}]",
+                    source_indices.len()
+                ));
+                bed
+            };
+            let ducked_label = format!("duck{group_index}");
+            let compress = sidechain_compress_filter(ducking);
+            graph.push_str(&format!(
+                ";[{bed_label}][{}]{compress}[{ducked_label}]",
+                sidechain_for_group[group_index]
+            ));
+            for (position, &source_index) in source_indices.iter().enumerate() {
+                final_labels[source_index] = if position == 0 {
+                    Some(ducked_label.clone())
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    let final_labels: Vec<String> = final_labels.into_iter().flatten().collect();
+    if final_labels.is_empty() {
+        return None;
+    }
+
+    let normalization = match mastering {
+        AudioMastering::Raw => String::new(),
+        AudioMastering::Standard => ",alimiter=limit=0.98:level=false".to_string(),
+        AudioMastering::Normalized(options) => {
+            if let Some(gain_db) = options.linear_gain_db.filter(|value| value.is_finite()) {
+                let peak = if options.true_peak_dbtp.is_finite() {
+                    options.true_peak_dbtp.clamp(-9.0, 0.0)
+                } else {
+                    DEFAULT_TRUE_PEAK_DBTP
+                };
+                let linear_limit = 10f64.powf(peak / 20.0).clamp(0.06, 1.0);
+                format!(
+                    ",volume={:.3}dB,alimiter=limit={linear_limit:.6}:level=false",
+                    gain_db.clamp(-60.0, 60.0)
+                )
+            } else {
+                loudness_normalization_filters(options.target_lufs, options.true_peak_dbtp)
+            }
+        }
+    };
+
+    if final_labels.len() == 1 {
+        graph.push_str(&format!(
+            ";[{}]apad,atrim=0:{duration:.3}{normalization}[aout]",
+            final_labels[0]
+        ));
+    } else {
+        let inputs = final_labels
+            .iter()
+            .map(|label| format!("[{label}]"))
+            .collect::<String>();
+        graph.push_str(&format!(
+            ";{inputs}amix=inputs={}:duration=longest:normalize=0,apad,atrim=0:{duration:.3}{normalization}[aout]",
+            final_labels.len()
+        ));
+    }
+    Some("aout")
+}
+
+/// Construye FFmpeg para renderizar solo la mezcla de audio sin masterizar.
+/// Se usa para medir loudness y aplicar después una ganancia lineal exacta.
+pub fn build_editor_audio_premix_args(
+    project: &EditorProject,
+    output: &Path,
+) -> Result<Option<Vec<String>>> {
+    validate_editor_project(project)?;
+    let assets: HashMap<&str, &EditorAsset> = project
+        .assets
+        .iter()
+        .map(|asset| (asset.id.as_str(), asset))
+        .collect();
+    let tracks: HashMap<&str, (usize, bool, f64)> = project
+        .video_tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            (
+                track.id.as_str(),
+                (index, track.hidden, track.opacity.clamp(0.0, 1.0)),
+            )
+        })
+        .collect();
+    let audio_tracks: HashMap<&str, &EditorAudioTrack> = project
+        .audio_tracks
+        .iter()
+        .map(|track| (track.id.as_str(), track))
+        .collect();
+    let render_clips = collect_render_clips(project, &tracks, &assets)?;
+    let (previous_indices, next_indices) = neighbor_indices(&render_clips);
+    let duration = editor_duration(project);
+    if duration <= 0.0 {
+        return Err(Error::InvalidDuration(duration));
+    }
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    let mut sources: Vec<AudioSource> = Vec::new();
+
+    for (index, entry) in render_clips.iter().enumerate() {
+        if !entry.asset.has_audio || entry.clip.muted || entry.clip.volume <= 0.001 {
+            continue;
+        }
+        let input_index = sources.len();
+        let source_duration = clip_source_span(entry.clip);
+        if entry.clip.trim_start_sec > 0.0 {
+            args.push("-ss".into());
+            args.push(format!("{:.3}", entry.clip.trim_start_sec));
+        }
+        args.push("-t".into());
+        args.push(format!("{source_duration:.3}"));
+        args.push("-i".into());
+        args.push(entry.asset.path.clone());
+        let transition_in = previous_indices[index]
+            .and_then(|previous| effective_transition(&render_clips, previous, index));
+        let transition_out =
+            next_indices[index].and_then(|next| effective_transition(&render_clips, index, next));
+        sources.push(AudioSource {
+            input_index,
+            kind: AudioSourceKind::Clip {
+                clip: entry.clip,
+                transition_in: transition_in.map(|(duration, _)| duration),
+                transition_out: transition_out.map(|(duration, _)| duration),
+            },
+        });
+    }
+
+    for audio_clip in &project.audio_clips {
+        let Some(track) = audio_tracks.get(audio_clip.track_id.as_str()).copied() else {
+            continue;
+        };
+        if track.muted || audio_clip.volume <= 0.001 {
+            continue;
+        }
+        let Some(asset) = assets.get(audio_clip.asset_id.as_str()).copied() else {
+            continue;
+        };
+        let input_index = sources.len();
+        let clip_duration = (audio_clip.trim_end_sec - audio_clip.trim_start_sec).max(0.01);
+        if audio_clip.trim_start_sec > 0.0 {
+            args.push("-ss".into());
+            args.push(format!("{:.3}", audio_clip.trim_start_sec));
+        }
+        args.push("-t".into());
+        args.push(format!("{clip_duration:.3}"));
+        args.push("-i".into());
+        args.push(asset.path.clone());
+        sources.push(AudioSource {
+            input_index,
+            kind: AudioSourceKind::External {
+                clip: audio_clip,
+                track,
+            },
+        });
+    }
+
+    if sources.is_empty() {
+        return Ok(None);
+    }
+
+    let mut graph = String::new();
+    append_audio_graph_with_mastering(&sources, duration, AudioMastering::Raw, &mut graph);
+    let graph = graph.trim_start_matches(';').to_string();
+    args.extend([
+        "-filter_complex".into(),
+        graph,
+        "-map".into(),
+        "[aout]".into(),
+        "-vn".into(),
+        "-c:a".into(),
+        "pcm_s16le".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        output.to_string_lossy().to_string(),
+    ]);
+    Ok(Some(args))
+}
+
+fn push_editor_rate(args: &mut Vec<String>, maxrate: Option<u32>, bufsize: Option<u32>) {
+    if let Some(kbps) = maxrate {
+        args.extend(["-maxrate".into(), format!("{kbps}k")]);
+    }
+    if let Some(kbps) = bufsize {
+        args.extend(["-bufsize".into(), format!("{kbps}k")]);
+    }
+}
+
+fn format_fps(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 0.0005 {
+        format!("{}", fps.round() as u32)
+    } else {
+        format!("{fps:.3}")
+    }
+}
+
+/// Ruta temporal del archivo ASS que se quema durante la exportación.
+pub fn editor_titles_path(output: &Path) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    output.hash(&mut hasher);
+    let hash = hasher.finish();
+    std::env::temp_dir().join(format!("vc-titles-{hash:016x}.ass"))
+}
+
+/// Escribe los títulos del proyecto en un archivo ASS temporal.
+pub fn write_editor_titles(project: &EditorProject, output: &Path) -> Result<Option<PathBuf>> {
+    if project.titles.is_empty() {
+        return Ok(None);
+    }
+    let path = editor_titles_path(output);
+    let script = editor_titles_script(project);
+    fs::write(&path, script).map_err(|error| {
+        Error::Other(format!(
+            "No se pudo escribir el archivo de títulos: {error}"
+        ))
+    })?;
+    Ok(Some(path))
+}
+
+fn editor_titles_script(project: &EditorProject) -> String {
+    let width = project.canvas.width.max(2);
+    let height = project.canvas.height.max(2);
+    let mut script = String::new();
+    script.push_str("[Script Info]\n");
+    script.push_str("ScriptType: v4.00+\n");
+    script.push_str(&format!("PlayResX: {width}\n"));
+    script.push_str(&format!("PlayResY: {height}\n"));
+    script.push_str("WrapStyle: 0\n");
+    script.push_str("ScaledBorderAndShadow: yes\n");
+    script.push_str("\n[V4+ Styles]\n");
+    script.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
+    script.push_str("Style: VC,Inter,64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,0,0,5,40,40,40,1\n");
+    script.push_str("\n[Events]\n");
+    script.push_str(
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+
+    for title in &project.titles {
+        let duration = title.end_sec - title.start_sec;
+        if !duration.is_finite() || duration <= 0.0 {
+            continue;
+        }
+        let fade_in = title.fade_in_sec.clamp(0.0, duration).max(0.0);
+        let fade_out = title.fade_out_sec.clamp(0.0, duration).max(0.0);
+        let mut tags = String::new();
+        tags.push_str(&format!(
+            "\\an5\\pos({:.0},{:.0})",
+            title.x.clamp(0.0, 1.0) * width as f64,
+            title.y.clamp(0.0, 1.0) * height as f64
+        ));
+        tags.push_str(&format!(
+            "\\fn{}\\fs{:.0}",
+            title.font_family.replace(['{', '}', '\\'], ""),
+            title.font_size.clamp(4.0, 1000.0)
+        ));
+        tags.push_str(if title.bold { "\\b1" } else { "\\b0" });
+        tags.push_str(&format!("\\c{}", ass_color(&title.color)));
+        match &title.background {
+            Some(background) => {
+                let padding = (title.font_size * 0.14).round().max(2.0);
+                tags.push_str(&format!("\\bord{padding:.0}"));
+                tags.push_str(&format!("\\3c{}", ass_color(background)));
+                tags.push_str(&format!(
+                    "\\3a{}",
+                    ass_alpha(1.0 - title.background_opacity.clamp(0.0, 1.0))
+                ));
+            }
+            None => tags.push_str("\\bord0\\shad0"),
+        }
+        let (in_ms, out_ms) = if fade_in > 0.0 || fade_out > 0.0 {
+            (
+                (fade_in * 1000.0).round() as u64,
+                (fade_out * 1000.0).round() as u64,
+            )
+        } else {
+            (0, 0)
+        };
+        if in_ms > 0 || out_ms > 0 {
+            tags.push_str(&format!("\\fad({in_ms},{out_ms})"));
+        }
+        let text = escape_ass_text(&title.text);
+        if text.trim().is_empty() {
+            continue;
+        }
+        script.push_str(&format!(
+            "Dialogue: 0,{},{},VC,,0,0,0,,{{{tags}}}{text}\n",
+            ass_time(title.start_sec),
+            ass_time(title.end_sec)
+        ));
+    }
+    script
+}
+
+fn ass_color(hex: &str) -> String {
+    let value = hex.trim_start_matches('#');
+    if value.len() != 6 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return "&H00FFFFFF&".to_string();
+    }
+    let red = &value[0..2];
+    let green = &value[2..4];
+    let blue = &value[4..6];
+    format!("&H00{blue}{green}{red}&")
+}
+
+fn ass_alpha(opacity: f64) -> String {
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("&H{alpha:02X}&")
+}
+
+fn ass_time(seconds: f64) -> String {
+    let total_centis = (seconds.max(0.0) * 100.0).round() as u64;
+    let centis = total_centis % 100;
+    let total_secs = total_centis / 100;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hours = total_mins / 60;
+    format!("{hours}:{mins:02}:{secs:02}.{centis:02}")
+}
+
+fn escape_ass_text(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\r' => {}
+            '\n' => out.push_str("\\N"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_speed() -> f64 {
+    1.0
+}
+
+fn default_chroma_color() -> String {
+    "#00ff00".to_string()
+}
+
+fn default_chroma_similarity() -> f64 {
+    0.25
+}
+
+fn default_chroma_blend() -> f64 {
+    0.15
+}
+
+fn normalize_speed(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+    } else {
+        1.0
+    }
+}
+
+fn normalized_speed_points(keyframes: &[EditorSpeedKeyframe]) -> Vec<(f64, f64)> {
+    let mut points: Vec<(f64, f64)> = keyframes
+        .iter()
+        .filter(|point| {
+            point.progress.is_finite()
+                && point.speed.is_finite()
+                && point.speed >= MIN_CLIP_SPEED
+                && point.speed <= MAX_CLIP_SPEED
+        })
+        .map(|point| (point.progress.clamp(0.0, 1.0), point.speed))
+        .collect();
+    points.sort_by(|left, right| left.0.total_cmp(&right.0));
+    points.dedup_by(|left, right| (left.0 - right.0).abs() < 0.0005);
+    points.truncate(32);
+    points
+}
+
+fn speed_on_curve(points: &[(f64, f64)], base_speed: f64, progress: f64) -> f64 {
+    if points.is_empty() {
+        return normalize_speed(base_speed);
+    }
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= points[0].0 {
+        return points[0].1;
+    }
+    let last = points[points.len() - 1];
+    if progress >= last.0 {
+        return last.1;
+    }
+    for pair in points.windows(2) {
+        let (start_progress, start_speed) = pair[0];
+        let (end_progress, end_speed) = pair[1];
+        if progress <= end_progress {
+            let span = (end_progress - start_progress).max(0.0001);
+            let mix = (progress - start_progress) / span;
+            return normalize_speed(start_speed + (end_speed - start_speed) * mix);
+        }
+    }
+    last.1
+}
+
+/// Duración en la timeline de un clip de video (en segundos).
+pub fn clip_timeline_duration(clip: &EditorClip) -> f64 {
+    let source_span = (clip.trim_end_sec - clip.trim_start_sec).max(0.0);
+    if source_span <= 0.0 {
+        return 0.0;
+    }
+    let points = normalized_speed_points(&clip.speed_keyframes);
+    if points.is_empty() {
+        return source_span / normalize_speed(clip.speed);
+    }
+    let step_source = source_span / SPEED_RAMP_STEPS as f64;
+    let mut total = 0.0;
+    for step in 0..SPEED_RAMP_STEPS {
+        let progress = (step as f64 + 0.5) / SPEED_RAMP_STEPS as f64;
+        let speed = speed_on_curve(&points, clip.speed, progress);
+        total += step_source / speed;
+    }
+    total
+}
+
+/// Duración en la timeline de un clip de audio externo.
+pub fn audio_clip_timeline_duration(clip: &EditorAudioClip) -> f64 {
+    let source_span = (clip.trim_end_sec - clip.trim_start_sec).max(0.0);
+    (source_span / normalize_speed(clip.speed)).max(0.0)
+}
+
+fn default_duck_amount() -> f64 {
+    12.0
+}
+
+fn default_duck_attack() -> f64 {
+    20.0
+}
+
+fn default_duck_release() -> f64 {
+    350.0
+}
+
+fn default_duck_sensitivity() -> f64 {
+    0.5
+}
+
+fn default_fps() -> f64 {
+    30.0
+}
+
+fn default_opacity() -> f64 {
+    1.0
+}
+
+fn default_volume() -> f64 {
+    1.0
+}
+
+fn default_background_opacity() -> f64 {
+    0.55
+}
+
+fn default_font_family() -> String {
+    "Inter".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn project() -> EditorProject {
+        EditorProject {
+            version: EDITOR_SCHEMA_VERSION,
+            name: "Prueba".into(),
+            canvas: EditorCanvas {
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            video_tracks: vec![
+                EditorVideoTrack {
+                    id: "V1".into(),
+                    hidden: false,
+                    opacity: 1.0,
+                },
+                EditorVideoTrack {
+                    id: "V2".into(),
+                    hidden: false,
+                    opacity: 1.0,
+                },
+            ],
+            clips: vec![
+                EditorClip {
+                    id: "c1".into(),
+                    asset_id: "a1".into(),
+                    track_id: "V1".into(),
+                    start_sec: 0.0,
+                    trim_start_sec: 0.0,
+                    trim_end_sec: 4.0,
+                    fit: EditorFit::Fit,
+                    transform: EditorTransform {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                        opacity: 1.0,
+                    },
+                    transition_in: None,
+                    muted: false,
+                    volume: 1.0,
+                    video_fade_in_sec: 0.0,
+                    video_fade_out_sec: 0.0,
+                    audio_fade_in_sec: 0.0,
+                    audio_fade_out_sec: 0.0,
+                    volume_keyframes: vec![],
+                    audio_fx: AudioFx::default(),
+                    speed: 1.0,
+                    speed_keyframes: vec![],
+                    transform_keyframes: vec![],
+                    crop: EditorCrop::default(),
+                    flip_h: false,
+                    flip_v: false,
+                    rotation: 0,
+                    color: EditorColor::default(),
+                    chroma_key: EditorChromaKey::default(),
+                    lut_path: None,
+                    lut_intensity: 100.0,
+                },
+                EditorClip {
+                    id: "c2".into(),
+                    asset_id: "a2".into(),
+                    track_id: "V2".into(),
+                    start_sec: 2.0,
+                    trim_start_sec: 0.0,
+                    trim_end_sec: 3.0,
+                    fit: EditorFit::Fit,
+                    transform: EditorTransform {
+                        x: 0.5,
+                        y: 0.5,
+                        width: 0.4,
+                        height: 0.4,
+                        opacity: 0.8,
+                    },
+                    transition_in: None,
+                    muted: false,
+                    volume: 1.0,
+                    video_fade_in_sec: 0.0,
+                    video_fade_out_sec: 0.0,
+                    audio_fade_in_sec: 0.0,
+                    audio_fade_out_sec: 0.0,
+                    volume_keyframes: vec![],
+                    audio_fx: AudioFx::default(),
+                    speed: 1.0,
+                    speed_keyframes: vec![],
+                    transform_keyframes: vec![],
+                    crop: EditorCrop::default(),
+                    flip_h: false,
+                    flip_v: false,
+                    rotation: 0,
+                    color: EditorColor::default(),
+                    chroma_key: EditorChromaKey::default(),
+                    lut_path: None,
+                    lut_intensity: 100.0,
+                },
+            ],
+            audio_tracks: vec![],
+            audio_clips: vec![],
+            titles: vec![],
+            graphics: vec![],
+            assets: vec![
+                EditorAsset {
+                    id: "a1".into(),
+                    path: "/tmp/uno.mp4".into(),
+                    kind: EditorAssetKind::Video,
+                    has_audio: true,
+                    is_hdr: false,
+                    animated: false,
+                },
+                EditorAsset {
+                    id: "a2".into(),
+                    path: "/tmp/dos.mp4".into(),
+                    kind: EditorAssetKind::Video,
+                    has_audio: true,
+                    is_hdr: false,
+                    animated: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn duration_is_timeline_end() {
+        assert!((editor_duration(&project()) - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn image_clip_is_looped_and_keeps_alpha() {
+        let mut project = project();
+        project.assets[1].kind = EditorAssetKind::Image;
+        project.assets[1].has_audio = false;
+        project.assets[1].path = "/tmp/logo.png".into();
+        project.video_tracks[1].opacity = 0.5;
+        project.clips[1].transform.opacity = 0.8;
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-loop" && pair[1] == "1")
+        );
+        assert!(args.iter().any(|arg| arg == "/tmp/logo.png"));
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].as_str())
+            .unwrap();
+        assert!(graph.contains("black@0"));
+        assert!(graph.contains("colorchannelmixer=aa=0.400"));
+    }
+
+    #[test]
+    fn args_include_layers_and_audio_mix() {
+        let args = build_editor_args(
+            &project(),
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("overlay=0:0"));
+        assert!(graph.contains("overlay=960:540"));
+        assert!(graph.contains("amix=inputs=2"));
+        assert!(graph.contains("colorchannelmixer=aa=0.800"));
+        assert!(args.iter().any(|arg| arg == "libx264"));
+        assert_eq!(args.last().unwrap(), "/tmp/salida.mp4");
+    }
+
+    #[test]
+    fn muted_clip_is_not_in_audio_mix() {
+        let mut project = project();
+        project.clips[1].muted = true;
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(!graph.contains("amix=inputs=2"));
+        assert!(graph.contains("apad"));
+    }
+
+    #[test]
+    fn external_audio_is_faded_and_mixed() {
+        let mut project = project();
+        project.audio_tracks = vec![EditorAudioTrack {
+            id: "A1".into(),
+            volume: 0.8,
+            muted: false,
+            role: EditorAudioTrackRole::Neutral,
+            ducking: EditorDucking::default(),
+        }];
+        project.audio_clips = vec![EditorAudioClip {
+            id: "ac1".into(),
+            asset_id: "a1".into(),
+            track_id: "A1".into(),
+            start_sec: 1.0,
+            trim_start_sec: 0.0,
+            trim_end_sec: 2.0,
+            volume: 1.0,
+            fade_in_sec: 0.5,
+            fade_out_sec: 0.5,
+            volume_keyframes: vec![],
+            audio_fx: AudioFx::default(),
+            speed: 1.0,
+        }];
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("afade=t=in:st=0:d=0.500"));
+        assert!(graph.contains("afade=t=out:st=1.500:d=0.500"));
+        assert!(graph.contains("adelay=1000|1000"));
+        assert!(graph.contains("amix=inputs=3"));
+        assert!(graph.contains("volume=0.800"));
+    }
+
+    #[test]
+    fn fadeblack_transition_adds_video_and_audio_fades() {
+        let mut project = project();
+        project.clips[1].track_id = "V1".into();
+        project.clips[1].start_sec = 3.5;
+        project.clips[1].transition_in = Some(EditorTransition {
+            kind: EditorTransitionType::Fadeblack,
+            duration_sec: 0.5,
+        });
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("fade=t=in:st=0.250:d=0.250:alpha=1"));
+        assert!(graph.contains("fade=t=out:st=3.500:d=0.250:alpha=1"));
+        assert!(graph.contains("afade=t=in:st=0:d=0.500"));
+        assert!(graph.contains("afade=t=out:st=3.500:d=0.500"));
+    }
+
+    #[test]
+    fn slide_transition_uses_time_expression() {
+        let mut project = project();
+        project.clips[1].track_id = "V1".into();
+        project.clips[1].start_sec = 3.5;
+        project.clips[1].transition_in = Some(EditorTransition {
+            kind: EditorTransitionType::SlideLeft,
+            duration_sec: 0.5,
+        });
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("(t-3.500)"));
+        assert!(graph.contains("overlay="));
+    }
+
+    #[test]
+    fn titles_are_written_as_ass_and_burned() {
+        let mut project = project();
+        project.canvas.width = 1280;
+        project.canvas.height = 720;
+        project.titles.push(EditorTitle {
+            start_sec: 0.5,
+            end_sec: 3.0,
+            text: "Hola\nMundo".into(),
+            x: 0.5,
+            y: 0.82,
+            font_size: 64.0,
+            color: "#ff8800".into(),
+            background: Some("#000000".into()),
+            background_opacity: 0.5,
+            font_family: "DejaVu Sans".into(),
+            bold: true,
+            fade_in_sec: 0.2,
+            fade_out_sec: 0.3,
+        });
+
+        let output = PathBuf::from("/tmp/vc titles test.mp4");
+        let args = build_editor_args(&project, EditorExportQuality::High, &output).unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        let titles_path = editor_titles_path(&output);
+        assert!(graph.contains(&format!("ass=filename='{}'", titles_path.to_string_lossy())));
+
+        let script = std::fs::read_to_string(&titles_path).unwrap();
+        assert!(script.contains("PlayResX: 1280"));
+        assert!(script.contains("\\pos(640,590)"));
+        assert!(script.contains("\\fnDejaVu Sans\\fs64"));
+        assert!(script.contains("\\c&H000088ff&"));
+        assert!(script.contains("\\3a&H80&"));
+        assert!(script.contains("\\fad(200,300)"));
+        assert!(script.contains("Hola\\NMundo"));
+        assert!(script.contains("0:00:00.50,0:00:03.00"));
+
+        let _ = std::fs::remove_file(&titles_path);
+    }
+
+    #[test]
+    fn social_target_resizes_and_caps_bitrate() {
+        let args = build_editor_args_with_target(
+            &project(),
+            EditorExportQuality::High,
+            Some(EditorExportTarget {
+                width: 1080,
+                height: 1920,
+                fill: EditorExportFill::Fill,
+                maxrate_kbps: Some(20_000),
+                bufsize_kbps: Some(40_000),
+                audio_bitrate_kbps: 192,
+                fps_max: 60.0,
+            }),
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(
+            graph.contains("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920")
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-maxrate", "20000k"]));
+        assert!(args.windows(2).any(|pair| pair == ["-bufsize", "40000k"]));
+        assert!(args.windows(2).any(|pair| pair == ["-b:a", "192k"]));
+    }
+
+    #[test]
+    fn social_target_can_fit_with_black_bars() {
+        let mut project = project();
+        project.canvas.fps = 60.0;
+        let args = build_editor_args_with_target(
+            &project,
+            EditorExportQuality::High,
+            Some(EditorExportTarget {
+                width: 1080,
+                height: 1920,
+                fill: EditorExportFill::Fit,
+                maxrate_kbps: None,
+                bufsize_kbps: None,
+                audio_bitrate_kbps: 128,
+                fps_max: 30.0,
+            }),
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(
+            graph.contains("scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920")
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-r", "30"]));
+    }
+    #[test]
+    fn clip_fades_and_volume_keyframes_are_exported() {
+        let mut project = project();
+        project.clips[0].video_fade_in_sec = 0.5;
+        project.clips[0].video_fade_out_sec = 0.75;
+        project.clips[0].audio_fade_in_sec = 0.4;
+        project.clips[0].audio_fade_out_sec = 0.6;
+        project.clips[0].volume_keyframes = vec![
+            EditorVolumeKeyframe {
+                time_sec: 0.0,
+                volume: 1.0,
+            },
+            EditorVolumeKeyframe {
+                time_sec: 1.0,
+                volume: 0.2,
+            },
+            EditorVolumeKeyframe {
+                time_sec: 3.0,
+                volume: 1.0,
+            },
+        ];
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("fade=t=in:st=0:d=0.500:alpha=1"));
+        assert!(graph.contains("fade=t=out:st=3.250:d=0.750:alpha=1"));
+        assert!(graph.contains("afade=t=in:st=0:d=0.400"));
+        assert!(graph.contains("afade=t=out:st=3.400:d=0.600"));
+        assert!(graph.contains("volume='if(lt(t\\,1.000)"));
+        assert!(graph.contains("eval=frame"));
+    }
+
+    #[test]
+    fn new_transitions_use_their_own_filters() {
+        fn graph_for(kind: EditorTransitionType) -> String {
+            let mut project = project();
+            project.clips[1].track_id = "V1".into();
+            project.clips[1].start_sec = 3.5;
+            project.clips[1].transition_in = Some(EditorTransition {
+                kind,
+                duration_sec: 0.5,
+            });
+            let args = build_editor_args(
+                &project,
+                EditorExportQuality::High,
+                &PathBuf::from("/tmp/salida.mp4"),
+            )
+            .unwrap();
+            args.iter()
+                .position(|arg| arg == "-filter_complex")
+                .map(|index| args[index + 1].clone())
+                .unwrap()
+        }
+
+        assert!(
+            graph_for(EditorTransitionType::Fadewhite)
+                .contains("fade=t=in:st=0.250:d=0.250:alpha=1")
+        );
+        assert!(graph_for(EditorTransitionType::WipeLeft).contains("geq="));
+        assert!(graph_for(EditorTransitionType::WipeLeft).contains("if(lt(X\\,1920*"));
+        assert!(graph_for(EditorTransitionType::Circle).contains("pow(X-"));
+        assert!(graph_for(EditorTransitionType::Zoom).contains("zoompan="));
+        assert!(graph_for(EditorTransitionType::Zoom).contains("zoompan=z='1+0.12*(1-min(1\\,on/"));
+    }
+
+    #[test]
+    fn old_project_json_gets_audio_defaults() {
+        let raw = r#"{
+            "name": "Viejo",
+            "canvas": { "width": 1280, "height": 720, "fps": 30 },
+            "videoTracks": [{ "id": "V1" }],
+            "clips": [{
+                "id": "c1", "assetId": "a1", "trackId": "V1",
+                "startSec": 0, "trimStartSec": 0, "trimEndSec": 2,
+                "transform": { "x": 0, "y": 0, "width": 1, "height": 1 }
+            }],
+            "audioTracks": [{ "id": "A1", "volume": 1, "muted": false }],
+            "audioClips": [{
+                "id": "ac1", "assetId": "a1", "trackId": "A1",
+                "startSec": 0, "trimStartSec": 0, "trimEndSec": 2
+            }],
+            "assets": [{ "id": "a1", "path": "/tmp/a.mp4", "hasAudio": true }]
+        }"#;
+        let parsed: EditorProject = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.audio_tracks[0].role, EditorAudioTrackRole::Neutral);
+        assert!(!parsed.audio_tracks[0].ducking.enabled);
+        assert_eq!(parsed.audio_tracks[0].ducking.reduction_db, 12.0);
+        assert_eq!(parsed.audio_clips[0].audio_fx, AudioFx::default());
+        assert_eq!(parsed.clips[0].audio_fx, AudioFx::default());
+    }
+
+    #[test]
+    fn audio_fx_is_applied_to_clip_and_external_audio() {
+        let mut project = project();
+        let fx = AudioFx {
+            highpass_hz: 90.0,
+            denoise_db: 12.0,
+            compressor: true,
+            eq_preset: "voice".into(),
+            voice_leveling: crate::voice_leveler::VoiceLevelPreset::Balanced,
+            ..AudioFx::default()
+        };
+        project.clips[0].audio_fx = fx.clone();
+        project.clips[1].muted = true;
+        project.audio_tracks = vec![EditorAudioTrack {
+            id: "A1".into(),
+            volume: 1.0,
+            muted: false,
+            role: EditorAudioTrackRole::Neutral,
+            ducking: EditorDucking::default(),
+        }];
+        project.audio_clips = vec![EditorAudioClip {
+            id: "ac1".into(),
+            asset_id: "a1".into(),
+            track_id: "A1".into(),
+            start_sec: 0.0,
+            trim_start_sec: 0.0,
+            trim_end_sec: 2.0,
+            volume: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            volume_keyframes: vec![],
+            audio_fx: fx,
+            speed: 1.0,
+        }];
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert_eq!(graph.matches("highpass=f=90.0").count(), 2);
+        assert_eq!(graph.matches("afftdn=nr=12.0").count(), 2);
+        assert_eq!(graph.matches("compand=").count(), 2);
+        assert_eq!(graph.matches("equalizer=f=3000").count(), 2);
+        assert_eq!(graph.matches("dynaudnorm=").count(), 2);
+        assert_eq!(graph.matches("acompressor=").count(), 2);
+    }
+
+    #[test]
+    fn ducking_uses_voice_track_as_sidechain() {
+        let mut project = project();
+        project.clips[0].muted = true;
+        project.clips[1].muted = true;
+        let mut music_ducking = EditorDucking::default();
+        music_ducking.enabled = true;
+        music_ducking.reduction_db = 12.0;
+        music_ducking.sensitivity = 0.5;
+        project.audio_tracks = vec![
+            EditorAudioTrack {
+                id: "A1".into(),
+                volume: 1.0,
+                muted: false,
+                role: EditorAudioTrackRole::Voz,
+                ducking: EditorDucking::default(),
+            },
+            EditorAudioTrack {
+                id: "A2".into(),
+                volume: 1.0,
+                muted: false,
+                role: EditorAudioTrackRole::Musica,
+                ducking: music_ducking,
+            },
+        ];
+        project.audio_clips = vec![
+            EditorAudioClip {
+                id: "voice".into(),
+                asset_id: "a1".into(),
+                track_id: "A1".into(),
+                start_sec: 0.0,
+                trim_start_sec: 0.0,
+                trim_end_sec: 2.0,
+                volume: 1.0,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                volume_keyframes: vec![],
+                audio_fx: AudioFx::default(),
+                speed: 1.0,
+            },
+            EditorAudioClip {
+                id: "music".into(),
+                asset_id: "a1".into(),
+                track_id: "A2".into(),
+                start_sec: 0.0,
+                trim_start_sec: 0.0,
+                trim_end_sec: 4.0,
+                volume: 1.0,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                volume_keyframes: vec![],
+                audio_fx: AudioFx::default(),
+                speed: 1.0,
+            },
+        ];
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("[a0]asplit=2[a0main][a0sc]"));
+        assert!(graph.contains("[a1][a0sc]sidechaincompress=threshold="));
+        assert!(graph.contains("[duck0]"));
+        assert!(graph.contains("amix=inputs=2:duration=longest:normalize=0,apad"));
+        assert!(!graph.contains("amix=inputs=3"));
+    }
+
+    #[test]
+    fn ducking_does_nothing_without_voice_track() {
+        let mut project = project();
+        project.clips[0].muted = true;
+        project.clips[1].muted = true;
+        let mut ducking = EditorDucking::default();
+        ducking.enabled = true;
+        project.audio_tracks = vec![EditorAudioTrack {
+            id: "A1".into(),
+            volume: 1.0,
+            muted: false,
+            role: EditorAudioTrackRole::Musica,
+            ducking,
+        }];
+        project.audio_clips = vec![EditorAudioClip {
+            id: "music".into(),
+            asset_id: "a1".into(),
+            track_id: "A1".into(),
+            start_sec: 0.0,
+            trim_start_sec: 0.0,
+            trim_end_sec: 2.0,
+            volume: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            volume_keyframes: vec![],
+            audio_fx: AudioFx::default(),
+            speed: 1.0,
+        }];
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(!graph.contains("sidechaincompress"));
+    }
+
+    #[test]
+    fn loudness_normalization_adds_loudnorm_and_limiter() {
+        let args = build_editor_args_with_audio_options(
+            &project(),
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions {
+                normalize_loudness: true,
+                target_lufs: -12.0,
+                true_peak_dbtp: -2.0,
+                linear_gain_db: None,
+            },
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("loudnorm=I=-12.0:TP=-2.0:LRA=11:linear=true"));
+        assert!(graph.contains("alimiter=limit=0.794328:level=false"));
+    }
+
+    #[test]
+    fn linear_gain_replaces_loudnorm_with_volume_and_limiter() {
+        let args = build_editor_args_with_audio_options(
+            &project(),
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions {
+                normalize_loudness: true,
+                target_lufs: -14.0,
+                true_peak_dbtp: -1.0,
+                linear_gain_db: Some(3.25),
+            },
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("volume=3.250dB,alimiter=limit=0.891251:level=false"));
+        assert!(!graph.contains("loudnorm="));
+    }
+
+    #[test]
+    fn clip_speed_changes_duration_and_export_filters() {
+        let mut project = project();
+        project.clips[0].speed = 2.0;
+        project.clips[1].speed = 2.0;
+        assert!((clip_timeline_duration(&project.clips[0]) - 2.0).abs() < 0.001);
+        assert!((clip_timeline_duration(&project.clips[1]) - 1.5).abs() < 0.001);
+        assert!((editor_duration(&project) - 3.5).abs() < 0.001);
+
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("setpts=(PTS-STARTPTS)/2.0000"));
+        assert!(graph.contains("atempo=2.0000"));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "4.000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "3.500"]));
+    }
+
+    #[test]
+    fn external_audio_speed_uses_atempo_and_shortens_timeline() {
+        let mut project = project();
+        project.clips[0].muted = true;
+        project.clips[1].muted = true;
+        project.audio_tracks = vec![EditorAudioTrack {
+            id: "A1".into(),
+            volume: 1.0,
+            muted: false,
+            role: EditorAudioTrackRole::Neutral,
+            ducking: EditorDucking::default(),
+        }];
+        project.audio_clips = vec![EditorAudioClip {
+            id: "ac1".into(),
+            asset_id: "a1".into(),
+            track_id: "A1".into(),
+            start_sec: 0.0,
+            trim_start_sec: 0.0,
+            trim_end_sec: 2.0,
+            volume: 1.0,
+            fade_in_sec: 0.5,
+            fade_out_sec: 0.5,
+            volume_keyframes: vec![],
+            audio_fx: AudioFx::default(),
+            speed: 2.0,
+        }];
+        assert!((audio_clip_timeline_duration(&project.audio_clips[0]) - 1.0).abs() < 0.001);
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("atrim=end=2.000"));
+        assert!(graph.contains("atempo=2.0000"));
+        assert!(graph.contains("afade=t=out:st=0.500:d=0.500"));
+    }
+
+    #[test]
+    fn speed_ramp_builds_video_and_audio_segments() {
+        let mut project = project();
+        project.clips[0].speed_keyframes = vec![
+            EditorSpeedKeyframe {
+                progress: 0.0,
+                speed: 1.0,
+            },
+            EditorSpeedKeyframe {
+                progress: 0.5,
+                speed: 2.0,
+            },
+            EditorSpeedKeyframe {
+                progress: 1.0,
+                speed: 1.0,
+            },
+        ];
+        let duration = clip_timeline_duration(&project.clips[0]);
+        assert!(duration > 2.0 && duration < 4.0, "duration={duration}");
+
+        let args = build_editor_args_with_audio_options(
+            &project,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("split=24[vs0]"));
+        assert!(graph.contains("concat=n=24:v=1:a=0[vremap0]"));
+        assert!(graph.contains("asplit=24[asa0_0]"));
+        assert!(graph.contains("concat=n=24:v=0:a=1[aremappeda0]"));
+    }
+
+    #[test]
+    fn invalid_speed_is_rejected() {
+        let mut project = project();
+        project.clips[0].speed = 0.0;
+        let error = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("velocidad inválida"));
+    }
+
+    #[test]
+    fn animated_transform_generates_dynamic_expressions() {
+        let mut project = project();
+        project.clips[1].transform_keyframes = vec![
+            EditorTransformKeyframe {
+                time_sec: 0.0,
+                x: 0.5,
+                y: 0.5,
+                width: 0.4,
+                height: 0.4,
+                opacity: 1.0,
+            },
+            EditorTransformKeyframe {
+                time_sec: 2.0,
+                x: 0.2,
+                y: 0.3,
+                width: 0.5,
+                height: 0.5,
+                opacity: 0.5,
+            },
+        ];
+        project.canvas.width = 640;
+        project.canvas.height = 360;
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("scale=w=640*("), "graph={graph}");
+        assert!(graph.contains(":eval=frame"), "graph={graph}");
+        assert!(graph.contains("geq=r='r(X,Y)'"), "graph={graph}");
+        assert!(graph.contains("overlay=("), "graph={graph}");
+    }
+
+    #[test]
+    fn base_transform_keyframes_use_relative_time_and_track_opacity() {
+        let mut project = project();
+        project.canvas.width = 640;
+        project.canvas.height = 360;
+        project.video_tracks[0].opacity = 0.8;
+        project.clips[0].transform_keyframes = vec![
+            EditorTransformKeyframe {
+                time_sec: 0.0,
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                opacity: 1.0,
+            },
+            EditorTransformKeyframe {
+                time_sec: 4.0,
+                x: -0.1,
+                y: -0.1,
+                width: 1.2,
+                height: 1.2,
+                opacity: 0.6,
+            },
+        ];
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("scale=w='iw*("), "graph={graph}");
+        assert!(graph.contains("alpha(X,Y)*("), "graph={graph}");
+        assert!(graph.contains("0.80000"), "graph={graph}");
+    }
+
+    #[test]
+    fn crop_flip_and_rotation_add_geometry_filters() {
+        let mut project = project();
+        project.clips[0].crop = EditorCrop {
+            left: 0.1,
+            top: 0.05,
+            right: 0.15,
+            bottom: 0.05,
+        };
+        project.clips[0].flip_h = true;
+        project.clips[0].rotation = 90;
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("crop=iw*0.7500:ih*0.9000:iw*0.1000:ih*0.0500"));
+        assert!(graph.contains(",hflip"));
+        assert!(graph.contains(",transpose=1"));
+    }
+
+    #[test]
+    fn color_adjustments_generate_filters() {
+        let mut project = project();
+        project.clips[0].color = EditorColor {
+            brightness: 10.0,
+            contrast: 20.0,
+            saturation: 120.0,
+            temperature: 30.0,
+            tint: -10.0,
+            sharpness: 50.0,
+        };
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("eq=contrast=1.2000:brightness=0.1000:saturation=1.2000"));
+        assert!(graph.contains("colorbalance=rm=0.1050:bm=-0.1050:gm=0.0300"));
+        assert!(graph.contains("unsharp=5:5:0.750:5:5:0"));
+    }
+
+    #[test]
+    fn lut_full_and_blend_intensity() {
+        let mut project = project();
+        project.clips[0].lut_path = Some("/tmp/mi-lut.cube".into());
+        project.clips[0].lut_intensity = 100.0;
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("lut3d=file='/tmp/mi-lut.cube':interp=tetrahedral"));
+        assert!(!graph.contains("blend=all_expr="));
+
+        project.clips[0].lut_intensity = 50.0;
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("split=2[colorbase0][colorlutin0]"));
+        assert!(graph.contains("blend=all_expr='A*(1-0.5000)+B*0.5000'"));
+    }
+
+    #[test]
+    fn tonemap_options_change_hdr_filter() {
+        let mut project = project();
+        project.assets[0].is_hdr = true;
+        let args = build_editor_args_with_render_options(
+            &project,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap {
+                algorithm: EditorTonemapAlgorithm::Mobius,
+                desat: 0.5,
+                peak: 1000.0,
+            },
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("tonemap=tonemap=mobius:desat=0.50:peak=1000.0"));
+
+        let default_args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let default_graph = default_args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| default_args[index + 1].clone())
+            .unwrap();
+        assert!(default_graph.contains("tonemap=tonemap=hable:desat=0"));
+    }
+
+    #[test]
+    fn animated_image_uses_stream_loop_input() {
+        let mut project = project();
+        project.assets[1].kind = EditorAssetKind::Image;
+        project.assets[1].has_audio = false;
+        project.assets[1].animated = true;
+        project.assets[1].path = "/tmp/anim.gif".into();
+        project.canvas.width = 640;
+        project.canvas.height = 360;
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let anim_position = args.iter().position(|arg| arg == "/tmp/anim.gif").unwrap();
+        assert!(
+            args[..anim_position]
+                .windows(2)
+                .any(|pair| pair == ["-stream_loop", "-1"])
+        );
+        assert_eq!(args.iter().filter(|arg| *arg == "-loop").count(), 0);
+    }
+
+    #[test]
+    fn chroma_key_and_despill_filters_are_exported() {
+        let mut project = project();
+        project.clips[0].chroma_key = EditorChromaKey {
+            enabled: true,
+            color: "#00ff00".into(),
+            similarity: 0.3,
+            blend: 0.1,
+            spill: 0.2,
+        };
+        let args = build_editor_args(
+            &project,
+            EditorExportQuality::High,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("chromakey=color=0x00ff00:similarity=0.300:blend=0.100"));
+        assert!(graph.contains("despill=type=green:mix=0.20"));
+    }
+
+    #[test]
+    fn extra_export_formats_generated_arguments() {
+        let webm = build_editor_args_with_encoder_and_format(
+            &project(),
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libvpx-vp9",
+            EditorOutputFormat {
+                container: EditorExportContainer::Webm,
+                video_codec: EditorExportVideoCodec::Vp9,
+                audio_codec: EditorExportAudioCodec::Opus,
+                audio_bitrate_kbps: Some(128),
+            },
+            &PathBuf::from("/tmp/salida.webm"),
+        )
+        .unwrap();
+        assert!(webm.iter().any(|arg| arg == "libvpx-vp9"));
+        assert!(webm.windows(2).any(|pair| pair == ["-c:a", "libopus"]));
+        assert!(webm.windows(2).any(|pair| pair == ["-b:a", "128k"]));
+        assert!(!webm.iter().any(|arg| arg == "-movflags"));
+
+        let mkv = build_editor_args_with_encoder_and_format(
+            &project(),
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx264",
+            EditorOutputFormat {
+                container: EditorExportContainer::Mkv,
+                video_codec: EditorExportVideoCodec::H264,
+                audio_codec: EditorExportAudioCodec::Flac,
+                audio_bitrate_kbps: None,
+            },
+            &PathBuf::from("/tmp/salida.mkv"),
+        )
+        .unwrap();
+        assert!(mkv.windows(2).any(|pair| pair == ["-c:a", "flac"]));
+
+        let hevc = build_editor_args_with_encoder_and_format(
+            &project(),
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx265",
+            EditorOutputFormat {
+                container: EditorExportContainer::Mp4,
+                video_codec: EditorExportVideoCodec::Hevc,
+                audio_codec: EditorExportAudioCodec::Aac,
+                audio_bitrate_kbps: Some(192),
+            },
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        assert!(hevc.windows(2).any(|pair| pair == ["-c:v", "libx265"]));
+        assert!(hevc.windows(2).any(|pair| pair == ["-tag:v", "hvc1"]));
+        assert!(
+            hevc.windows(2)
+                .any(|pair| pair == ["-movflags", "+faststart"])
+        );
+    }
+
+    #[test]
+    fn hardware_vaapi_uses_upload_and_encoder() {
+        if crate::hardware::vaapi_device().is_none() {
+            return;
+        }
+        let args = build_editor_args_with_encoder(
+            &project(),
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "h264_vaapi",
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|pair| pair[0] == "-vaapi_device"));
+        assert!(args.iter().any(|arg| arg == "h264_vaapi"));
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("format=nv12,hwupload[vout]"));
+    }
+
+    #[test]
+    fn graphics_progress_and_watermark_are_exported() {
+        let mut project = project();
+        project.canvas.width = 360;
+        project.canvas.height = 240;
+        project.graphics = vec![
+            EditorGraphic {
+                id: "g1".into(),
+                kind: EditorGraphicKind::Shape,
+                start_sec: 0.0,
+                end_sec: 1.0,
+                x: 0.1,
+                y: 0.2,
+                width: 0.3,
+                height: 0.2,
+                opacity: 0.8,
+                rotation: 0.0,
+                asset_path: None,
+                shape: crate::graphics::EditorGraphicShape::Circle,
+                color: "#ff8800".into(),
+                color2: "#111315".into(),
+                text_color: "#ffffff".into(),
+                text: String::new(),
+                subtitle: String::new(),
+                font_size: 44.0,
+                background_opacity: 0.75,
+                bold: true,
+                fade_in_sec: 0.1,
+                fade_out_sec: 0.1,
+            },
+            EditorGraphic {
+                id: "g2".into(),
+                kind: EditorGraphicKind::Progress,
+                start_sec: 0.0,
+                end_sec: 2.0,
+                x: 0.1,
+                y: 0.9,
+                width: 0.8,
+                height: 0.02,
+                opacity: 1.0,
+                rotation: 0.0,
+                asset_path: None,
+                shape: crate::graphics::EditorGraphicShape::Rect,
+                color: "#8ee6c8".into(),
+                color2: "#ffffff".into(),
+                text_color: "#ffffff".into(),
+                text: String::new(),
+                subtitle: String::new(),
+                font_size: 44.0,
+                background_opacity: 0.35,
+                bold: true,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+            },
+        ];
+        let watermark = crate::watermark::WatermarkSettings {
+            enabled: true,
+            path: Some("/tmp/logo.png".into()),
+            position: crate::watermark::WatermarkPosition::BottomRight,
+            size_percent: 15.0,
+            margin_percent: 3.0,
+            opacity: 80.0,
+        };
+        let overlay = watermark.overlay(360, 240).or_else(|| {
+            Some(WatermarkOverlay {
+                path: "/tmp/logo.png".into(),
+                width: 54,
+                margin: 11,
+                opacity: 0.8,
+                position: crate::watermark::WatermarkPosition::BottomRight,
+            })
+        });
+        let args = build_editor_args_with_all_options(
+            &project,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            overlay,
+            &PathBuf::from("/tmp/salida.mp4"),
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("format=rgba,scale=108:48"));
+        assert!(graph.contains("geq=r='r(X,Y)'"));
+        assert!(graph.contains("[vpre][wm]overlay=W-w-11:H-h-11"));
+        assert!(args.windows(2).any(|pair| pair == ["-loop", "1"]));
+    }
+}

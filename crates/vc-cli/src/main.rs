@@ -1,0 +1,822 @@
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+use vc_core::util::{format_bytes, format_duration};
+use vc_core::{
+    EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, FillMode, MediaInfo, Orientation,
+    PlanOptions, Preset, PresetKind, QualityMode, TrimRange, VoiceLevelPreset, analyze_voice_level,
+    build_ffmpeg_args, build_level_audio_args, build_mastering_filter, detect_encoders,
+    final_gain_db, level_audio_temp_path, leveling_filter, load_builtin_presets,
+    measure_loudness_range, plan_encode, probe_media, resolve_preset,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "vc",
+    version,
+    about = "Prepara videos para que se vean bien en redes sociales"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Analiza un video con ffprobe.
+    Probe {
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detecta encoders por hardware y software.
+    Encoders {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lista los presets incluidos.
+    Presets {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Muestra el plan de codificación sin ejecutarlo.
+    Plan {
+        input: PathBuf,
+        #[arg(long)]
+        preset: String,
+        #[arg(long, value_enum, default_value = "max")]
+        quality: QualityArg,
+        #[arg(long, value_enum, default_value = "auto")]
+        fill: FillArg,
+        #[arg(long, value_enum, default_value = "auto")]
+        orientation: OrientationArg,
+        #[arg(long)]
+        trim_start: Option<f64>,
+        #[arg(long)]
+        trim_end: Option<f64>,
+        #[arg(long)]
+        encoder: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Codifica un video con el preset indicado.
+    Encode {
+        input: PathBuf,
+        #[arg(long)]
+        preset: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_enum, default_value = "max")]
+        quality: QualityArg,
+        #[arg(long, value_enum, default_value = "auto")]
+        fill: FillArg,
+        #[arg(long, value_enum, default_value = "auto")]
+        orientation: OrientationArg,
+        #[arg(long)]
+        trim_start: Option<f64>,
+        #[arg(long)]
+        trim_end: Option<f64>,
+        #[arg(long)]
+        encoder: Option<String>,
+        #[arg(long, value_enum, default_value = "off")]
+        voice_level: VoiceLevelArg,
+    },
+    /// Analiza la variación de voz de un archivo.
+    VoiceAnalyze {
+        input: PathBuf,
+        #[arg(long)]
+        trim_start: Option<f64>,
+        #[arg(long)]
+        trim_end: Option<f64>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum QualityArg {
+    Ultra,
+    Max,
+    Balanced,
+}
+
+impl From<QualityArg> for QualityMode {
+    fn from(value: QualityArg) -> Self {
+        match value {
+            QualityArg::Ultra => Self::Ultra,
+            QualityArg::Max => Self::Max,
+            QualityArg::Balanced => Self::Balanced,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum FillArg {
+    Auto,
+    Fit,
+    Fill,
+    Blur,
+}
+
+impl From<FillArg> for FillMode {
+    fn from(value: FillArg) -> Self {
+        match value {
+            FillArg::Auto => Self::Auto,
+            FillArg::Fit => Self::Fit,
+            FillArg::Fill => Self::Fill,
+            FillArg::Blur => Self::Blur,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OrientationArg {
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum VoiceLevelArg {
+    Off,
+    Normalize,
+    Soft,
+    Balanced,
+    Strong,
+    Music,
+    Auto,
+}
+
+impl From<VoiceLevelArg> for VoiceLevelPreset {
+    fn from(value: VoiceLevelArg) -> Self {
+        match value {
+            VoiceLevelArg::Off => Self::Off,
+            VoiceLevelArg::Normalize => Self::Normalize,
+            VoiceLevelArg::Soft => Self::Soft,
+            VoiceLevelArg::Balanced => Self::Balanced,
+            VoiceLevelArg::Strong => Self::Strong,
+            VoiceLevelArg::Music => Self::Music,
+            VoiceLevelArg::Auto => Self::Auto,
+        }
+    }
+}
+
+fn cli_orientation(
+    info: &MediaInfo,
+    _preset: &Preset,
+    requested: OrientationArg,
+) -> Option<Orientation> {
+    Some(match requested {
+        OrientationArg::Auto => {
+            Orientation::from_dimensions(info.display_width, info.display_height)
+        }
+        OrientationArg::Horizontal => Orientation::Horizontal,
+        OrientationArg::Vertical => Orientation::Vertical,
+    })
+}
+
+fn cli_trim(start: Option<f64>, end: Option<f64>) -> Result<Option<TrimRange>> {
+    match (start, end) {
+        (None, None) => Ok(None),
+        (Some(start), Some(end)) if end > start => Ok(Some(TrimRange {
+            start_sec: start,
+            end_sec: end,
+        })),
+        _ => bail!("--trim-start y --trim-end deben indicarse juntos y end > start"),
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Probe { input, json } => cmd_probe(input, json),
+        Commands::Encoders { json } => cmd_encoders(json),
+        Commands::Presets { json } => cmd_presets(json),
+        Commands::Plan {
+            input,
+            preset,
+            quality,
+            fill,
+            orientation,
+            trim_start,
+            trim_end,
+            encoder,
+            out,
+            json,
+        } => cmd_plan(
+            input,
+            preset,
+            quality,
+            fill,
+            orientation,
+            trim_start,
+            trim_end,
+            encoder,
+            out,
+            json,
+        ),
+        Commands::Encode {
+            input,
+            preset,
+            out,
+            quality,
+            fill,
+            orientation,
+            trim_start,
+            trim_end,
+            encoder,
+            voice_level,
+        } => cmd_encode(
+            input,
+            preset,
+            out,
+            quality,
+            fill,
+            orientation,
+            trim_start,
+            trim_end,
+            encoder,
+            voice_level,
+        ),
+        Commands::VoiceAnalyze {
+            input,
+            trim_start,
+            trim_end,
+            json,
+        } => cmd_voice_analyze(input, trim_start, trim_end, json),
+    }
+}
+
+fn cmd_probe(input: PathBuf, json: bool) -> Result<()> {
+    let info = probe_media(&input)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else {
+        print_media(&info);
+    }
+    Ok(())
+}
+
+fn print_media(info: &MediaInfo) {
+    println!("Archivo:     {}", info.path);
+    println!("Formato:     {}", info.format_name);
+    println!("Duración:    {}", format_duration(info.duration_sec));
+    println!("Tamaño:      {}", format_bytes(info.size_bytes));
+    println!(
+        "Resolución:  {}×{} (mostrada {}×{})",
+        info.video.width, info.video.height, info.display_width, info.display_height
+    );
+    println!(
+        "FPS:         {:.3} ({}) {}",
+        info.video.fps,
+        info.video.fps_rational,
+        if info.is_vfr { "VFR" } else { "CFR" }
+    );
+    println!(
+        "Video:       {} / {} / perfil {:?}",
+        info.video.codec, info.video.pix_fmt, info.video.profile
+    );
+    println!(
+        "Color:       {:?} / {:?} / {:?}",
+        info.video.color_space, info.video.color_transfer, info.video.color_primaries
+    );
+    println!(
+        "HDR:         {}",
+        match &info.hdr {
+            Some(hdr) => format!("sí ({})", hdr.format),
+            None => "no".to_string(),
+        }
+    );
+    println!("Rotación:    {}", info.rotation);
+    match &info.audio {
+        Some(audio) => println!(
+            "Audio:       {} / {} Hz / {} canales",
+            audio.codec, audio.sample_rate, audio.channels
+        ),
+        None => println!("Audio:       sin audio"),
+    }
+}
+
+fn cmd_encoders(json: bool) -> Result<()> {
+    let catalog = detect_encoders()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&catalog)?);
+        return Ok(());
+    }
+
+    println!("FFmpeg:  {}", catalog.ffmpeg_version);
+    println!("Tonemap: {}", if catalog.has_tonemap { "sí" } else { "no" });
+    println!();
+    println!(
+        "{:<14} {:<8} {:<7} {:<10} NOTA",
+        "ENCODER", "TIPO", "CÓDEC", "ESTADO"
+    );
+    for encoder in &catalog.encoders {
+        println!(
+            "{:<14} {:<8} {:<7} {:<10} {}",
+            encoder.name,
+            kind_label(encoder.kind),
+            encoder.codec,
+            if encoder.available {
+                "disponible"
+            } else {
+                "no"
+            },
+            encoder.note
+        );
+    }
+    Ok(())
+}
+
+fn cmd_presets(json: bool) -> Result<()> {
+    let presets = load_builtin_presets()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&presets)?);
+        return Ok(());
+    }
+
+    for preset in presets {
+        println!(
+            "{:<18} {:<18} {:<8} {}",
+            preset.id,
+            preset.label,
+            match preset.kind {
+                PresetKind::Social => "social",
+                PresetKind::Archive => "archivo",
+            },
+            preset.description
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_plan(
+    input: PathBuf,
+    preset_id: String,
+    quality: QualityArg,
+    fill: FillArg,
+    orientation: OrientationArg,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    encoder: Option<String>,
+    out: Option<PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let output = out.unwrap_or_else(|| default_output(&input, &preset_id));
+    let plan = build_plan(
+        &input,
+        &preset_id,
+        quality,
+        fill,
+        orientation,
+        trim_start,
+        trim_end,
+        encoder,
+        output,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        print_plan(&plan);
+    }
+    Ok(())
+}
+
+fn prepare_voice_cli(
+    plan: &mut EncodePlan,
+    preset: &Preset,
+    requested: VoiceLevelPreset,
+    catalog: &EncoderCatalog,
+) -> Result<Option<PathBuf>> {
+    if !requested.is_active() || plan.audio.is_none() {
+        return Ok(None);
+    }
+
+    let start = plan.trim_start_sec.unwrap_or(0.0);
+    let duration = plan.duration_sec;
+    let analysis = if requested.is_leveling() {
+        Some(analyze_voice_level(&plan.input, start, duration)?)
+    } else {
+        None
+    };
+    let resolved = resolve_preset(requested, analysis.as_ref());
+    if resolved == VoiceLevelPreset::Off {
+        return Ok(None);
+    }
+
+    if resolved == VoiceLevelPreset::Normalize {
+        let Some(target) = preset.audio.target_lufs else {
+            return Ok(None);
+        };
+        let loudness = measure_loudness_range(&plan.input, start, duration)?;
+        if loudness.integrated_lufs <= -69.0 {
+            return Ok(None);
+        }
+        let gain = final_gain_db(&loudness, target, -1.0);
+        plan.audio_filter = Some(build_mastering_filter(gain, -1.0));
+        println!(
+            "Voz: solo normalización · {:.1} LUFS · objetivo {:.1} LUFS",
+            loudness.integrated_lufs, target
+        );
+        return Ok(None);
+    }
+
+    let level_filter = leveling_filter(analysis.as_ref(), resolved)
+        .context("el preset de nivelación no generó filtros")?;
+    let temp = level_audio_temp_path(&format!("cli-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let args = build_level_audio_args(&plan.input, start, duration, &level_filter, &temp);
+    let output = Command::new(&catalog.ffmpeg_path)
+        .args(&args)
+        .output()
+        .context("no se pudo ejecutar FFmpeg para nivelar el audio")?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "{}",
+            if message.is_empty() {
+                "FFmpeg no pudo nivelar el audio".to_string()
+            } else {
+                message
+            }
+        );
+    }
+
+    let loudness = measure_loudness_range(temp.to_string_lossy().as_ref(), 0.0, 0.0)?;
+    let gain = preset
+        .audio
+        .target_lufs
+        .map(|target| final_gain_db(&loudness, target, -1.0))
+        .unwrap_or(0.0);
+    plan.audio_input = Some(temp.to_string_lossy().to_string());
+    plan.audio_filter = Some(build_mastering_filter(gain, -1.0));
+
+    if let Some(analysis) = analysis {
+        println!(
+            "Voz: {:.1} LU → {} · objetivo {}",
+            analysis.variation_lu,
+            resolved.label(),
+            preset
+                .audio
+                .target_lufs
+                .map(|target| format!("{target:.1} LUFS"))
+                .unwrap_or_else(|| "sin normalización".to_string())
+        );
+    }
+    Ok(Some(temp))
+}
+
+fn cleanup_prepared(path: Option<&Path>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_encode(
+    input: PathBuf,
+    preset_id: String,
+    out: PathBuf,
+    quality: QualityArg,
+    fill: FillArg,
+    orientation: OrientationArg,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    encoder: Option<String>,
+    voice_level: VoiceLevelArg,
+) -> Result<()> {
+    let info = probe_media(&input)?;
+    let preset = vc_core::preset_by_id(&preset_id)?;
+    let catalog = detect_encoders()?;
+    let options = PlanOptions {
+        quality: quality.into(),
+        fill: fill.into(),
+        orientation: cli_orientation(&info, &preset, orientation),
+        trim: cli_trim(trim_start, trim_end)?,
+        encoder_preference: EncoderPreference::Auto,
+        encoder_override: encoder,
+        output: out.clone(),
+    };
+    let mut plan = plan_encode(&info, &preset, &options, &catalog)?;
+    let prepared = prepare_voice_cli(&mut plan, &preset, voice_level.into(), &catalog)?;
+
+    println!(
+        "{}: {}×{} @ {:.2} fps, {}, CRF {}, maxrate {} kbps",
+        plan.preset_label,
+        plan.width,
+        plan.height,
+        plan.fps,
+        plan.encoder,
+        plan.crf,
+        plan.maxrate_kbps
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "sin techo".to_string())
+    );
+    if let Some(warning) = &plan.trim_warning {
+        eprintln!("aviso: {warning}");
+    }
+    for warning in &plan.warnings {
+        eprintln!("aviso: {warning}");
+    }
+
+    let success = run_plan(&plan, &catalog)?;
+    if success {
+        cleanup_prepared(prepared.as_deref());
+        println!("Listo: {}", out.display());
+        return Ok(());
+    }
+
+    if plan.encoder_kind == EncoderKind::Software {
+        cleanup_prepared(prepared.as_deref());
+        bail!("FFmpeg falló con el encoder de software");
+    }
+
+    eprintln!("El encoder por hardware falló; reintentando con software...");
+    let mut fallback = fallback_plan(&info, &preset, &options, &catalog, &plan)?;
+    fallback.audio_input = plan.audio_input.clone();
+    fallback.audio_filter = plan.audio_filter.clone();
+    let fallback_ok = run_plan(&fallback, &catalog)?;
+    cleanup_prepared(prepared.as_deref());
+    if !fallback_ok {
+        bail!("FFmpeg falló también con el encoder de software");
+    }
+    println!("Listo: {}", out.display());
+    Ok(())
+}
+
+fn cmd_voice_analyze(
+    input: PathBuf,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    json: bool,
+) -> Result<()> {
+    let info = vc_core::probe_audio(&input)?;
+    let start = trim_start.unwrap_or(0.0).max(0.0);
+    let duration = match trim_end {
+        Some(end) if end > start => end - start,
+        _ => (info.duration_sec - start).max(0.0),
+    };
+    let analysis = analyze_voice_level(&input.to_string_lossy(), start, duration)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&analysis)?);
+    } else {
+        println!("Archivo:       {}", input.display());
+        println!(
+            "Duración:      {}",
+            format_duration(if duration > 0.0 {
+                duration
+            } else {
+                info.duration_sec
+            })
+        );
+        println!(
+            "Loudness:      {:.1} LUFS · LRA {:.1} LU · pico {:.1} dBTP",
+            analysis.integrated_lufs, analysis.lra_lu, analysis.true_peak_dbtp
+        );
+        println!(
+            "Voz:           {:.1}% · ruido {:.1} dBFS · SNR {:.1} dB",
+            analysis.speech_ratio * 100.0,
+            analysis.noise_floor_dbfs,
+            analysis.snr_db()
+        );
+        println!(
+            "Dispersión:    p10 {:.1} · p50 {:.1} · p90 {:.1} · variación {:.1} LU",
+            analysis.p10_lufs, analysis.p50_lufs, analysis.p90_lufs, analysis.variation_lu
+        );
+        println!("Clipping:      {} muestras", analysis.clipped_samples);
+        println!("Recomendado:   {}", analysis.suggested_preset.label());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plan(
+    input: &Path,
+    preset_id: &str,
+    quality: QualityArg,
+    fill: FillArg,
+    orientation: OrientationArg,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    encoder: Option<String>,
+    output: PathBuf,
+) -> Result<EncodePlan> {
+    let info = probe_media(input)?;
+    let preset = vc_core::preset_by_id(preset_id)?;
+    let catalog = detect_encoders()?;
+    let options = PlanOptions {
+        quality: quality.into(),
+        fill: fill.into(),
+        orientation: cli_orientation(&info, &preset, orientation),
+        trim: cli_trim(trim_start, trim_end)?,
+        encoder_preference: EncoderPreference::Auto,
+        encoder_override: encoder,
+        output,
+    };
+    Ok(plan_encode(&info, &preset, &options, &catalog)?)
+}
+
+fn print_plan(plan: &EncodePlan) {
+    println!("Preset:      {} ({})", plan.preset_label, plan.preset_id);
+    println!("Destino:     {}", plan.platform);
+    println!("Salida:      {}", plan.output);
+    if let (Some(start), Some(end)) = (plan.trim_start_sec, plan.trim_end_sec) {
+        println!(
+            "Recorte:     {} – {}",
+            format_duration(start),
+            format_duration(end)
+        );
+    }
+    println!("Resolución:  {}×{}", plan.width, plan.height);
+    println!(
+        "Encuadre:    {}",
+        if plan.blur {
+            "fondo difuminado"
+        } else {
+            "directo"
+        }
+    );
+    println!("FPS:         {:.3} ({})", plan.fps, plan.fps_arg);
+    println!(
+        "Códec:       {} / {} ({})",
+        plan.codec,
+        plan.encoder,
+        kind_label(plan.encoder_kind)
+    );
+    println!(
+        "HDR:         {}",
+        if plan.hdr {
+            format!(
+                "{} · {} · {}",
+                plan.hdr_format.as_deref().unwrap_or("hdr"),
+                plan.color_transfer,
+                plan.pix_fmt
+            )
+        } else if plan.tonemap {
+            "HDR → SDR BT.709".to_string()
+        } else {
+            "no".to_string()
+        }
+    );
+    println!(
+        "Calidad:     CRF {} / maxrate {}",
+        plan.crf,
+        plan.maxrate_kbps
+            .map(|value| format!("{value} kbps"))
+            .unwrap_or_else(|| "sin techo".to_string())
+    );
+    println!("GOP:         {}", plan.gop);
+    println!(
+        "Filtros:     {}",
+        if plan.filters.is_empty() {
+            "ninguno".to_string()
+        } else {
+            plan.filters.join(" | ")
+        }
+    );
+    println!(
+        "Audio:       {}",
+        plan.audio
+            .as_ref()
+            .map(|audio| format!(
+                "AAC {} kbps / {} Hz / {} canales",
+                audio.bitrate_kbps, audio.sample_rate, audio.channels
+            ))
+            .unwrap_or_else(|| "sin audio".to_string())
+    );
+    println!("Estimado:    {}", format_bytes(plan.estimated_size_bytes));
+    if !plan.warnings.is_empty() {
+        println!();
+        for warning in &plan.warnings {
+            println!("Aviso: {warning}");
+        }
+    }
+}
+
+fn run_plan(plan: &EncodePlan, catalog: &EncoderCatalog) -> Result<bool> {
+    let partial = partial_path(&plan.output);
+    let mut partial_plan = plan.clone();
+    partial_plan.output = partial.clone();
+
+    if let Some(parent) = Path::new(&plan.output).parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let _ = std::fs::remove_file(&partial);
+
+    let args = build_ffmpeg_args(&partial_plan)?;
+    let mut child = Command::new(&catalog.ffmpeg_path)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("no se pudo lanzar {}", catalog.ffmpeg_path))?;
+
+    let stderr = child.stderr.take().context("ffmpeg no expuso stderr")?;
+    let tail = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tail_clone = tail.clone();
+    let stderr_thread = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let mut lines = tail_clone.lock().unwrap();
+            if lines.len() >= 60 {
+                lines.remove(0);
+            }
+            lines.push(line);
+        }
+    });
+
+    let stdout = child.stdout.take().context("ffmpeg no expuso stdout")?;
+    let mut parser = vc_core::ProgressParser::new(plan.duration_sec);
+    let mut last_emit = Instant::now();
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let progress = parser.feed(&line).clone();
+        if line.starts_with("progress=") && last_emit.elapsed().as_millis() >= 250 {
+            print!(
+                "\r{:>5.1}%  {:.2}x  {}",
+                progress.percent.unwrap_or(0.0),
+                progress.speed.unwrap_or(0.0),
+                progress
+                    .out_time_sec
+                    .map(format_duration)
+                    .unwrap_or_else(|| "0:00".to_string())
+            );
+            let _ = std::io::stdout().flush();
+            last_emit = Instant::now();
+        }
+    }
+
+    let status = child.wait()?;
+    let _ = stderr_thread.join();
+    println!();
+
+    if status.success() {
+        if let Some(parent) = Path::new(&plan.output).parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::rename(&partial, &plan.output)
+            .with_context(|| format!("no se pudo mover {partial} a {}", plan.output))?;
+        Ok(true)
+    } else {
+        let _ = std::fs::remove_file(&partial);
+        let lines = tail.lock().unwrap().clone();
+        if !lines.is_empty() {
+            eprintln!("{}", lines.join("\n"));
+        }
+        Ok(false)
+    }
+}
+
+fn fallback_plan(
+    info: &MediaInfo,
+    preset: &Preset,
+    options: &PlanOptions,
+    catalog: &EncoderCatalog,
+    current: &EncodePlan,
+) -> Result<EncodePlan> {
+    let software = catalog
+        .software_for(&current.codec)
+        .ok_or_else(|| anyhow!("no hay encoder software para {}", preset.video.codec))?;
+    let mut fallback_options = options.clone();
+    fallback_options.encoder_preference = EncoderPreference::Software;
+    fallback_options.encoder_override = Some(software.name.clone());
+    fallback_options.output = PathBuf::from(&current.output);
+    Ok(plan_encode(info, preset, &fallback_options, catalog)?)
+}
+
+fn partial_path(output: &str) -> String {
+    let path = Path::new(output);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    if extension.is_empty() {
+        path.with_file_name(format!("{stem}.part.mp4"))
+            .to_string_lossy()
+            .to_string()
+    } else {
+        path.with_file_name(format!("{stem}.part.{extension}"))
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+fn default_output(input: &Path, preset_id: &str) -> PathBuf {
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    input.with_file_name(format!("{stem}-{preset_id}.mp4"))
+}
+
+fn kind_label(kind: EncoderKind) -> &'static str {
+    match kind {
+        EncoderKind::Nvenc => "NVENC",
+        EncoderKind::Qsv => "QSV",
+        EncoderKind::Amf => "AMF",
+        EncoderKind::Vaapi => "VAAPI",
+        EncoderKind::Software => "SW",
+    }
+}

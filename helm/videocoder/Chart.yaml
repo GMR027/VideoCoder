@@ -1,0 +1,6 @@
+apiVersion: v2
+name: videocoder
+description: VC · landing y descarga del instalador (nginx estático)
+type: application
+version: 1.0.0
+appVersion: "0.1.0"

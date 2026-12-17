@@ -1,0 +1,327 @@
+export type EncoderPreference = "auto" | "hardware" | "software";
+export type QualityMode = "ultra" | "max" | "balanced";
+export type QualityChoice = QualityMode | "archive";
+export type FillMode = "auto" | "fit" | "fill" | "blur";
+export type Orientation = "horizontal" | "vertical";
+
+export type VoiceLevelPreset =
+  | "off"
+  | "normalize"
+  | "soft"
+  | "balanced"
+  | "strong"
+  | "music"
+  | "auto";
+
+export interface VoiceLevelAnalysis {
+  integratedLufs: number;
+  truePeakDbtp: number;
+  lraLu: number;
+  speechRatio: number;
+  noiseFloorDbfs: number;
+  p10Lufs: number;
+  p50Lufs: number;
+  p90Lufs: number;
+  variationLu: number;
+  clippedSamples: number;
+  suggestedPreset: VoiceLevelPreset;
+}
+
+export interface TrimRange {
+  startSec: number;
+  endSec: number;
+}
+
+export interface MediaInfo {
+  path: string;
+  formatName: string;
+  durationSec: number;
+  sizeBytes: number;
+  bitRate: number;
+  video: VideoInfo;
+  audio: AudioInfo | null;
+  isHdr: boolean;
+  hdr: HdrInfo | null;
+  isVfr: boolean;
+  rotation: number;
+  displayWidth: number;
+  displayHeight: number;
+}
+
+export interface HdrInfo {
+  format: string;
+  transfer: string;
+  primaries: string;
+  matrix: string;
+  masteringDisplay: string | null;
+  maxCll: number | null;
+  maxFall: number | null;
+  doviProfile: number | null;
+}
+
+export interface VideoInfo {
+  codec: string;
+  width: number;
+  height: number;
+  fps: number;
+  fpsRational: string;
+  bitRate: number;
+  pixFmt: string;
+  colorSpace: string | null;
+  colorTransfer: string | null;
+  colorPrimaries: string | null;
+  colorRange: string | null;
+  profile: string | null;
+  level: number | null;
+  nbFrames: number | null;
+}
+
+export interface AudioInfo {
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  bitRate: number;
+}
+
+export type PresetKind = "social" | "archive";
+
+export interface Preset {
+  id: string;
+  platform: string;
+  label: string;
+  description: string;
+  kind: PresetKind;
+  container: string;
+  video: {
+    codec: string;
+    profile: string;
+    level: string;
+    width: number | null;
+    height: number | null;
+    fpsMax: number;
+    crf: number;
+    maxrateMbps: number | null;
+    bufsizeMbps: number | null;
+    gopSeconds: number;
+    pixFmt: string;
+  };
+  audio: {
+    codec: string;
+    bitrateKbps: number;
+    sampleRate: number;
+    channels: number;
+    targetLufs?: number | null;
+  };
+  limits: {
+    maxFileSizeMb: number | null;
+    maxDurationSec: number | null;
+    trimToLimit?: boolean;
+  };
+  faststart: boolean;
+  defaultFill: boolean;
+  allowHdr: boolean;
+  allowUpscale: boolean;
+  hdr: HdrPreset | null;
+}
+
+export interface HdrPreset {
+  codec: string;
+  profile: string;
+  level: string;
+  pixFmt: string;
+  crf: number;
+  maxrateMbps: number;
+  bufsizeMbps: number;
+  preferSoftware: boolean;
+}
+
+export type EncoderKind = "nvenc" | "qsv" | "amf" | "vaapi" | "software";
+
+export interface EncoderInfo {
+  name: string;
+  kind: EncoderKind;
+  codec: string;
+  available: boolean;
+  tested: boolean;
+  note: string;
+}
+
+export interface EncoderCatalog {
+  ffmpegPath: string;
+  ffmpegVersion: string;
+  hasTonemap: boolean;
+  encoders: EncoderInfo[];
+}
+
+export interface AudioPlan {
+  bitrateKbps: number;
+  sampleRate: number;
+  channels: number;
+}
+
+export interface EncodePlan {
+  input: string;
+  output: string;
+  presetId: string;
+  presetLabel: string;
+  platform: string;
+  durationSec: number;
+  trimSec: number | null;
+  trimStartSec: number | null;
+  trimEndSec: number | null;
+  trimWarning: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  fpsArg: string;
+  codec: string;
+  profile: string;
+  level: string;
+  encoder: string;
+  encoderKind: EncoderKind;
+  crf: number;
+  maxrateKbps: number | null;
+  bufsizeKbps: number | null;
+  gop: number;
+  pixFmt: string;
+  filters: string[];
+  filterComplex: string | null;
+  blur: boolean;
+  tonemap: boolean;
+  sourceHdr: boolean;
+  hdr: boolean;
+  hdrFormat: string | null;
+  colorPrimaries: string;
+  colorTransfer: string;
+  colorspace: string;
+  colorRange: string;
+  colorTags: boolean;
+  x265Params: string | null;
+  audio: AudioPlan | null;
+  container: string;
+  faststart: boolean;
+  estimatedSizeBytes: number;
+  warnings: string[];
+}
+
+export interface WatermarkSettings {
+  enabled: boolean;
+  path: string | null;
+  position: "topLeft" | "topRight" | "bottomLeft" | "bottomRight" | "center";
+  sizePercent: number;
+  marginPercent: number;
+  opacity: number;
+}
+
+export interface Settings {
+  outputDir: string;
+  encoderPreference: EncoderPreference;
+  watermark: WatermarkSettings;
+  voiceLeveling: VoiceLevelPreset;
+}
+
+export interface EncodeProgress {
+  jobId: string;
+  frame: number | null;
+  fps: number | null;
+  bitrateKbps: number | null;
+  totalSize: number | null;
+  outTimeSec: number | null;
+  speed: number | null;
+  percent: number | null;
+  done: boolean;
+}
+
+export interface DonePayload {
+  jobId: string;
+  outputPath: string;
+  sizeBytes: number;
+  elapsedSec: number;
+}
+
+export interface VmafResult {
+  score: number;
+  minScore: number;
+  maxScore: number;
+  frames: number;
+  elapsedSec: number;
+}
+
+export interface EncodeErrorPayload {
+  jobId: string;
+  message: string;
+}
+
+export interface EncodeNotePayload {
+  jobId: string;
+  message: string;
+}
+
+export type BatchJobStatus =
+  | "pending"
+  | "encoding"
+  | "done"
+  | "error"
+  | "cancelled";
+
+export interface BatchJob {
+  id: string;
+  presetId: string;
+  label: string;
+  platform: string;
+  orientation: Orientation;
+  inputPath?: string;
+  fill?: FillMode;
+  trim?: TrimRange | null;
+  status: BatchJobStatus;
+  progress: EncodeProgress | null;
+  outputPath?: string;
+  sizeBytes?: number;
+  elapsedSec?: number;
+  error?: string;
+  note?: string;
+}
+
+export type QueueStatus =
+  | "pending"
+  | "encoding"
+  | "done"
+  | "error"
+  | "cancelled"
+  | "interrupted";
+
+export interface QueueItem {
+  id: string;
+  inputPath: string;
+  inputName: string;
+  presetId: string;
+  presetLabel: string;
+  platform: string;
+  quality: QualityMode;
+  fill: FillMode;
+  orientation?: Orientation;
+  trim?: TrimRange | null;
+  voiceLeveling?: VoiceLevelPreset;
+  voiceAnalysis?: VoiceLevelAnalysis | null;
+  status: QueueStatus;
+  progress: EncodeProgress | null;
+  outputPath?: string;
+  sizeBytes?: number;
+  elapsedSec?: number;
+  error?: string;
+  note?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  isHdr?: boolean;
+  hdrFormat?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface QueueState {
+  version: 1;
+  items: QueueItem[];
+  paused: boolean;
+  updatedAt: number;
+}

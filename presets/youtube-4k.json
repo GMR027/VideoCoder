@@ -1,0 +1,46 @@
+{
+  "id": "youtube-4k",
+  "platform": "youtube",
+  "label": "YouTube 4K",
+  "description": "Máster SDR para YouTube en 4K. H.264 High, 45–68 Mbps.",
+  "kind": "social",
+  "container": "mp4",
+  "video": {
+    "codec": "h264",
+    "profile": "high",
+    "level": "5.1",
+    "width": 3840,
+    "height": 2160,
+    "fpsMax": 60,
+    "crf": 16,
+    "maxrateMbps": 68,
+    "bufsizeMbps": 136,
+    "gopSeconds": 2,
+    "pixFmt": "yuv420p"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateKbps": 320,
+    "sampleRate": 48000,
+    "channels": 2,
+    "targetLufs": -14
+  },
+  "limits": {
+    "maxFileSizeMb": null,
+    "maxDurationSec": null
+  },
+  "faststart": true,
+  "defaultFill": false,
+  "allowHdr": true,
+  "allowUpscale": false,
+  "hdr": {
+    "codec": "hevc",
+    "profile": "main10",
+    "level": "5.1",
+    "pixFmt": "yuv420p10le",
+    "crf": 18,
+    "maxrateMbps": 68,
+    "bufsizeMbps": 136,
+    "preferSoftware": false
+  }
+}

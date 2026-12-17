@@ -1,0 +1,80 @@
+pub mod audio;
+pub mod color;
+pub mod editor;
+pub mod encoder;
+pub mod error;
+pub mod graphics;
+pub mod hardware;
+pub mod planner;
+pub mod presets;
+pub mod preview;
+pub mod probe;
+pub mod progress;
+pub mod reframe;
+pub mod studio;
+pub mod util;
+pub mod vmaf;
+pub mod voice_leveler;
+pub mod watermark;
+
+pub use audio::{
+    AudioFx, AudioLoudness, WaveformData, build_audio_preview_args, compute_waveform_peaks,
+    measure_loudness, measure_loudness_range, parse_ebur128_summary,
+};
+pub use color::{
+    AutoColorSuggestion, SignalStats, analyze_auto_color, build_signalstats_args,
+    parse_signalstats, suggest_from_stats,
+};
+pub use editor::{
+    EDITOR_SCHEMA_VERSION, EditorAudioExportOptions, EditorAudioTrackRole, EditorChromaKey,
+    EditorColor, EditorDucking, EditorExportAudioCodec, EditorExportContainer, EditorExportFill,
+    EditorExportQuality, EditorExportTarget, EditorExportVideoCodec, EditorOutputFormat,
+    EditorProject, EditorTonemap, EditorTonemapAlgorithm, build_editor_args,
+    build_editor_args_with_all_options, build_editor_args_with_audio_options,
+    build_editor_args_with_encoder, build_editor_args_with_encoder_and_format,
+    build_editor_args_with_render_options, build_editor_args_with_target,
+    build_editor_audio_premix_args, editor_duration, editor_titles_path, validate_editor_files,
+    validate_editor_project,
+};
+pub use encoder::build_ffmpeg_args;
+pub use error::{Error, Result};
+pub use graphics::{
+    BuiltinSticker, EditorGraphic, EditorGraphicKind, EditorGraphicShape, builtin_stickers,
+    graphic_svg, sticker_svg,
+};
+pub use hardware::{EncoderCatalog, EncoderInfo, EncoderKind, EncoderPreference, detect_encoders};
+pub use planner::{
+    AudioPlan, EncodePlan, FillMode, Orientation, PlanOptions, QualityMode, TrimRange, plan_encode,
+};
+pub use presets::{
+    AudioPreset, HdrPreset, Limits, Preset, PresetKind, VideoPreset, load_builtin_presets,
+    preset_by_id, social_presets,
+};
+pub use preview::{
+    PreviewAccelInfo, PreviewAccelKind, PreviewAcceleration, PreviewBackend, PreviewPipelineKind,
+    PreviewProxySpec, build_preview_proxy_args, detect_preview_backends,
+    preview_acceleration_summary, preview_proxy_height, software_preview_backend,
+};
+pub use probe::{
+    AudioFileInfo, AudioInfo, HdrInfo, MediaInfo, VideoInfo, probe_audio, probe_media,
+};
+pub use progress::{EncodeProgress, ProgressParser};
+pub use reframe::{
+    REFRAME_FPS, ReframeAnalysis, ReframeSample, analyze_reframe,
+    build_reframe_args as build_reframe_extract_args,
+};
+pub use studio::{
+    STUDIO_SCHEMA_VERSION, StudioAsset, StudioClip, StudioExportFormat, StudioExportOptions,
+    StudioMaster, StudioProject, StudioTrack, build_studio_export_args, build_studio_premix_args,
+    build_studio_preview_args, build_studio_track_preview_args,
+    normalize_sample_rate as normalize_studio_sample_rate, studio_clip_duration, studio_duration,
+    studio_single_track_project, validate_studio_files, validate_studio_project,
+};
+pub use util::{ffmpeg_with_encoder, ffmpeg_with_filter};
+pub use vmaf::{VmafMetrics, build_vmaf_args, parse_vmaf_log};
+pub use voice_leveler::{
+    VoiceLevelAnalysis, VoiceLevelParams, VoiceLevelPreset, analyze_voice_level,
+    build_level_audio_args, build_mastering_filter, final_gain_db, level_audio_temp_path,
+    leveling_filter, resolve_preset,
+};
+pub use watermark::{WatermarkOverlay, WatermarkPosition, WatermarkSettings};

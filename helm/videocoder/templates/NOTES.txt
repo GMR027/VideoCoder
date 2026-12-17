@@ -1,0 +1,9 @@
+VC desplegado en el namespace {{ .Release.Namespace }}.
+
+URL: {{ .Values.app.url }}
+
+Comprobaciones:
+  kubectl get pods,svc,ingress,certificate -n {{ .Release.Namespace }}
+  curl -I {{ .Values.app.url }}
+  curl -I {{ .Values.app.url }}/downloads/VC_{{ .Chart.AppVersion }}_amd64.deb
+  curl -s {{ .Values.app.url }}/downloads/latest.json

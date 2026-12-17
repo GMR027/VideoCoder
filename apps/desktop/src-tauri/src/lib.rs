@@ -1,0 +1,3369 @@
+use std::collections::HashMap;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Instant, UNIX_EPOCH};
+
+use base64::Engine;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use vc_core::{
+    AudioFileInfo, AudioFx, AudioLoudness, AutoColorSuggestion, EditorAudioExportOptions,
+    EditorExportAudioCodec, EditorExportContainer, EditorExportFill, EditorExportQuality,
+    EditorExportTarget, EditorExportVideoCodec, EditorOutputFormat, EditorProject, EditorTonemap,
+    EditorTonemapAlgorithm, EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, FillMode,
+    MediaInfo, Orientation, PlanOptions, PreviewAcceleration, PreviewBackend, PreviewPipelineKind,
+    PreviewProxySpec, QualityMode, ReframeAnalysis, StudioExportFormat, StudioExportOptions,
+    StudioProject, TrimRange, VoiceLevelAnalysis, VoiceLevelPreset, WatermarkOverlay,
+    WatermarkSettings, WaveformData, analyze_auto_color as analyze_auto_color_core,
+    analyze_reframe as analyze_reframe_core, analyze_voice_level as analyze_voice_level_core,
+    build_audio_preview_args, build_editor_args_with_encoder_and_format,
+    build_editor_audio_premix_args, build_ffmpeg_args, build_level_audio_args,
+    build_mastering_filter, build_preview_proxy_args, build_studio_export_args,
+    build_studio_premix_args, build_studio_preview_args, build_studio_track_preview_args,
+    build_vmaf_args, builtin_stickers, compute_waveform_peaks,
+    detect_encoders as detect_encoders_core, detect_preview_backends, editor_duration,
+    editor_titles_path, ffmpeg_with_filter, final_gain_db, level_audio_temp_path, leveling_filter,
+    load_builtin_presets, measure_loudness, measure_loudness_range, parse_vmaf_log,
+    plan_encode as plan_encode_core, preset_by_id, preview_acceleration_summary,
+    preview_proxy_height, probe_audio as probe_audio_core, probe_media as probe_media_core,
+    resolve_preset as resolve_voice_level_preset, software_preview_backend, studio_duration,
+    studio_single_track_project, validate_editor_files, validate_editor_project,
+    validate_studio_files, validate_studio_project,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    output_dir: String,
+    encoder_preference: EncoderPreference,
+    #[serde(default)]
+    watermark: WatermarkSettings,
+    #[serde(default)]
+    voice_leveling: VoiceLevelPreset,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            output_dir: default_output_dir(),
+            encoder_preference: EncoderPreference::Auto,
+            watermark: WatermarkSettings::default(),
+            voice_leveling: VoiceLevelPreset::Off,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StickerInfo {
+    id: String,
+    name: String,
+    path: String,
+}
+
+#[tauri::command]
+fn list_builtin_stickers(app: AppHandle) -> Result<Vec<StickerInfo>, String> {
+    let directory = cache_dir(&app, "stickers")?;
+    let mut stickers = Vec::new();
+    for sticker in builtin_stickers() {
+        let path = directory.join(format!("{}.svg", sticker.id));
+        if !path.is_file() || fs::metadata(&path).map(|m| m.len()).unwrap_or(0) < 16 {
+            fs::write(&path, sticker.svg).map_err(|error| error.to_string())?;
+        }
+        stickers.push(StickerInfo {
+            id: sticker.id.to_string(),
+            name: sticker.name.to_string(),
+            path: path.to_string_lossy().to_string(),
+        });
+    }
+    Ok(stickers)
+}
+
+fn apply_plan_watermark(plan: &mut EncodePlan, settings: &Settings) {
+    if let Some(overlay) = settings.watermark.overlay(plan.width, plan.height) {
+        plan.watermark = Some(overlay);
+    }
+}
+
+struct JobHandle {
+    pid: Arc<Mutex<Option<u32>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct PreviewState {
+    backends: Mutex<Option<Vec<PreviewBackend>>>,
+    last_hardware_pipeline: Mutex<Option<PreviewPipelineKind>>,
+}
+
+impl PreviewState {
+    fn backends_for(&self, allow_hardware: bool) -> Vec<PreviewBackend> {
+        if !allow_hardware {
+            return vec![software_preview_backend()];
+        }
+        let mut guard = self.backends.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(detect_preview_backends(true));
+        }
+        let backends = guard
+            .clone()
+            .unwrap_or_else(|| vec![software_preview_backend()]);
+        drop(guard);
+        let last = *self.last_hardware_pipeline.lock().unwrap();
+        if let Some(last) = last
+            && let Some(position) = backends.iter().position(|backend| backend.pipeline == last)
+        {
+            let mut reordered = backends;
+            let preferred = reordered.remove(position);
+            reordered.insert(0, preferred);
+            return reordered;
+        }
+        backends
+    }
+
+    fn remember_hardware(&self, pipeline: PreviewPipelineKind) {
+        let mut last = self.last_hardware_pipeline.lock().unwrap();
+        // Solo se memorizan los pipelines principales (con decodificación GPU
+        // o AMF). Las variantes de subida siguen como respaldo secundario.
+        *last = match pipeline {
+            PreviewPipelineKind::NvidiaCuda
+            | PreviewPipelineKind::AmdVaapi
+            | PreviewPipelineKind::QsvDecode
+            | PreviewPipelineKind::AmdAmf => Some(pipeline),
+            _ => None,
+        };
+    }
+}
+
+#[derive(Default)]
+struct AppState {
+    catalog: Mutex<Option<EncoderCatalog>>,
+    jobs: Mutex<HashMap<String, JobHandle>>,
+    settings: Mutex<Settings>,
+    preview: Arc<PreviewState>,
+}
+
+enum JobError {
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressPayload {
+    job_id: String,
+    #[serde(flatten)]
+    progress: vc_core::EncodeProgress,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DonePayload {
+    job_id: String,
+    output_path: String,
+    size_bytes: u64,
+    elapsed_sec: f64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VmafResultPayload {
+    score: f64,
+    min_score: f64,
+    max_score: f64,
+    frames: u64,
+    elapsed_sec: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AudioExportOptionsPayload {
+    #[serde(default)]
+    normalize_loudness: bool,
+    target_lufs: Option<f64>,
+    true_peak_dbtp: Option<f64>,
+}
+
+impl AudioExportOptionsPayload {
+    fn resolve(self) -> EditorAudioExportOptions {
+        let defaults = EditorAudioExportOptions::default();
+        EditorAudioExportOptions {
+            normalize_loudness: self.normalize_loudness,
+            target_lufs: self.target_lufs.unwrap_or(defaults.target_lufs),
+            true_peak_dbtp: self.true_peak_dbtp.unwrap_or(defaults.true_peak_dbtp),
+            linear_gain_db: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TonemapPayload {
+    algorithm: Option<String>,
+    desat: Option<f64>,
+    peak: Option<f64>,
+}
+
+impl TonemapPayload {
+    fn resolve(self) -> EditorTonemap {
+        let defaults = EditorTonemap::default();
+        let algorithm = match self.algorithm.as_deref() {
+            Some("mobius") => EditorTonemapAlgorithm::Mobius,
+            Some("reinhard") => EditorTonemapAlgorithm::Reinhard,
+            Some("clip") => EditorTonemapAlgorithm::Clip,
+            Some("hable") | None => EditorTonemapAlgorithm::Hable,
+            Some(_) => defaults.algorithm,
+        };
+        EditorTonemap {
+            algorithm,
+            desat: self.desat.unwrap_or(defaults.desat),
+            peak: self.peak.unwrap_or(defaults.peak),
+        }
+    }
+}
+
+static MEDIA_SERVER_PORT: AtomicU16 = AtomicU16::new(0);
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn media_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4") | Some("m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("ts") | Some("mts") | Some("m2ts") => "video/mp2t",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") | Some("aac") => "audio/mp4",
+        Some("ogg") | Some("opus") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+fn media_path_allowed(canonical: &Path) -> bool {
+    if let Ok(home) = std::env::var("HOME") {
+        let home = fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(home));
+        if canonical.starts_with(&home) {
+            return true;
+        }
+    }
+    let temp = std::env::temp_dir();
+    let temp = fs::canonicalize(&temp).unwrap_or(temp);
+    canonical.starts_with(&temp)
+}
+
+fn parse_http_range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_text, end_text) = first.split_once('-')?;
+    if len == 0 {
+        return None;
+    }
+    let (start, end) = if start_text.is_empty() {
+        let suffix = end_text.parse::<u64>().ok()?;
+        let suffix = suffix.min(len).max(1);
+        (len - suffix, len - 1)
+    } else {
+        let start = start_text.parse::<u64>().ok()?;
+        let end = if end_text.is_empty() {
+            len.saturating_sub(1)
+        } else {
+            end_text.parse::<u64>().ok()?.min(len - 1)
+        };
+        (start, end)
+    };
+    if start >= len || end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Servidor HTTP local para medios. WebKitGTK rechaza la reproducción de
+/// `<video>`/`<audio>` desde los esquemas personalizados (`asset://`) con el
+/// error 4; servirlos por HTTP en loopback con CORS abierto y peticiones Range
+/// hace que la vista previa del Editor funcione de forma fiable.
+fn start_media_server() -> std::io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    MEDIA_SERVER_PORT.store(port, Ordering::SeqCst);
+    thread::Builder::new()
+        .name("vc-media-server".to_string())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                if let Ok(stream) = stream {
+                    thread::spawn(move || {
+                        let _ = handle_media_connection(stream);
+                    });
+                }
+            }
+        })?;
+    Ok(port)
+}
+
+#[tauri::command]
+fn media_base_url() -> Result<String, String> {
+    let port = MEDIA_SERVER_PORT.load(Ordering::SeqCst);
+    if port == 0 {
+        Err("El servidor de medios no está iniciado.".to_string())
+    } else {
+        Ok(format!("http://127.0.0.1:{port}"))
+    }
+}
+
+fn write_media_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    headers: &[(&str, String)],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: content-range, accept-ranges, content-length\r\n"
+    );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())
+}
+
+fn handle_media_connection(mut stream: TcpStream) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let reader_stream = stream.try_clone()?;
+    let mut reader = BufReader::new(reader_stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let mut range_header: Option<String> = None;
+    loop {
+        let mut header = String::new();
+        let read = reader.read_line(&mut header)?;
+        if read == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(value.trim().to_string());
+            }
+        }
+        if header.len() > 16 * 1024 {
+            break;
+        }
+    }
+    if method != "GET" && method != "HEAD" {
+        write_media_headers(
+            &mut stream,
+            "405 Method Not Allowed",
+            &[("Content-Length", "0".to_string())],
+        )?;
+        return Ok(());
+    }
+    let path_part = target.split('?').next().unwrap_or("");
+    let Some(encoded) = path_part.strip_prefix("/media/") else {
+        write_media_headers(
+            &mut stream,
+            "404 Not Found",
+            &[("Content-Length", "0".to_string())],
+        )?;
+        return Ok(());
+    };
+    let decoded = percent_decode_path(encoded);
+    let canonical = match fs::canonicalize(&decoded) {
+        Ok(path) if path.is_file() => path,
+        _ => {
+            write_media_headers(
+                &mut stream,
+                "404 Not Found",
+                &[("Content-Length", "0".to_string())],
+            )?;
+            return Ok(());
+        }
+    };
+    if !media_path_allowed(&canonical) {
+        write_media_headers(
+            &mut stream,
+            "403 Forbidden",
+            &[("Content-Length", "0".to_string())],
+        )?;
+        return Ok(());
+    }
+    let len = fs::metadata(&canonical)?.len();
+    let mime = media_mime_type(&canonical);
+    let range = match range_header.as_deref() {
+        Some(header) => match parse_http_range(header, len) {
+            Some(range) => Some(range),
+            None => {
+                write_media_headers(
+                    &mut stream,
+                    "416 Range Not Satisfiable",
+                    &[
+                        ("Content-Range", format!("bytes */{len}")),
+                        ("Content-Length", "0".to_string()),
+                    ],
+                )?;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+    let (start, end, status) = match range {
+        Some((start, end)) => (start, end, "206 Partial Content"),
+        None => (0, len.saturating_sub(1), "200 OK"),
+    };
+    let count = if len == 0 { 0 } else { end - start + 1 };
+    let mut headers: Vec<(&str, String)> = vec![
+        ("Content-Type", mime.to_string()),
+        ("Accept-Ranges", "bytes".to_string()),
+        ("Content-Length", count.to_string()),
+    ];
+    if range.is_some() {
+        headers.push(("Content-Range", format!("bytes {start}-{end}/{len}")));
+    }
+    write_media_headers(&mut stream, status, &headers)?;
+    if method == "HEAD" || count == 0 {
+        return Ok(());
+    }
+    let mut file = fs::File::open(&canonical)?;
+    if range.is_some() {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut limited = file.take(count);
+    let _ = std::io::copy(&mut limited, &mut stream);
+    Ok(())
+}
+
+fn cache_dir(app: &AppHandle, subdir: &str) -> Result<PathBuf, String> {
+    let directory = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| error.to_string())?
+        .join(subdir);
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    Ok(directory)
+}
+
+fn artifact_key(path: &str, extra: &str) -> Result<String, String> {
+    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+    {
+        duration.as_secs().hash(&mut hasher);
+        duration.subsec_nanos().hash(&mut hasher);
+    }
+    extra.hash(&mut hasher);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+fn read_json_cache<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_json_cache<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let raw = serde_json::to_string(value).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, raw).map_err(|error| error.to_string())?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(temporary, path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn suggest_auto_color(
+    app: AppHandle,
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<AutoColorSuggestion, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        suggest_auto_color_blocking(&app, &path, start_sec, duration_sec)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn suggest_auto_color_blocking(
+    app: &AppHandle,
+    path: &str,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<AutoColorSuggestion, String> {
+    let directory = cache_dir(app, "analysis")?;
+    let key = artifact_key(
+        path,
+        &format!("auto-color-v1:{start_sec:.3}:{duration_sec:.3}"),
+    )?;
+    let cache_path = directory.join(format!("{key}.json"));
+    if let Some(cached) = read_json_cache::<AutoColorSuggestion>(&cache_path) {
+        return Ok(cached);
+    }
+    let suggestion = analyze_auto_color_core(path, start_sec, duration_sec)
+        .map_err(|error| error.to_string())?;
+    let _ = write_json_cache(&cache_path, &suggestion);
+    Ok(suggestion)
+}
+
+#[tauri::command]
+async fn analyze_reframe(
+    app: AppHandle,
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<ReframeAnalysis, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_reframe_blocking(&app, &path, start_sec, duration_sec)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn analyze_reframe_blocking(
+    app: &AppHandle,
+    path: &str,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<ReframeAnalysis, String> {
+    let directory = cache_dir(app, "reframe")?;
+    let key = artifact_key(
+        path,
+        &format!("reframe-v1:{start_sec:.3}:{duration_sec:.3}"),
+    )?;
+    let cache_path = directory.join(format!("{key}.json"));
+    if let Some(cached) = read_json_cache::<ReframeAnalysis>(&cache_path) {
+        return Ok(cached);
+    }
+    let analysis =
+        analyze_reframe_core(path, start_sec, duration_sec).map_err(|error| error.to_string())?;
+    let _ = write_json_cache(&cache_path, &analysis);
+    Ok(analysis)
+}
+
+#[tauri::command]
+async fn capture_frame(
+    app: AppHandle,
+    path: String,
+    time_sec: f64,
+    is_hdr: Option<bool>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        capture_frame_blocking(&app, &path, time_sec, is_hdr.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn capture_frame_blocking(
+    app: &AppHandle,
+    path: &str,
+    time_sec: f64,
+    is_hdr: bool,
+) -> Result<String, String> {
+    let directory = cache_dir(app, "frames")?;
+    let time = if time_sec.is_finite() {
+        time_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let key = artifact_key(path, &format!("frame-v1:{time:.3}:{is_hdr}"))?;
+    let output = directory.join(format!("{key}.png"));
+    if output.is_file()
+        && fs::metadata(&output)
+            .map(|metadata| metadata.len() > 128)
+            .unwrap_or(false)
+    {
+        return Ok(output.to_string_lossy().to_string());
+    }
+    let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
+    let temporary = directory.join(format!("{key}.part.png"));
+    let _ = fs::remove_file(&temporary);
+    let mut command = Command::new(&ffmpeg);
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        &format!("{time:.3}"),
+        "-i",
+        path,
+        "-frames:v",
+        "1",
+    ]);
+    if is_hdr {
+        command.args([
+            "-vf",
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24",
+        ]);
+    }
+    command.args(["-update", "1"]);
+    command.arg(&temporary);
+    let result = command.output().map_err(|error| error.to_string())?;
+    if !result.status.success() || !temporary.is_file() {
+        let _ = fs::remove_file(&temporary);
+        let message = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            "No se pudo capturar el fotograma.".to_string()
+        } else {
+            message
+        });
+    }
+    let _ = fs::remove_file(&output);
+    fs::rename(&temporary, &output).map_err(|error| error.to_string())?;
+    Ok(output.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn analyze_audio_loudness(app: AppHandle, path: String) -> Result<AudioLoudness, String> {
+    tauri::async_runtime::spawn_blocking(move || analyze_audio_loudness_blocking(&app, &path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn analyze_audio_loudness_blocking(app: &AppHandle, path: &str) -> Result<AudioLoudness, String> {
+    let directory = cache_dir(app, "analysis")?;
+    let key = artifact_key(path, "loudness-v1")?;
+    let cache_path = directory.join(format!("{key}.json"));
+    if let Some(cached) = read_json_cache::<AudioLoudness>(&cache_path) {
+        return Ok(cached);
+    }
+    let loudness = measure_loudness(path).map_err(|error| error.to_string())?;
+    let _ = write_json_cache(&cache_path, &loudness);
+    Ok(loudness)
+}
+
+#[tauri::command]
+async fn analyze_voice_level(
+    app: AppHandle,
+    path: String,
+    start_sec: Option<f64>,
+    duration_sec: Option<f64>,
+) -> Result<VoiceLevelAnalysis, String> {
+    let start = start_sec.unwrap_or(0.0);
+    let duration = duration_sec.unwrap_or(0.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_voice_level_blocking(&app, &path, start, duration)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn analyze_voice_level_blocking(
+    app: &AppHandle,
+    path: &str,
+    start: f64,
+    duration: f64,
+) -> Result<VoiceLevelAnalysis, String> {
+    let directory = cache_dir(app, "voice-level")?;
+    let key = artifact_key(path, &format!("voice-level-v1:{start:.3}:{duration:.3}"))?;
+    let cache_path = directory.join(format!("{key}.json"));
+    if let Some(cached) = read_json_cache::<VoiceLevelAnalysis>(&cache_path) {
+        return Ok(cached);
+    }
+    let analysis =
+        analyze_voice_level_core(path, start, duration).map_err(|error| error.to_string())?;
+    let _ = write_json_cache(&cache_path, &analysis);
+    Ok(analysis)
+}
+
+#[tauri::command]
+async fn generate_audio_waveform(
+    app: AppHandle,
+    path: String,
+    buckets: Option<u32>,
+) -> Result<WaveformData, String> {
+    let buckets = buckets.unwrap_or(600);
+    tauri::async_runtime::spawn_blocking(move || {
+        generate_audio_waveform_blocking(&app, &path, buckets)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn generate_audio_waveform_blocking(
+    app: &AppHandle,
+    path: &str,
+    buckets: u32,
+) -> Result<WaveformData, String> {
+    let buckets = buckets.clamp(64, 2000);
+    let directory = cache_dir(app, "waveforms")?;
+    let key = artifact_key(path, &format!("waveform-v1:{buckets}"))?;
+    let cache_path = directory.join(format!("{key}.json"));
+    if let Some(cached) = read_json_cache::<WaveformData>(&cache_path) {
+        return Ok(cached);
+    }
+    let waveform = compute_waveform_peaks(path, buckets).map_err(|error| error.to_string())?;
+    let _ = write_json_cache(&cache_path, &waveform);
+    Ok(waveform)
+}
+
+#[tauri::command]
+async fn render_audio_preview(
+    app: AppHandle,
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+    fx: AudioFx,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        render_audio_preview_blocking(&app, &path, start_sec, duration_sec, &fx)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn render_audio_preview_blocking(
+    app: &AppHandle,
+    path: &str,
+    start_sec: f64,
+    duration_sec: f64,
+    fx: &AudioFx,
+) -> Result<String, String> {
+    let directory = cache_dir(app, "previews/audio")?;
+    let fx_key = serde_json::to_string(fx).map_err(|error| error.to_string())?;
+    let key = artifact_key(
+        path,
+        &format!("audio-preview-v1:{start_sec:.3}:{duration_sec:.3}:{fx_key}"),
+    )?;
+    let output = directory.join(format!("{key}.wav"));
+    if output.is_file()
+        && fs::metadata(&output)
+            .map(|metadata| metadata.len() > 128)
+            .unwrap_or(false)
+    {
+        return Ok(output.to_string_lossy().to_string());
+    }
+    let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
+    let temporary = directory.join(format!("{key}.part.wav"));
+    let _ = fs::remove_file(&temporary);
+    let args = build_audio_preview_args(path, start_sec, duration_sec, fx, &temporary);
+    let result = Command::new(&ffmpeg)
+        .args(&args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !result.status.success() || !temporary.is_file() {
+        let _ = fs::remove_file(&temporary);
+        let message = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            "No se pudo generar la vista previa de audio.".to_string()
+        } else {
+            message
+        });
+    }
+    let _ = fs::remove_file(&output);
+    fs::rename(&temporary, &output).map_err(|error| error.to_string())?;
+    Ok(output.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn probe_media(path: String) -> Result<MediaInfo, String> {
+    probe_media_core(path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn probe_audio(path: String) -> Result<AudioFileInfo, String> {
+    probe_audio_core(path).map_err(|error| error.to_string())
+}
+
+fn thumbnail_ffmpeg_candidates(path: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(primary) = vc_core::util::ffmpeg_bin() {
+        candidates.push(primary);
+    }
+    let _ = path;
+    if let Some(decoder_ffmpeg) = vc_core::util::ffmpeg_with_decoder("webp_anim")
+        && !candidates.contains(&decoder_ffmpeg)
+    {
+        candidates.push(decoder_ffmpeg);
+    }
+    candidates
+}
+
+#[tauri::command]
+fn generate_thumbnail(path: String) -> Result<String, String> {
+    let candidates = thumbnail_ffmpeg_candidates(&path);
+    let mut last_error = "FFmpeg no encontrado".to_string();
+    for ffmpeg in candidates {
+        let result =
+            thumbnail_at(&ffmpeg, &path, "0.5").or_else(|_| thumbnail_at(&ffmpeg, &path, "0"));
+        match result {
+            Ok(bytes) if !bytes.is_empty() => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                return Ok(format!("data:image/jpeg;base64,{encoded}"));
+            }
+            Ok(_) => {}
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!("No se pudo generar la miniatura: {last_error}"))
+}
+
+#[tauri::command]
+fn generate_image_thumbnail(path: String) -> Result<String, String> {
+    let candidates = thumbnail_ffmpeg_candidates(&path);
+    let mut last_error = "FFmpeg no encontrado".to_string();
+    for ffmpeg in candidates {
+        let output = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                &path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=480:-2:flags=lanczos,format=rgba",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "-",
+            ])
+            .output();
+        match output {
+            Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(output.stdout);
+                return Ok(format!("data:image/png;base64,{encoded}"));
+            }
+            Ok(output) => {
+                let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if !message.is_empty() {
+                    last_error = message;
+                }
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(last_error)
+}
+
+#[tauri::command]
+async fn generate_storyboard(path: String, count: Option<u32>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || storyboard_blocking(&path, count.unwrap_or(12)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn storyboard_blocking(path: &str, count: u32) -> Result<Vec<String>, String> {
+    let info = probe_media_core(path).map_err(|error| error.to_string())?;
+    if info.duration_sec <= 0.0 {
+        return Err("El video no tiene una duración válida.".to_string());
+    }
+
+    let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
+    let count = count.clamp(4, 20);
+    let filter = if info.is_hdr {
+        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale=160:-2:flags=lanczos"
+    } else {
+        "scale=160:-2:flags=lanczos"
+    };
+
+    let mut frames = Vec::new();
+    for index in 0..count {
+        let seek = info.duration_sec * (index as f64 + 0.5) / count as f64;
+        if let Ok(bytes) = thumbnail_at_filter(&ffmpeg, path, &format!("{seek:.3}"), filter) {
+            frames.push(format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            ));
+        }
+    }
+
+    if frames.is_empty() {
+        return Err("No se pudo generar el filmstrip.".to_string());
+    }
+
+    Ok(frames)
+}
+
+fn preview_hardware_allowed(state: &AppState) -> bool {
+    state.settings.lock().unwrap().encoder_preference != EncoderPreference::Software
+}
+
+#[tauri::command]
+async fn preview_acceleration(state: State<'_, AppState>) -> Result<PreviewAcceleration, String> {
+    let allow_hardware = preview_hardware_allowed(&state);
+    let preview_state = state.preview.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let backends = if allow_hardware {
+            let mut guard = preview_state.backends.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(detect_preview_backends(true));
+            }
+            guard.clone().unwrap_or_default()
+        } else {
+            vec![software_preview_backend()]
+        };
+        Ok::<PreviewAcceleration, String>(preview_acceleration_summary(&backends))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn generate_preview_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let allow_hardware = preview_hardware_allowed(&state);
+    let preview_state = state.preview.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        preview_proxy_range_blocking(&app, &path, 0.0, None, None, &preview_state, allow_hardware)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn generate_editor_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+    max_height: Option<u32>,
+) -> Result<String, String> {
+    let allow_hardware = preview_hardware_allowed(&state);
+    let preview_state = state.preview.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        preview_proxy_range_blocking(
+            &app,
+            &path,
+            start_sec,
+            Some(duration_sec),
+            max_height,
+            &preview_state,
+            allow_hardware,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn preview_proxy_range_blocking(
+    app: &AppHandle,
+    path: &str,
+    start_sec: f64,
+    duration_sec: Option<f64>,
+    max_height: Option<u32>,
+    preview_state: &PreviewState,
+    allow_hardware: bool,
+) -> Result<String, String> {
+    let requested_height = max_height.unwrap_or(360).clamp(180, 1440);
+    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| error.to_string())?
+        .join("previews");
+    fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
+
+    // La clave de caché no depende de ffprobe: si el proxy ya existe se devuelve
+    // al instante, sin lanzar procesos, para que el scrubbing sea inmediato.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "vc-preview-proxy-v2".hash(&mut hasher);
+    path.hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+    {
+        duration.as_secs().hash(&mut hasher);
+        duration.subsec_nanos().hash(&mut hasher);
+    }
+    start_sec.to_bits().hash(&mut hasher);
+    duration_sec.map(f64::to_bits).hash(&mut hasher);
+    requested_height.hash(&mut hasher);
+    let hash = hasher.finish();
+    let output = cache_dir.join(format!("{hash:016x}.mp4"));
+
+    if output.exists()
+        && fs::metadata(&output)
+            .map(|metadata| metadata.len() > 1024)
+            .unwrap_or(false)
+    {
+        return Ok(output.to_string_lossy().to_string());
+    }
+
+    let info = probe_media_core(path).map_err(|error| error.to_string())?;
+    let source_height = info.display_height.max(1);
+    let proxy_height = preview_proxy_height(requested_height, source_height);
+    let temporary = cache_dir.join(format!("{hash:016x}.part.mp4"));
+    let temporary_arg = temporary.to_string_lossy().to_string();
+    let output_arg = output.to_string_lossy().to_string();
+    let spec = PreviewProxySpec {
+        path,
+        start_sec,
+        duration_sec,
+        height: proxy_height,
+        source_height,
+        has_audio: info.audio.is_some(),
+        is_hdr: info.is_hdr,
+    };
+
+    let mut backends = preview_state.backends_for(allow_hardware);
+    if info.is_hdr {
+        // En HDR el tonemapping se hace en CPU; solo los pipelines que suben
+        // fotogramas ya convertidos a la GPU pueden codificar el proxy.
+        backends.retain(|backend| {
+            matches!(
+                backend.pipeline,
+                PreviewPipelineKind::NvidiaNvenc
+                    | PreviewPipelineKind::AmdVaapiUpload
+                    | PreviewPipelineKind::AmdAmf
+                    | PreviewPipelineKind::QsvUpload
+                    | PreviewPipelineKind::Software
+            )
+        });
+        if backends.is_empty() {
+            backends.push(software_preview_backend());
+        }
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    for backend in &backends {
+        let _ = fs::remove_file(&temporary);
+        let args = build_preview_proxy_args(&spec, backend, &temporary_arg);
+        let result = Command::new(&backend.ffmpeg).args(&args).output();
+        match result {
+            Ok(output_result) if output_result.status.success() => {
+                fs::rename(&temporary, &output).map_err(|error| error.to_string())?;
+                preview_state.remember_hardware(backend.pipeline);
+                return Ok(output_arg);
+            }
+            Ok(output_result) => {
+                let stderr = String::from_utf8_lossy(&output_result.stderr)
+                    .trim()
+                    .to_string();
+                let detail = if stderr.is_empty() {
+                    format!("código de salida {:?}", output_result.status.code())
+                } else {
+                    truncate_error(&stderr, 360)
+                };
+                errors.push(format!("{}: {detail}", backend.label));
+            }
+            Err(error) => errors.push(format!("{}: {error}", backend.label)),
+        }
+    }
+    let _ = fs::remove_file(&temporary);
+    Err(format!(
+        "No se pudo generar la vista previa: {}",
+        errors.join(" | ")
+    ))
+}
+
+fn truncate_error(message: &str, max_chars: usize) -> String {
+    if message.chars().count() <= max_chars {
+        return message.to_string();
+    }
+    let tail: String = message
+        .chars()
+        .rev()
+        .take(max_chars)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+fn thumbnail_at(ffmpeg: &Path, path: &str, seek: &str) -> Result<Vec<u8>, String> {
+    thumbnail_at_filter(ffmpeg, path, seek, "scale=480:-2:flags=lanczos")
+}
+
+fn thumbnail_at_filter(
+    ffmpeg: &Path,
+    path: &str,
+    seek: &str,
+    filter: &str,
+) -> Result<Vec<u8>, String> {
+    let output = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            seek,
+            "-i",
+            path,
+            "-frames:v",
+            "1",
+            "-vf",
+            filter,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+
+    Ok(output.stdout)
+}
+
+#[tauri::command]
+fn detect_encoders(state: State<AppState>) -> Result<EncoderCatalog, String> {
+    catalog_for(state.inner())
+}
+
+#[tauri::command]
+fn list_presets() -> Result<Vec<vc_core::Preset>, String> {
+    load_builtin_presets().map_err(|error| error.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn plan_encode(
+    state: State<AppState>,
+    input: String,
+    preset_id: String,
+    quality: QualityMode,
+    fill: FillMode,
+    orientation: Option<Orientation>,
+    trim: Option<TrimRange>,
+    encoder_override: Option<String>,
+) -> Result<EncodePlan, String> {
+    let info = probe_media_core(&input).map_err(|error| error.to_string())?;
+    let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
+    let catalog = catalog_for(state.inner())?;
+    let settings = state.settings.lock().unwrap().clone();
+
+    fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
+    let output = unique_output_path(&input, &preset.id, &settings.output_dir);
+    let watermark_active = settings.watermark.is_active();
+    let options = PlanOptions {
+        quality,
+        fill,
+        orientation,
+        trim,
+        encoder_preference: if watermark_active {
+            EncoderPreference::Software
+        } else {
+            settings.encoder_preference
+        },
+        encoder_override: if watermark_active {
+            None
+        } else {
+            encoder_override
+        },
+        output,
+    };
+
+    let mut plan =
+        plan_encode_core(&info, &preset, &options, &catalog).map_err(|error| error.to_string())?;
+    apply_plan_watermark(&mut plan, &settings);
+    Ok(plan)
+}
+
+enum AudioPrep {
+    None,
+    Filter(String),
+    Leveled { path: PathBuf, filter: String },
+}
+
+impl AudioPrep {
+    fn apply(&self, plan: &mut EncodePlan) {
+        match self {
+            Self::None => {
+                plan.audio_input = None;
+                plan.audio_filter = None;
+            }
+            Self::Filter(filter) => {
+                plan.audio_input = None;
+                plan.audio_filter = Some(filter.clone());
+            }
+            Self::Leveled { path, filter } => {
+                plan.audio_input = Some(path.to_string_lossy().to_string());
+                plan.audio_filter = Some(filter.clone());
+            }
+        }
+    }
+
+    fn cleanup(&self) {
+        if let Self::Leveled { path, .. } = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn run_audio_ffmpeg(
+    args: &[String],
+    ffmpeg: &str,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<(), JobError> {
+    let mut child = Command::new(ffmpeg)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| JobError::Failed(format!("no se pudo procesar el audio: {error}")))?;
+    *pid_slot.lock().unwrap() = Some(child.id());
+
+    let stderr = child.stderr.take();
+    let stderr_thread = thread::spawn(move || {
+        let mut output = String::new();
+        if let Some(stderr) = stderr {
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut output);
+        }
+        output
+    });
+
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            *pid_slot.lock().unwrap() = None;
+            let _ = stderr_thread.join();
+            return Err(JobError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(std::time::Duration::from_millis(50)),
+            Err(error) => {
+                *pid_slot.lock().unwrap() = None;
+                let _ = stderr_thread.join();
+                return Err(JobError::Failed(format!(
+                    "error esperando al procesado de audio: {error}"
+                )));
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|error| JobError::Failed(format!("error esperando al audio: {error}")))?;
+    *pid_slot.lock().unwrap() = None;
+    let log = stderr_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(JobError::Failed(if log.trim().is_empty() {
+            "FFmpeg no pudo nivelar el audio.".to_string()
+        } else {
+            log.trim().to_string()
+        }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_voice_leveling(
+    app: &AppHandle,
+    job_id: &str,
+    input: &str,
+    start_sec: f64,
+    duration_sec: f64,
+    requested: VoiceLevelPreset,
+    target_lufs: Option<f64>,
+    ffmpeg: &str,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<AudioPrep, JobError> {
+    if !requested.is_active() {
+        return Ok(AudioPrep::None);
+    }
+
+    let _ = app.emit(
+        "encode-note",
+        serde_json::json!({
+            "jobId": job_id,
+            "message": "Analizando y nivelando la voz…"
+        }),
+    );
+
+    let analysis = if requested.is_leveling() {
+        Some(
+            analyze_voice_level_blocking(app, input, start_sec, duration_sec)
+                .map_err(JobError::Failed)?,
+        )
+    } else {
+        None
+    };
+    let resolved = resolve_voice_level_preset(requested, analysis.as_ref());
+
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    if resolved == VoiceLevelPreset::Off {
+        return Ok(AudioPrep::None);
+    }
+
+    if resolved == VoiceLevelPreset::Normalize {
+        let Some(target) = target_lufs else {
+            return Ok(AudioPrep::None);
+        };
+        let loudness = measure_loudness_range(input, start_sec, duration_sec)
+            .map_err(|error| JobError::Failed(error.to_string()))?;
+        if loudness.integrated_lufs <= -69.0 {
+            return Ok(AudioPrep::None);
+        }
+        let gain = final_gain_db(&loudness, target, -1.0);
+        return Ok(AudioPrep::Filter(build_mastering_filter(gain, -1.0)));
+    }
+
+    let Some(level_filter) = leveling_filter(analysis.as_ref(), resolved) else {
+        return Ok(AudioPrep::None);
+    };
+    let temp = level_audio_temp_path(job_id);
+    let _ = fs::remove_file(&temp);
+    let args = build_level_audio_args(input, start_sec, duration_sec, &level_filter, &temp);
+    if let Err(error) = run_audio_ffmpeg(&args, ffmpeg, cancelled, pid_slot) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&temp);
+        return Err(JobError::Cancelled);
+    }
+
+    let loudness = match measure_loudness_range(temp.to_string_lossy().as_ref(), 0.0, 0.0) {
+        Ok(loudness) => loudness,
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            return Err(JobError::Failed(error.to_string()));
+        }
+    };
+    let gain = target_lufs
+        .map(|target| final_gain_db(&loudness, target, -1.0))
+        .unwrap_or(0.0);
+    let filter = build_mastering_filter(gain, -1.0);
+
+    if let Some(analysis) = analysis {
+        let target = target_lufs
+            .map(|value| format!("{value:.1} LUFS"))
+            .unwrap_or_else(|| "sin normalización".to_string());
+        let _ = app.emit(
+            "encode-note",
+            serde_json::json!({
+                "jobId": job_id,
+                "message": format!(
+                    "Voz: {:.1} LU → {} · objetivo {}",
+                    analysis.variation_lu,
+                    resolved.label(),
+                    target
+                )
+            }),
+        );
+    }
+
+    Ok(AudioPrep::Leveled { path: temp, filter })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn start_encode(
+    app: AppHandle,
+    state: State<AppState>,
+    job_id: String,
+    input: String,
+    preset_id: String,
+    quality: QualityMode,
+    fill: FillMode,
+    orientation: Option<Orientation>,
+    trim: Option<TrimRange>,
+    encoder_override: Option<String>,
+    voice_leveling: Option<VoiceLevelPreset>,
+) -> Result<(), String> {
+    let info = probe_media_core(&input).map_err(|error| error.to_string())?;
+    let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
+    let catalog = catalog_for(state.inner())?;
+    let settings = state.settings.lock().unwrap().clone();
+
+    fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
+    let output = unique_output_path(&input, &preset.id, &settings.output_dir);
+    let watermark_active = settings.watermark.is_active();
+    let options = PlanOptions {
+        quality,
+        fill,
+        orientation,
+        trim,
+        encoder_preference: if watermark_active {
+            EncoderPreference::Software
+        } else {
+            settings.encoder_preference
+        },
+        encoder_override: if watermark_active {
+            None
+        } else {
+            encoder_override
+        },
+        output,
+    };
+    let mut plan =
+        plan_encode_core(&info, &preset, &options, &catalog).map_err(|error| error.to_string())?;
+    apply_plan_watermark(&mut plan, &settings);
+
+    let requested_voice_leveling = voice_leveling.unwrap_or(settings.voice_leveling);
+    let audio_target_lufs = preset.audio.target_lufs;
+    let audio_start = plan.trim_start_sec.unwrap_or(0.0);
+    let audio_duration = plan.duration_sec;
+    let input_for_audio = input.clone();
+
+    let fallback = if plan.encoder_kind != EncoderKind::Software {
+        catalog
+            .software_for(&plan.codec)
+            .map(|software| {
+                let mut fallback_options = options.clone();
+                fallback_options.encoder_preference = EncoderPreference::Software;
+                fallback_options.encoder_override = Some(software.name.clone());
+                fallback_options.output = PathBuf::from(&plan.output);
+                plan_encode_core(&info, &preset, &fallback_options, &catalog)
+            })
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .map(|mut fallback_plan| {
+                apply_plan_watermark(&mut fallback_plan, &settings);
+                fallback_plan
+            })
+    } else {
+        None
+    };
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+    state.jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: pid_slot.clone(),
+            cancelled: cancelled.clone(),
+        },
+    );
+
+    let ffmpeg_path = catalog.ffmpeg_path.clone();
+    spawn_job(
+        app.clone(),
+        job_id,
+        cancelled,
+        pid_slot,
+        "encode",
+        move |app, job_id, cancelled, pid_slot| {
+            let mut plan = plan;
+            let mut fallback = fallback;
+            let prep = if plan.audio.is_some() {
+                prepare_voice_leveling(
+                    app,
+                    job_id,
+                    &input_for_audio,
+                    audio_start,
+                    audio_duration,
+                    requested_voice_leveling,
+                    audio_target_lufs,
+                    &ffmpeg_path,
+                    cancelled,
+                    pid_slot,
+                )
+            } else {
+                Ok(AudioPrep::None)
+            };
+
+            match prep {
+                Ok(prep) => {
+                    prep.apply(&mut plan);
+                    if let Some(fallback) = fallback.as_mut() {
+                        prep.apply(fallback);
+                    }
+                    let result = run_job(
+                        app,
+                        job_id,
+                        &plan,
+                        fallback.as_ref(),
+                        cancelled,
+                        pid_slot,
+                        &ffmpeg_path,
+                    );
+                    prep.cleanup();
+                    result
+                }
+                Err(JobError::Cancelled) => Err(JobError::Cancelled),
+                Err(JobError::Failed(message)) => {
+                    let _ = app.emit(
+                        "encode-note",
+                        serde_json::json!({
+                            "jobId": job_id,
+                            "message": format!(
+                                "No se pudo nivelar la voz ({message}); se exporta sin nivelación."
+                            )
+                        }),
+                    );
+                    run_job(
+                        app,
+                        job_id,
+                        &plan,
+                        fallback.as_ref(),
+                        cancelled,
+                        pid_slot,
+                        &ffmpeg_path,
+                    )
+                }
+            }
+        },
+    );
+
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_encode(state: State<AppState>, job_id: String) -> Result<(), String> {
+    let jobs = state.jobs.lock().unwrap();
+    if let Some(job) = jobs.get(&job_id) {
+        job.cancelled.store(true, Ordering::SeqCst);
+        if let Some(pid) = *job.pid.lock().unwrap() {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/F"])
+                    .status();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_settings(state: State<AppState>) -> Settings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<(), String> {
+    fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
+    save_settings(&app, &settings)?;
+    *state.settings.lock().unwrap() = settings;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_path(app: AppHandle, path: String) -> Result<(), String> {
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+fn choose_editor_encoder(
+    catalog: &EncoderCatalog,
+    codec: EditorExportVideoCodec,
+    preference: EncoderPreference,
+) -> String {
+    if codec == EditorExportVideoCodec::Vp9 {
+        return "libvpx-vp9".to_string();
+    }
+    let codec_name = match codec {
+        EditorExportVideoCodec::H264 => "h264",
+        EditorExportVideoCodec::Hevc => "hevc",
+        EditorExportVideoCodec::Vp9 => "vp9",
+    };
+    catalog
+        .choose(codec_name, preference)
+        .or_else(|| catalog.choose(codec_name, EncoderPreference::Software))
+        .map(|encoder| encoder.name.clone())
+        .unwrap_or_else(|| match codec {
+            EditorExportVideoCodec::Hevc => "libx265".to_string(),
+            _ => "libx264".to_string(),
+        })
+}
+
+fn catalog_for(state: &AppState) -> Result<EncoderCatalog, String> {
+    if let Some(catalog) = state.catalog.lock().unwrap().clone() {
+        return Ok(catalog);
+    }
+
+    let catalog = detect_encoders_core().map_err(|error| error.to_string())?;
+    *state.catalog.lock().unwrap() = Some(catalog.clone());
+    Ok(catalog)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_job<F>(
+    app: AppHandle,
+    job_id: String,
+    cancelled: Arc<AtomicBool>,
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    event_prefix: &'static str,
+    worker: F,
+) where
+    F: FnOnce(
+            &AppHandle,
+            &str,
+            &Arc<AtomicBool>,
+            &Arc<Mutex<Option<u32>>>,
+        ) -> Result<DonePayload, JobError>
+        + Send
+        + 'static,
+{
+    let app_handle = app.clone();
+    let thread_job_id = job_id.clone();
+    thread::spawn(move || {
+        let result = worker(&app_handle, &thread_job_id, &cancelled, &pid_slot);
+
+        match result {
+            Ok(done) => {
+                let _ = app_handle.emit(&format!("{event_prefix}-done"), done);
+            }
+            Err(JobError::Cancelled) => {
+                let _ = app_handle.emit(
+                    &format!("{event_prefix}-cancelled"),
+                    serde_json::json!({ "jobId": thread_job_id.clone() }),
+                );
+            }
+            Err(JobError::Failed(message)) => {
+                let _ = app_handle.emit(
+                    &format!("{event_prefix}-error"),
+                    serde_json::json!({ "jobId": thread_job_id.clone(), "message": message }),
+                );
+            }
+        }
+
+        let state = app_handle.state::<AppState>();
+        state.jobs.lock().unwrap().remove(&thread_job_id);
+    });
+}
+
+fn run_job(
+    app: &AppHandle,
+    job_id: &str,
+    primary: &EncodePlan,
+    fallback: Option<&EncodePlan>,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+    ffmpeg: &str,
+) -> Result<DonePayload, JobError> {
+    match run_encode_plan(app, job_id, primary, cancelled, pid_slot, ffmpeg) {
+        Ok(done) => Ok(done),
+        Err(JobError::Cancelled) => Err(JobError::Cancelled),
+        Err(JobError::Failed(primary_error)) => {
+            let Some(fallback) = fallback else {
+                return Err(JobError::Failed(primary_error));
+            };
+
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(JobError::Cancelled);
+            }
+
+            let _ = app.emit(
+                "encode-note",
+                serde_json::json!({
+                    "jobId": job_id,
+                    "message": "El encoder por hardware falló; reintentando con software."
+                }),
+            );
+
+            match run_encode_plan(app, job_id, fallback, cancelled, pid_slot, ffmpeg) {
+                Ok(done) => Ok(done),
+                Err(JobError::Cancelled) => Err(JobError::Cancelled),
+                Err(JobError::Failed(fallback_error)) => Err(JobError::Failed(format!(
+                    "{primary_error}\n\nFallback software:\n{fallback_error}"
+                ))),
+            }
+        }
+    }
+}
+
+fn run_encode_plan(
+    app: &AppHandle,
+    job_id: &str,
+    plan: &EncodePlan,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+    ffmpeg: &str,
+) -> Result<DonePayload, JobError> {
+    let partial = partial_path(&plan.output);
+    let mut partial_plan = plan.clone();
+    partial_plan.output = partial;
+    let args =
+        build_ffmpeg_args(&partial_plan).map_err(|error| JobError::Failed(error.to_string()))?;
+    run_ffmpeg_job(
+        app,
+        job_id,
+        &args,
+        &plan.output,
+        plan.duration_sec,
+        "encode-progress",
+        cancelled,
+        pid_slot,
+        ffmpeg,
+        &[],
+    )
+}
+
+/// Ejecuta FFmpeg en segundo plano con progreso, cancelación y renombrado atómico.
+#[allow(clippy::too_many_arguments)]
+fn run_ffmpeg_job(
+    app: &AppHandle,
+    job_id: &str,
+    args: &[String],
+    output: &str,
+    duration_sec: f64,
+    progress_event: &str,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+    ffmpeg: &str,
+    cleanup_paths: &[PathBuf],
+) -> Result<DonePayload, JobError> {
+    let started = Instant::now();
+    let partial = partial_path(output);
+
+    if let Some(parent) = Path::new(output).parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| JobError::Failed(format!("no se pudo crear la carpeta: {error}")))?;
+    }
+    let _ = fs::remove_file(&partial);
+
+    let mut child = Command::new(ffmpeg)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| JobError::Failed(format!("no se pudo lanzar ffmpeg: {error}")))?;
+
+    *pid_slot.lock().unwrap() = Some(child.id());
+
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| JobError::Failed("ffmpeg no expuso stderr".to_string()))?;
+    let tail = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tail_clone = tail.clone();
+    let stderr_thread = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let mut lines = tail_clone.lock().unwrap();
+            if lines.len() >= 80 {
+                lines.remove(0);
+            }
+            lines.push(line);
+        }
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| JobError::Failed("ffmpeg no expuso stdout".to_string()))?;
+
+    let mut parser = vc_core::ProgressParser::new(duration_sec);
+    let mut last_emit = Instant::now();
+
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            break;
+        }
+
+        let progress = parser.feed(&line).clone();
+        if line.starts_with("progress=") && last_emit.elapsed().as_millis() >= 250 {
+            let _ = app.emit(
+                progress_event,
+                ProgressPayload {
+                    job_id: job_id.to_string(),
+                    progress,
+                },
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|error| JobError::Failed(format!("error esperando a ffmpeg: {error}")))?;
+    let _ = stderr_thread.join();
+    *pid_slot.lock().unwrap() = None;
+    for path in cleanup_paths {
+        let _ = fs::remove_file(path);
+    }
+
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&partial);
+        return Err(JobError::Cancelled);
+    }
+
+    if status.success() {
+        let _ = fs::remove_file(output);
+        fs::rename(&partial, output).map_err(|error| {
+            JobError::Failed(format!("no se pudo mover el archivo final: {error}"))
+        })?;
+        Ok(done_payload(job_id, output, started))
+    } else {
+        let _ = fs::remove_file(&partial);
+        let lines = tail.lock().unwrap().clone();
+        Err(JobError::Failed(if lines.is_empty() {
+            "FFmpeg terminó con error.".to_string()
+        } else {
+            lines.join("\n")
+        }))
+    }
+}
+
+fn done_payload(job_id: &str, output: &str, started: Instant) -> DonePayload {
+    DonePayload {
+        job_id: job_id.to_string(),
+        output_path: output.to_string(),
+        size_bytes: fs::metadata(output)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0),
+        elapsed_sec: started.elapsed().as_secs_f64(),
+    }
+}
+
+fn partial_path(output: &str) -> String {
+    let path = Path::new(output);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    if extension.is_empty() {
+        path.with_file_name(format!("{stem}.part.mp4"))
+            .to_string_lossy()
+            .to_string()
+    } else {
+        path.with_file_name(format!("{stem}.part.{extension}"))
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+fn unique_output_path(input: &str, preset_id: &str, output_dir: &str) -> PathBuf {
+    let stem = Path::new(input)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let base = format!("{stem}-{preset_id}");
+    let directory = PathBuf::from(output_dir);
+    let mut candidate = directory.join(format!("{base}.mp4"));
+    let mut index = 1;
+
+    while candidate.exists() {
+        candidate = directory.join(format!("{base}-{index}.mp4"));
+        index += 1;
+    }
+
+    candidate
+}
+
+fn default_output_dir() -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for name in ["Vídeos", "Videos"] {
+            let videos = home.join(name);
+            if videos.is_dir() {
+                return videos.join("VC").to_string_lossy().to_string();
+            }
+        }
+        return home.join("Videos").join("VC").to_string_lossy().to_string();
+    }
+    ".".to_string()
+}
+
+fn settings_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|directory| directory.join("settings.json"))
+}
+
+fn load_settings(app: &AppHandle) -> Settings {
+    let Some(path) = settings_path(app) else {
+        return Settings::default();
+    };
+
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let Some(path) = settings_path(app) else {
+        return Err("no se pudo resolver la carpeta de configuración".to_string());
+    };
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+
+    let raw = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+    fs::write(path, raw).map_err(|error| error.to_string())
+}
+
+fn queue_file_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|directory| directory.join("queue.json"))
+}
+
+fn state_load_from_path(path: &Path) -> Result<Option<String>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+
+    fs::read_to_string(path)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn state_save_to_path(path: &Path, state: &str) -> Result<(), String> {
+    // Valida el JSON antes de escribir para no corromper el estado.
+    serde_json::from_str::<serde_json::Value>(state).map_err(|error| error.to_string())?;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, state).map_err(|error| error.to_string())?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(temporary, path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn queue_load(app: AppHandle) -> Result<Option<String>, String> {
+    let Some(path) = queue_file_path(&app) else {
+        return Ok(None);
+    };
+    state_load_from_path(&path)
+}
+
+#[tauri::command]
+fn queue_save(app: AppHandle, state: String) -> Result<(), String> {
+    let Some(path) = queue_file_path(&app) else {
+        return Err("no se pudo resolver la carpeta de configuración".to_string());
+    };
+    state_save_to_path(&path, &state)
+}
+
+fn editor_file_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|directory| directory.join("editor.json"))
+}
+
+#[tauri::command]
+fn editor_load(app: AppHandle) -> Result<Option<String>, String> {
+    let Some(path) = editor_file_path(&app) else {
+        return Ok(None);
+    };
+    state_load_from_path(&path)
+}
+
+#[tauri::command]
+fn editor_save(app: AppHandle, state: String) -> Result<(), String> {
+    let Some(path) = editor_file_path(&app) else {
+        return Err("no se pudo resolver la carpeta de configuración".to_string());
+    };
+    state_save_to_path(&path, &state)
+}
+
+fn studio_file_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|directory| directory.join("studio.json"))
+}
+
+#[tauri::command]
+fn studio_load(app: AppHandle) -> Result<Option<String>, String> {
+    let Some(path) = studio_file_path(&app) else {
+        return Ok(None);
+    };
+    state_load_from_path(&path)
+}
+
+#[tauri::command]
+fn studio_save(app: AppHandle, state: String) -> Result<(), String> {
+    let Some(path) = studio_file_path(&app) else {
+        return Err("no se pudo resolver la carpeta de configuración".to_string());
+    };
+    state_save_to_path(&path, &state)
+}
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts",
+];
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "aiff", "aif", "alac",
+];
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "apng"];
+
+fn scan_folder_with_extensions(dir: &str, extensions: &[&str]) -> Result<Vec<String>, String> {
+    let directory = PathBuf::from(dir);
+    if !directory.is_dir() {
+        return Err("La carpeta no existe o no es accesible.".to_string());
+    }
+
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if extensions
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+        {
+            files.push(path.to_string_lossy().to_string());
+        }
+    }
+
+    files.sort();
+    Ok(files)
+}
+
+#[tauri::command]
+fn scan_video_folder(dir: String) -> Result<Vec<String>, String> {
+    scan_folder_with_extensions(&dir, VIDEO_EXTENSIONS)
+}
+
+#[tauri::command]
+fn scan_audio_folder(dir: String) -> Result<Vec<String>, String> {
+    scan_folder_with_extensions(&dir, AUDIO_EXTENSIONS)
+}
+
+#[tauri::command]
+fn scan_image_folder(dir: String) -> Result<Vec<String>, String> {
+    scan_folder_with_extensions(&dir, IMAGE_EXTENSIONS)
+}
+
+fn sanitize_file_stem(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric()
+                || character == '-'
+                || character == '_'
+                || character == ' '
+            {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim().trim_matches('-').trim();
+    if trimmed.is_empty() {
+        "proyecto".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unique_editor_output_path(
+    name: &str,
+    output_dir: &str,
+    suffix: Option<&str>,
+    extension: &str,
+) -> PathBuf {
+    let stem = sanitize_file_stem(name);
+    let base = match suffix {
+        Some(suffix) => format!("{stem}-edit-{}", sanitize_file_stem(suffix)),
+        None => format!("{stem}-edit"),
+    };
+    let directory = PathBuf::from(output_dir);
+    let mut candidate = directory.join(format!("{base}.{extension}"));
+    let mut index = 1;
+    while candidate.exists() {
+        candidate = directory.join(format!("{base}-{index}.{extension}"));
+        index += 1;
+    }
+    candidate
+}
+
+fn unique_studio_output_path(name: &str, output_dir: &str, extension: &str) -> PathBuf {
+    let stem = sanitize_file_stem(name);
+    let base = format!("{stem}-estudio");
+    let directory = PathBuf::from(output_dir);
+    let mut candidate = directory.join(format!("{base}.{extension}"));
+    let mut index = 1;
+    while candidate.exists() {
+        candidate = directory.join(format!("{base}-{index}.{extension}"));
+        index += 1;
+    }
+    candidate
+}
+
+fn studio_preview_key(project: &StudioProject) -> String {
+    // El nombre y la fecha no afectan al audio: así la caché se reutiliza.
+    let mut audio_state = project.clone();
+    audio_state.name.clear();
+    audio_state.updated_at = 0;
+    let raw = serde_json::to_string(&audio_state).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "studio-preview-v1".hash(&mut hasher);
+    raw.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Devuelve el WAV de la mezcla como bytes crudos (respaldo de reproducción
+/// cuando el protocolo `asset://` no puede cargarlo en el elemento de audio).
+#[tauri::command]
+fn read_studio_preview(app: AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
+    let directory = cache_dir(&app, "previews/studio")?;
+    let root = fs::canonicalize(&directory).map_err(|error| error.to_string())?;
+    let candidate = fs::canonicalize(&path).map_err(|error| error.to_string())?;
+    if !candidate.starts_with(&root) {
+        return Err("Ruta de mezcla no permitida.".to_string());
+    }
+    let bytes = fs::read(&candidate).map_err(|error| error.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn render_studio_preview(app: AppHandle, project: StudioProject) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || render_studio_preview_blocking(&app, &project))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn render_studio_preview_blocking(
+    app: &AppHandle,
+    project: &StudioProject,
+) -> Result<String, String> {
+    validate_studio_project(project).map_err(|error| error.to_string())?;
+    validate_studio_files(project).map_err(|error| error.to_string())?;
+    let directory = cache_dir(app, "previews/studio")?;
+    let key = studio_preview_key(project);
+    let output = directory.join(format!("{key}.wav"));
+    if output.is_file()
+        && fs::metadata(&output)
+            .map(|metadata| metadata.len() > 128)
+            .unwrap_or(false)
+    {
+        return Ok(output.to_string_lossy().to_string());
+    }
+    let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
+    let temporary = directory.join(format!("{key}.part.wav"));
+    let _ = fs::remove_file(&temporary);
+    let args = build_studio_preview_args(project, &temporary).map_err(|error| error.to_string())?;
+    let result = Command::new(&ffmpeg)
+        .args(&args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !result.status.success() || !temporary.is_file() {
+        let _ = fs::remove_file(&temporary);
+        let message = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            "No se pudo preparar la mezcla de audio.".to_string()
+        } else {
+            message
+        });
+    }
+    let _ = fs::remove_file(&output);
+    fs::rename(&temporary, &output).map_err(|error| error.to_string())?;
+    Ok(output.to_string_lossy().to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioHandoffFile {
+    name: String,
+    path: String,
+    muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StudioHandoffMode {
+    Combined,
+    Separate,
+}
+
+impl StudioHandoffMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "combined" => Ok(Self::Combined),
+            "separate" => Ok(Self::Separate),
+            other => Err(format!("Modo de envío desconocido: {other}")),
+        }
+    }
+}
+
+fn studio_handoff_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .or_else(|_| app.path().app_cache_dir())
+        .map_err(|error| error.to_string())?;
+    let directory = base.join("studio-handoff");
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    Ok(directory)
+}
+
+fn run_studio_handoff_ffmpeg(ffmpeg: &Path, args: &[String], output: &Path) -> Result<(), String> {
+    let result = Command::new(ffmpeg)
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !result.status.success() || !output.is_file() {
+        let message = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            "No se pudo renderizar el audio para el Editor.".to_string()
+        } else {
+            message
+        });
+    }
+    Ok(())
+}
+
+static STUDIO_HANDOFF_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn render_studio_handoff_blocking(
+    app: &AppHandle,
+    project: &StudioProject,
+    mode: &str,
+) -> Result<Vec<StudioHandoffFile>, String> {
+    let root = studio_handoff_dir(app)?;
+    render_studio_handoff_into(&root, project, mode)
+}
+
+fn render_studio_handoff_into(
+    root: &Path,
+    project: &StudioProject,
+    mode: &str,
+) -> Result<Vec<StudioHandoffFile>, String> {
+    let mode = StudioHandoffMode::parse(mode)?;
+    let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let sequence = STUDIO_HANDOFF_SEQ.fetch_add(1, Ordering::SeqCst);
+    let project_name = if project.name.trim().is_empty() {
+        "Estudio"
+    } else {
+        project.name.trim()
+    };
+    let directory = root.join(format!(
+        "{}-{}-{}",
+        sanitize_file_stem(project_name),
+        timestamp,
+        sequence
+    ));
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+
+    let result = (|| -> Result<Vec<StudioHandoffFile>, String> {
+        match mode {
+            StudioHandoffMode::Combined => {
+                validate_studio_project(project).map_err(|error| error.to_string())?;
+                validate_studio_files(project).map_err(|error| error.to_string())?;
+                let output =
+                    directory.join(format!("{}-mezcla.wav", sanitize_file_stem(project_name)));
+                let args = build_studio_preview_args(project, &output)
+                    .map_err(|error| error.to_string())?;
+                run_studio_handoff_ffmpeg(&ffmpeg, &args, &output)?;
+                Ok(vec![StudioHandoffFile {
+                    name: format!("Mezcla · {project_name}"),
+                    path: output.to_string_lossy().to_string(),
+                    muted: false,
+                }])
+            }
+            StudioHandoffMode::Separate => {
+                let any_solo = project.tracks.iter().any(|track| track.solo);
+                let mut files = Vec::new();
+                for (index, track) in project.tracks.iter().enumerate() {
+                    let Some(single) = studio_single_track_project(project, &track.id) else {
+                        continue;
+                    };
+                    if validate_studio_project(&single).is_err() {
+                        continue;
+                    }
+                    validate_studio_files(&single).map_err(|error| error.to_string())?;
+                    let track_name = if track.name.trim().is_empty() {
+                        format!("Pista {}", index + 1)
+                    } else {
+                        track.name.trim().to_string()
+                    };
+                    let output = directory.join(format!(
+                        "{:02}-{}.wav",
+                        index + 1,
+                        sanitize_file_stem(&track_name)
+                    ));
+                    let args = build_studio_track_preview_args(project, &track.id, &output)
+                        .map_err(|error| error.to_string())?;
+                    run_studio_handoff_ffmpeg(&ffmpeg, &args, &output)?;
+                    files.push(StudioHandoffFile {
+                        name: track_name,
+                        path: output.to_string_lossy().to_string(),
+                        muted: track.muted || (any_solo && !track.solo),
+                    });
+                }
+                if files.is_empty() {
+                    return Err("No hay pistas con audio para enviar al Editor.".to_string());
+                }
+                Ok(files)
+            }
+        }
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&directory);
+    }
+    result
+}
+
+#[tauri::command]
+async fn render_studio_handoff(
+    app: AppHandle,
+    project: StudioProject,
+    mode: String,
+) -> Result<Vec<StudioHandoffFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        render_studio_handoff_blocking(&app, &project, &mode)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_studio_export_args(
+    project: &StudioProject,
+    format: StudioExportFormat,
+    bitrate_kbps: Option<u32>,
+    mut options: StudioExportOptions,
+    partial: &Path,
+    job_id: &str,
+    ffmpeg: &str,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Vec<String>, JobError> {
+    if options.normalize_loudness {
+        let premix_path = std::env::temp_dir().join(format!(
+            "vc-studio-mix-{}-{}.wav",
+            std::process::id(),
+            sanitize_file_stem(job_id)
+        ));
+        let _ = fs::remove_file(&premix_path);
+        let premix_args = build_studio_premix_args(project, &premix_path)
+            .map_err(|error| JobError::Failed(error.to_string()))?;
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(&premix_path);
+            return Err(JobError::Cancelled);
+        }
+        let output = Command::new(ffmpeg).args(&premix_args).output();
+        let mut measured = false;
+        if let Ok(output) = output
+            && output.status.success()
+            && premix_path.is_file()
+            && let Ok(loudness) = measure_loudness(premix_path.to_string_lossy().as_ref())
+            && loudness.integrated_lufs.is_finite()
+        {
+            measured = true;
+            if loudness.integrated_lufs > -69.0 {
+                options.linear_gain_db = Some(options.target_lufs - loudness.integrated_lufs);
+            } else {
+                // Mezcla en silencio: no amplificar ruido de fondo.
+                options.normalize_loudness = false;
+            }
+        }
+        if !measured {
+            options.normalize_loudness = false;
+        }
+        let _ = fs::remove_file(&premix_path);
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(JobError::Cancelled);
+        }
+    }
+    build_studio_export_args(project, format, bitrate_kbps, &options, partial)
+        .map_err(|error| JobError::Failed(error.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn start_studio_export(
+    app: AppHandle,
+    state: State<AppState>,
+    job_id: String,
+    project: StudioProject,
+    format: StudioExportFormat,
+    bitrate_kbps: Option<u32>,
+    normalize_loudness: Option<bool>,
+    target_lufs: Option<f64>,
+    true_peak_dbtp: Option<f64>,
+) -> Result<String, String> {
+    validate_studio_project(&project).map_err(|error| error.to_string())?;
+    validate_studio_files(&project).map_err(|error| error.to_string())?;
+    let settings = state.settings.lock().unwrap().clone();
+    fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
+    let output = unique_studio_output_path(&project.name, &settings.output_dir, format.extension());
+    let output_string = output.to_string_lossy().to_string();
+    let partial = partial_path(&output_string);
+    let duration = studio_duration(&project);
+    let ffmpeg_path = catalog_for(state.inner())?.ffmpeg_path;
+
+    let mut options = StudioExportOptions::from_project(&project);
+    if let Some(value) = normalize_loudness {
+        options.normalize_loudness = value;
+    }
+    if let Some(value) = target_lufs {
+        options.target_lufs = value;
+    }
+    if let Some(value) = true_peak_dbtp {
+        options.true_peak_dbtp = value;
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    state.jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: pid_slot.clone(),
+            cancelled: cancelled.clone(),
+        },
+    );
+
+    let thread_output = output_string.clone();
+    let partial_for_worker = partial.clone();
+    let project_for_worker = project.clone();
+    spawn_job(
+        app.clone(),
+        job_id,
+        cancelled,
+        pid_slot,
+        "studio",
+        move |app, job_id, cancelled, pid_slot| {
+            let args = prepare_studio_export_args(
+                &project_for_worker,
+                format,
+                bitrate_kbps,
+                options,
+                Path::new(&partial_for_worker),
+                job_id,
+                &ffmpeg_path,
+                cancelled,
+            )?;
+            run_ffmpeg_job(
+                app,
+                job_id,
+                &args,
+                &thread_output,
+                duration,
+                "studio-progress",
+                cancelled,
+                pid_slot,
+                &ffmpeg_path,
+                &[],
+            )
+        },
+    );
+
+    Ok(output_string)
+}
+
+#[tauri::command]
+fn analyze_vmaf(
+    app: AppHandle,
+    state: State<AppState>,
+    job_id: String,
+    input: String,
+    output: String,
+    preset_id: String,
+    fill: FillMode,
+    orientation: Option<Orientation>,
+    trim: Option<TrimRange>,
+) -> Result<VmafResultPayload, String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    state.jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: pid_slot.clone(),
+            cancelled: cancelled.clone(),
+        },
+    );
+
+    let result = (|| -> Result<VmafResultPayload, String> {
+        if !Path::new(&output).is_file() {
+            return Err("El archivo exportado ya no existe.".to_string());
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("Análisis de calidad cancelado.".to_string());
+        }
+
+        let info = probe_media_core(&input).map_err(|error| error.to_string())?;
+        let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
+        let catalog = catalog_for(state.inner())?;
+        let settings = state.settings.lock().unwrap().clone();
+        let options = PlanOptions {
+            quality: QualityMode::Max,
+            fill,
+            orientation,
+            trim,
+            encoder_preference: settings.encoder_preference,
+            encoder_override: None,
+            output: PathBuf::from(&output),
+        };
+        let plan = plan_encode_core(&info, &preset, &options, &catalog)
+            .map_err(|error| error.to_string())?;
+        if plan.hdr {
+            return Err("VMAF no está disponible para exportaciones HDR en esta fase.".to_string());
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("Análisis de calidad cancelado.".to_string());
+        }
+
+        let log_path =
+            std::env::temp_dir().join(format!("vc-vmaf-{}.json", sanitize_file_stem(&job_id)));
+        let args = build_vmaf_args(&plan, &log_path).map_err(|error| error.to_string())?;
+        let ffmpeg = ffmpeg_with_filter("libvmaf").ok_or_else(|| {
+            "Este FFmpeg no incluye libvmaf; instala una versión con --enable-libvmaf.".to_string()
+        })?;
+
+        match run_vmaf(
+            &app,
+            &job_id,
+            &plan,
+            &args,
+            &log_path,
+            &cancelled,
+            &pid_slot,
+            &ffmpeg.to_string_lossy(),
+        ) {
+            Ok(result) => Ok(result),
+            Err(JobError::Cancelled) => Err("Análisis de calidad cancelado.".to_string()),
+            Err(JobError::Failed(message)) => Err(message),
+        }
+    })();
+
+    state.jobs.lock().unwrap().remove(&job_id);
+    result
+}
+
+fn run_vmaf(
+    app: &AppHandle,
+    job_id: &str,
+    plan: &EncodePlan,
+    args: &[String],
+    log_path: &Path,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+    ffmpeg: &str,
+) -> Result<VmafResultPayload, JobError> {
+    let started = Instant::now();
+    let _ = fs::remove_file(log_path);
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+
+    let mut child = Command::new(ffmpeg)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| JobError::Failed(format!("no se pudo lanzar ffmpeg: {error}")))?;
+    *pid_slot.lock().unwrap() = Some(child.id());
+
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| JobError::Failed("ffmpeg no expuso stderr".to_string()))?;
+    let tail = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tail_clone = tail.clone();
+    let stderr_thread = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let mut lines = tail_clone.lock().unwrap();
+            if lines.len() >= 80 {
+                lines.remove(0);
+            }
+            lines.push(line);
+        }
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| JobError::Failed("ffmpeg no expuso stdout".to_string()))?;
+
+    let mut parser = vc_core::ProgressParser::new(plan.duration_sec);
+    let mut last_emit = Instant::now();
+
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            break;
+        }
+
+        let progress = parser.feed(&line).clone();
+        if line.starts_with("progress=") && last_emit.elapsed().as_millis() >= 250 {
+            let _ = app.emit(
+                "vmaf-progress",
+                ProgressPayload {
+                    job_id: job_id.to_string(),
+                    progress,
+                },
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|error| JobError::Failed(format!("error esperando a ffmpeg: {error}")))?;
+    let _ = stderr_thread.join();
+    *pid_slot.lock().unwrap() = None;
+
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(log_path);
+        return Err(JobError::Cancelled);
+    }
+
+    if !status.success() {
+        let _ = fs::remove_file(log_path);
+        let lines = tail.lock().unwrap().clone();
+        return Err(JobError::Failed(if lines.is_empty() {
+            "FFmpeg terminó con error durante el análisis VMAF.".to_string()
+        } else {
+            lines.join("\n")
+        }));
+    }
+
+    let raw = fs::read_to_string(log_path).map_err(|error| {
+        JobError::Failed(format!("no se pudo leer el resultado de VMAF: {error}"))
+    })?;
+    let metrics = parse_vmaf_log(&raw).map_err(|error| JobError::Failed(error.to_string()))?;
+    let _ = fs::remove_file(log_path);
+
+    Ok(VmafResultPayload {
+        score: metrics.score,
+        min_score: metrics.min_score,
+        max_score: metrics.max_score,
+        frames: metrics.frames,
+        elapsed_sec: started.elapsed().as_secs_f64(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn start_editor_export(
+    app: AppHandle,
+    state: State<AppState>,
+    job_id: String,
+    project: EditorProject,
+    quality: EditorExportQuality,
+    preset_id: Option<String>,
+    fill: Option<EditorExportFill>,
+    audio_options: Option<AudioExportOptionsPayload>,
+    tonemap: Option<TonemapPayload>,
+    container: Option<EditorExportContainer>,
+    video_codec: Option<EditorExportVideoCodec>,
+    audio_codec: Option<EditorExportAudioCodec>,
+    audio_bitrate_kbps: Option<u32>,
+) -> Result<String, String> {
+    validate_editor_project(&project).map_err(|error| error.to_string())?;
+    validate_editor_files(&project).map_err(|error| error.to_string())?;
+    let output_format = EditorOutputFormat {
+        container: container.unwrap_or_default(),
+        video_codec: video_codec.unwrap_or_default(),
+        audio_codec: audio_codec.unwrap_or_default(),
+        audio_bitrate_kbps,
+    }
+    .normalized()
+    .map_err(|error| error.to_string())?;
+
+    let mut preset_slug: Option<String> = None;
+    let target = match preset_id.as_deref() {
+        Some(id) => {
+            let preset = preset_by_id(id).map_err(|error| error.to_string())?;
+            preset_slug = Some(preset.id.clone());
+            Some(EditorExportTarget {
+                width: preset.video.width.unwrap_or(project.canvas.width),
+                height: preset.video.height.unwrap_or(project.canvas.height),
+                fill: fill.unwrap_or(EditorExportFill::Fill),
+                maxrate_kbps: preset
+                    .video
+                    .maxrate_mbps
+                    .map(|mbps| (mbps * 1000.0).round() as u32),
+                bufsize_kbps: preset
+                    .video
+                    .bufsize_mbps
+                    .map(|mbps| (mbps * 1000.0).round() as u32),
+                audio_bitrate_kbps: preset.audio.bitrate_kbps,
+                fps_max: preset.video.fps_max,
+            })
+        }
+        None => None,
+    };
+
+    let audio_options = audio_options.unwrap_or_default().resolve();
+    let tonemap = tonemap.unwrap_or_default().resolve();
+    let settings = state.settings.lock().unwrap().clone();
+    fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
+    let (watermark_width, watermark_height) = match target {
+        Some(target) => (target.width, target.height),
+        None => (project.canvas.width, project.canvas.height),
+    };
+    let watermark = settings
+        .watermark
+        .overlay(watermark_width, watermark_height);
+    let output = unique_editor_output_path(
+        &project.name,
+        &settings.output_dir,
+        preset_slug.as_deref(),
+        output_format.extension(),
+    );
+    let output_string = output.to_string_lossy().to_string();
+    let partial = partial_path(&output_string);
+    let duration = editor_duration(&project);
+
+    let catalog = catalog_for(state.inner())?;
+    let needs_webp_anim = project
+        .assets
+        .iter()
+        .any(|asset| asset.animated && asset.path.to_ascii_lowercase().ends_with(".webp"))
+        || project.graphics.iter().any(|graphic| {
+            graphic
+                .asset_path
+                .as_deref()
+                .map(|path| path.to_ascii_lowercase().ends_with(".webp"))
+                .unwrap_or(false)
+        });
+    let ffmpeg_path = if needs_webp_anim {
+        vc_core::util::ffmpeg_with_decoder("webp_anim")
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| catalog.ffmpeg_path.clone())
+    } else {
+        catalog.ffmpeg_path.clone()
+    };
+    let encoder_name = choose_editor_encoder(
+        &catalog,
+        output_format.video_codec,
+        settings.encoder_preference,
+    );
+    let fallback_encoder = match output_format.video_codec {
+        EditorExportVideoCodec::H264 if encoder_name != "libx264" => Some("libx264".to_string()),
+        EditorExportVideoCodec::Hevc if encoder_name != "libx265" => Some("libx265".to_string()),
+        _ => None,
+    };
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+    state.jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: pid_slot.clone(),
+            cancelled: cancelled.clone(),
+        },
+    );
+
+    let thread_output = output_string.clone();
+    let partial_for_worker = partial.clone();
+    let project_for_worker = project.clone();
+    let titles_path = editor_titles_path(Path::new(&partial));
+    spawn_job(
+        app.clone(),
+        job_id,
+        cancelled,
+        pid_slot,
+        "editor",
+        move |app, job_id, cancelled, pid_slot| {
+            let primary_args = prepare_editor_export_args(
+                &project_for_worker,
+                quality,
+                target,
+                audio_options,
+                tonemap,
+                watermark.clone(),
+                Path::new(&partial_for_worker),
+                job_id,
+                &ffmpeg_path,
+                &encoder_name,
+                output_format,
+                cancelled,
+            )
+            .map_err(|error| {
+                let _ = fs::remove_file(&titles_path);
+                error
+            })?;
+            let primary_result = run_ffmpeg_job(
+                app,
+                job_id,
+                &primary_args,
+                &thread_output,
+                duration,
+                "editor-progress",
+                cancelled,
+                pid_slot,
+                &ffmpeg_path,
+                &[],
+            );
+            let primary_error = match primary_result {
+                Ok(done) => {
+                    let _ = fs::remove_file(&titles_path);
+                    return Ok(done);
+                }
+                Err(JobError::Cancelled) => {
+                    let _ = fs::remove_file(&titles_path);
+                    return Err(JobError::Cancelled);
+                }
+                Err(JobError::Failed(message)) => message,
+            };
+
+            let Some(fallback_encoder) = fallback_encoder else {
+                let _ = fs::remove_file(&titles_path);
+                return Err(JobError::Failed(primary_error));
+            };
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = fs::remove_file(&titles_path);
+                return Err(JobError::Cancelled);
+            }
+            let _ = app.emit(
+                "editor-note",
+                serde_json::json!({
+                    "jobId": job_id,
+                    "message": "El encoder por hardware falló; reintentando con software."
+                }),
+            );
+            let fallback_args = match prepare_editor_export_args(
+                &project_for_worker,
+                quality,
+                target,
+                audio_options,
+                tonemap,
+                watermark,
+                Path::new(&partial_for_worker),
+                job_id,
+                &ffmpeg_path,
+                &fallback_encoder,
+                output_format,
+                cancelled,
+            ) {
+                Ok(args) => args,
+                Err(JobError::Cancelled) => {
+                    let _ = fs::remove_file(&titles_path);
+                    return Err(JobError::Cancelled);
+                }
+                Err(JobError::Failed(message)) => {
+                    let _ = fs::remove_file(&titles_path);
+                    return Err(JobError::Failed(format!(
+                        "{primary_error}\n\nFallback software:\n{message}"
+                    )));
+                }
+            };
+            let fallback_result = run_ffmpeg_job(
+                app,
+                job_id,
+                &fallback_args,
+                &thread_output,
+                duration,
+                "editor-progress",
+                cancelled,
+                pid_slot,
+                &ffmpeg_path,
+                &[],
+            );
+            let _ = fs::remove_file(&titles_path);
+            match fallback_result {
+                Ok(done) => Ok(done),
+                Err(JobError::Cancelled) => Err(JobError::Cancelled),
+                Err(JobError::Failed(message)) => Err(JobError::Failed(format!(
+                    "{primary_error}\n\nFallback software:\n{message}"
+                ))),
+            }
+        },
+    );
+
+    Ok(output_string)
+}
+
+/// Si la normalización está activa, mide la mezcla sin masterizar y aplica
+/// una ganancia lineal exacta antes de construir los argumentos finales.
+#[allow(clippy::too_many_arguments)]
+fn prepare_editor_export_args(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    mut audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    partial: &Path,
+    job_id: &str,
+    ffmpeg: &str,
+    encoder_name: &str,
+    output_format: EditorOutputFormat,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Vec<String>, JobError> {
+    if audio_options.normalize_loudness {
+        let premix_path = std::env::temp_dir().join(format!(
+            "vc-audio-mix-{}-{}.wav",
+            std::process::id(),
+            sanitize_file_stem(job_id)
+        ));
+        let _ = fs::remove_file(&premix_path);
+        let premix_args = build_editor_audio_premix_args(project, &premix_path)
+            .map_err(|error| JobError::Failed(error.to_string()))?;
+        if let Some(args) = premix_args {
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = fs::remove_file(&premix_path);
+                return Err(JobError::Cancelled);
+            }
+            let output = Command::new(ffmpeg)
+                .args(&args)
+                .output()
+                .map_err(|error| JobError::Failed(format!("no se pudo medir el audio: {error}")));
+            let mut measured = false;
+            if let Ok(output) = output
+                && output.status.success()
+                && premix_path.is_file()
+                && let Ok(loudness) = measure_loudness(premix_path.to_string_lossy().as_ref())
+                && loudness.integrated_lufs.is_finite()
+            {
+                measured = true;
+                if loudness.integrated_lufs > -69.0 {
+                    audio_options.linear_gain_db =
+                        Some(audio_options.target_lufs - loudness.integrated_lufs);
+                } else {
+                    // Mezcla en silencio: no amplificar ruido de fondo.
+                    audio_options.normalize_loudness = false;
+                }
+            }
+            if !measured {
+                audio_options.normalize_loudness = false;
+            }
+            let _ = fs::remove_file(&premix_path);
+        } else {
+            audio_options.normalize_loudness = false;
+        }
+    }
+    build_editor_args_with_encoder_and_format(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        watermark,
+        encoder_name,
+        output_format,
+        partial,
+    )
+    .map_err(|error| JobError::Failed(error.to_string()))
+}
+
+fn kill_all_jobs(state: &AppState) {
+    let jobs = state.jobs.lock().unwrap();
+    for job in jobs.values() {
+        job.cancelled.store(true, Ordering::SeqCst);
+        if let Some(pid) = *job.pid.lock().unwrap() {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/F"])
+                    .status();
+            }
+        }
+    }
+}
+
+/// En Linux, pide a GStreamer/WebKit que prefiera los decodificadores por
+/// hardware (NVIDIA NVDEC y VA-API de AMD/Intel) cuando estén instalados.
+fn configure_media_acceleration() {
+    #[cfg(target_os = "linux")]
+    {
+        let has_amd_or_intel = fs::read_dir("/sys/class/drm")
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.starts_with("card") || name.contains('-') {
+                        return false;
+                    }
+                    matches!(
+                        fs::read_to_string(entry.path().join("device/vendor"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "0x1002" | "0x8086"
+                    )
+                })
+            })
+            .unwrap_or(false);
+        // SAFETY: se ejecuta al arrancar, antes de crear hilos o el webview.
+        unsafe {
+            if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
+                // Ranking alto para decodificadores GPU; si el elemento no está
+                // instalado GStreamer lo ignora y usa el siguiente disponible.
+                std::env::set_var(
+                    "GST_PLUGIN_FEATURE_RANK",
+                    "nvh264dec:512,nvh265dec:512,nvav1dec:512,\
+                     vah264dec:512,vah265dec:512,vavp9dec:512,\
+                     vaapih264dec:512,vaapih265dec:512,vaapivp9dec:512",
+                );
+            }
+            if has_amd_or_intel && std::env::var_os("WEBKIT_GST_ENABLE_LEGACY_VAAPI").is_none() {
+                std::env::set_var("WEBKIT_GST_ENABLE_LEGACY_VAAPI", "1");
+            }
+            // El editor dibuja los videos en un pool oculto y los compone en
+            // canvas: hay que permitir que WebKit siga decodificándolos.
+            if std::env::var_os("WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS").is_none() {
+                std::env::set_var("WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS", "1");
+            }
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    configure_media_acceleration();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            start_media_server()?;
+            let settings = load_settings(app.handle());
+            app.manage(AppState {
+                catalog: Mutex::new(None),
+                jobs: Mutex::new(HashMap::new()),
+                settings: Mutex::new(settings),
+                preview: Arc::new(PreviewState::default()),
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            media_base_url,
+            probe_media,
+            probe_audio,
+            generate_thumbnail,
+            generate_image_thumbnail,
+            generate_storyboard,
+            generate_preview_proxy,
+            generate_editor_proxy,
+            preview_acceleration,
+            detect_encoders,
+            list_presets,
+            plan_encode,
+            start_encode,
+            cancel_encode,
+            get_settings,
+            set_settings,
+            open_path,
+            queue_load,
+            queue_save,
+            editor_load,
+            editor_save,
+            studio_load,
+            studio_save,
+            render_studio_preview,
+            read_studio_preview,
+            render_studio_handoff,
+            start_studio_export,
+            scan_video_folder,
+            scan_audio_folder,
+            scan_image_folder,
+            analyze_audio_loudness,
+            analyze_voice_level,
+            generate_audio_waveform,
+            render_audio_preview,
+            capture_frame,
+            analyze_reframe,
+            suggest_auto_color,
+            list_builtin_stickers,
+            analyze_vmaf,
+            start_editor_export
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event
+            && let Some(state) = app_handle.try_state::<AppState>()
+        {
+            kill_all_jobs(state.inner());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vc-queue-{}-{name}.json", std::process::id()))
+    }
+
+    #[test]
+    fn queue_roundtrip() {
+        let path = temp_path("roundtrip");
+        let _ = fs::remove_file(&path);
+        let raw = r#"{"version":1,"items":[],"paused":false,"updatedAt":0}"#;
+
+        state_save_to_path(&path, raw).unwrap();
+        let loaded = state_load_from_path(&path).unwrap();
+        assert_eq!(loaded.as_deref(), Some(raw));
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn queue_rejects_invalid_json() {
+        let path = temp_path("invalid");
+        let _ = fs::remove_file(&path);
+
+        assert!(state_save_to_path(&path, "{no es json").is_err());
+        assert!(!path.exists());
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn queue_missing_file_is_none() {
+        let path = temp_path("missing");
+        let _ = fs::remove_file(&path);
+        assert_eq!(state_load_from_path(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn scan_video_folder_filters_extensions() {
+        let directory = std::env::temp_dir().join(format!("vc-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("uno.mp4"), b"x").unwrap();
+        fs::write(directory.join("dos.MOV"), b"x").unwrap();
+        fs::write(directory.join("tres.txt"), b"x").unwrap();
+
+        let files = scan_video_folder(directory.to_string_lossy().to_string()).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|path| path.ends_with("uno.mp4")));
+        assert!(files.iter().any(|path| path.ends_with("dos.MOV")));
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn envio_estudio_genera_combinada_y_separadas_con_ffmpeg() {
+        use vc_core::{StudioAsset, StudioClip, StudioMaster, StudioTrack};
+
+        let Some(ffmpeg) = vc_core::util::ffmpeg_bin() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("vc-handoff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let sources = root.join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let first = sources.join("voz.wav");
+        let second = sources.join("musica.wav");
+        for (path, frequency) in [(&first, "440"), (&second, "660")] {
+            let status = Command::new(&ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={frequency}:duration=4"),
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    path.to_string_lossy().as_ref(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let project = StudioProject {
+            version: 1,
+            name: "Envío".into(),
+            sample_rate: 48_000,
+            tracks: vec![
+                StudioTrack {
+                    id: "t1".into(),
+                    name: "Voz".into(),
+                    volume: 1.0,
+                    muted: false,
+                    solo: false,
+                },
+                StudioTrack {
+                    id: "t2".into(),
+                    name: "Música".into(),
+                    volume: 0.5,
+                    muted: true,
+                    solo: false,
+                },
+            ],
+            clips: vec![
+                StudioClip {
+                    id: "c1".into(),
+                    asset_id: "a1".into(),
+                    track_id: "t1".into(),
+                    start_sec: 0.5,
+                    trim_start_sec: 0.5,
+                    trim_end_sec: 3.0,
+                    volume: 1.0,
+                    fade_in_sec: 0.2,
+                    fade_out_sec: 0.2,
+                    speed: 1.0,
+                    muted: false,
+                    fx: AudioFx::default(),
+                },
+                StudioClip {
+                    id: "c2".into(),
+                    asset_id: "a2".into(),
+                    track_id: "t2".into(),
+                    start_sec: 1.0,
+                    trim_start_sec: 0.0,
+                    trim_end_sec: 2.0,
+                    volume: 0.8,
+                    fade_in_sec: 0.0,
+                    fade_out_sec: 0.0,
+                    speed: 1.0,
+                    muted: false,
+                    fx: AudioFx::default(),
+                },
+            ],
+            assets: vec![
+                StudioAsset {
+                    id: "a1".into(),
+                    path: first.to_string_lossy().to_string(),
+                    duration_sec: 4.0,
+                },
+                StudioAsset {
+                    id: "a2".into(),
+                    path: second.to_string_lossy().to_string(),
+                    duration_sec: 4.0,
+                },
+            ],
+            master: StudioMaster::default(),
+            updated_at: 0,
+        };
+        let peak = |path: &str| -> i32 {
+            let bytes = fs::read(path).unwrap();
+            let start = bytes
+                .windows(4)
+                .position(|window| window == b"data")
+                .unwrap()
+                + 8;
+            bytes[start..]
+                .chunks_exact(2)
+                .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as i32)
+                .map(i32::abs)
+                .max()
+                .unwrap_or(0)
+        };
+
+        let dest = root.join("handoff");
+        fs::create_dir_all(&dest).unwrap();
+        let combined = render_studio_handoff_into(&dest, &project, "combined").unwrap();
+        assert_eq!(combined.len(), 1);
+        assert!(combined[0].name.starts_with("Mezcla"));
+        assert!(!combined[0].muted);
+        let combined_info = probe_audio_core(&combined[0].path).unwrap();
+        assert!((combined_info.duration_sec - 3.0).abs() < 0.15);
+        assert_eq!(combined_info.sample_rate, 48_000);
+        assert_eq!(combined_info.channels, 2);
+        assert!(peak(&combined[0].path) > 500);
+
+        let separate = render_studio_handoff_into(&dest, &project, "separate").unwrap();
+        assert_eq!(separate.len(), 2);
+        assert_eq!(separate[0].name, "Voz");
+        assert_eq!(separate[1].name, "Música");
+        assert!(!separate[0].muted);
+        assert!(separate[1].muted);
+        for item in &separate {
+            let info = probe_audio_core(&item.path).unwrap();
+            assert!((info.duration_sec - 3.0).abs() < 0.15);
+        }
+        assert!(peak(&separate[0].path) > peak(&separate[1].path));
+
+        let mut solo_project = project.clone();
+        solo_project.tracks[1].muted = false;
+        solo_project.tracks[1].solo = true;
+        let solo = render_studio_handoff_into(&dest, &solo_project, "separate").unwrap();
+        assert_eq!(solo.len(), 2);
+        assert!(solo[0].muted);
+        assert!(!solo[1].muted);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn servidor_medios_sirve_rangos_con_cors() {
+        let directory = std::env::temp_dir().join(format!("vc-media-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("clip.mp4");
+        fs::write(&file, b"0123456789abcdef").unwrap();
+        let canonical = fs::canonicalize(&file).unwrap();
+        let encoded = canonical.to_string_lossy().replace('/', "%2F");
+        let port = start_media_server().unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stream,
+            "GET /media/{encoded} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=4-9\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 206 Partial Content"));
+        assert!(response.contains("Access-Control-Allow-Origin: *"));
+        assert!(response.contains("Content-Range: bytes 4-9/16"));
+        assert!(response.ends_with("456789"));
+        let _ = fs::remove_dir_all(&directory);
+    }
+}

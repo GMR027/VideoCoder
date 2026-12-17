@@ -1,0 +1,376 @@
+import type { MediaInfo, VoiceLevelPreset } from "../types";
+import type { StudioHandoffPayload } from "../studio/types";
+
+export type EditorFit = "fit" | "fill" | "blur";
+
+export type EditorTransitionType =
+  | "fade"
+  | "fadeblack"
+  | "fadewhite"
+  | "slide-left"
+  | "slide-right"
+  | "slide-up"
+  | "slide-down"
+  | "wipe-left"
+  | "wipe-right"
+  | "wipe-up"
+  | "wipe-down"
+  | "circle"
+  | "zoom";
+
+export interface EditorTransition {
+  type: EditorTransitionType;
+  durationSec: number;
+}
+
+export interface EditorCanvas {
+  width: number;
+  height: number;
+  fps: number;
+  auto: boolean;
+}
+
+export type EditorAssetKind = "video" | "audio" | "image";
+
+export interface EditorAsset {
+  id: string;
+  kind: EditorAssetKind;
+  path: string;
+  animated?: boolean;
+  name: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  isHdr: boolean;
+  videoCodec?: string | null;
+  audioCodec?: string | null;
+  sampleRate?: number | null;
+  channels?: number | null;
+  hasAlpha?: boolean;
+}
+
+export interface EditorVolumeKeyframe {
+  timeSec: number;
+  volume: number;
+}
+
+export interface EditorSpeedKeyframe {
+  progress: number;
+  speed: number;
+}
+
+export type EditorAudioEqPreset = "flat" | "voice" | "warm" | "bright";
+
+export interface EditorAudioFx {
+  highpassHz: number;
+  denoiseDb: number;
+  compressor: boolean;
+  eqPreset: EditorAudioEqPreset;
+  voiceLeveling: VoiceLevelPreset;
+}
+
+export type EditorAudioTrackRole = "neutral" | "voz" | "musica" | "efectos";
+
+export interface EditorDucking {
+  enabled: boolean;
+  reductionDb: number;
+  attackMs: number;
+  releaseMs: number;
+  sensitivity: number;
+}
+
+export interface AudioLoudness {
+  integratedLufs: number;
+  truePeakDbtp: number;
+  lraLu: number;
+  thresholdLufs?: number | null;
+}
+
+export interface WaveformData {
+  durationSec: number;
+  peaksLeft: number[];
+  peaksRight: number[];
+}
+
+export interface ReframeSample {
+  timeSec: number;
+  centerX: number;
+  centerY: number;
+  confidence: number;
+}
+
+export interface ReframeAnalysis {
+  durationSec: number;
+  samples: ReframeSample[];
+}
+
+export interface EditorTransform {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity: number;
+}
+
+export interface EditorTransformKeyframe {
+  timeSec: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity: number;
+}
+
+export interface EditorCrop {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface EditorColor {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  sharpness: number;
+}
+
+export interface EditorChromaKey {
+  enabled: boolean;
+  color: string;
+  similarity: number;
+  blend: number;
+  spill: number;
+}
+
+export type EditorGraphicKind = "sticker" | "shape" | "lowerThird" | "progress";
+
+export type EditorGraphicShape = "rect" | "circle" | "line";
+
+export interface EditorGraphic {
+  id: string;
+  kind: EditorGraphicKind;
+  startSec: number;
+  endSec: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity: number;
+  rotation: number;
+  assetPath: string | null;
+  shape: EditorGraphicShape;
+  color: string;
+  color2: string;
+  textColor: string;
+  text: string;
+  subtitle: string;
+  fontSize: number;
+  backgroundOpacity: number;
+  bold: boolean;
+  fadeInSec: number;
+  fadeOutSec: number;
+}
+
+export interface BuiltinSticker {
+  id: string;
+  name: string;
+  path: string;
+}
+
+export type WatermarkPosition =
+  | "topLeft"
+  | "topRight"
+  | "bottomLeft"
+  | "bottomRight"
+  | "center";
+
+export interface WatermarkSettings {
+  enabled: boolean;
+  path: string | null;
+  position: WatermarkPosition;
+  sizePercent: number;
+  marginPercent: number;
+  opacity: number;
+}
+
+export interface EditorColorLook {
+  id: string;
+  name: string;
+  color: EditorColor;
+  lutPath: string | null;
+  lutIntensity: number;
+}
+
+export type EditorTonemapAlgorithm = "hable" | "mobius" | "reinhard" | "clip";
+
+export interface EditorTonemap {
+  algorithm: EditorTonemapAlgorithm;
+  desat: number;
+  peak: number;
+}
+
+export interface AutoColorSuggestion {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  sharpness: number;
+}
+
+export interface EditorClip {
+  id: string;
+  assetId: string;
+  trackId: string;
+  startSec: number;
+  trimStartSec: number;
+  trimEndSec: number;
+  fit: EditorFit;
+  transform: EditorTransform;
+  transitionIn?: EditorTransition | null;
+  muted: boolean;
+  volume: number;
+  videoFadeInSec: number;
+  videoFadeOutSec: number;
+  audioFadeInSec: number;
+  audioFadeOutSec: number;
+  volumeKeyframes: EditorVolumeKeyframe[];
+  audioFx: EditorAudioFx;
+  speed: number;
+  speedKeyframes: EditorSpeedKeyframe[];
+  transformKeyframes: EditorTransformKeyframe[];
+  crop: EditorCrop;
+  flipH: boolean;
+  flipV: boolean;
+  rotation: 0 | 90 | 180 | 270;
+  color: EditorColor;
+  chromaKey: EditorChromaKey;
+  lutPath: string | null;
+  lutIntensity: number;
+}
+
+export interface EditorVideoTrack {
+  id: string;
+  name: string;
+  hidden: boolean;
+  muted: boolean;
+  locked: boolean;
+  opacity: number;
+}
+
+export interface EditorAudioTrack {
+  id: string;
+  name: string;
+  volume: number;
+  muted: boolean;
+  role: EditorAudioTrackRole;
+  ducking: EditorDucking;
+}
+
+export interface EditorAudioClip {
+  id: string;
+  assetId: string;
+  trackId: string;
+  startSec: number;
+  trimStartSec: number;
+  trimEndSec: number;
+  volume: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+  volumeKeyframes: EditorVolumeKeyframe[];
+  audioFx: EditorAudioFx;
+  speed: number;
+}
+
+export interface EditorTitleClip {
+  id: string;
+  trackId: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+  x: number;
+  y: number;
+  fontSize: number;
+  color: string;
+  background: string | null;
+  backgroundOpacity: number;
+  fontFamily: string;
+  bold: boolean;
+  fadeInSec: number;
+  fadeOutSec: number;
+}
+
+export interface EditorProject {
+  version: 2;
+  name: string;
+  canvas: EditorCanvas;
+  videoTracks: EditorVideoTrack[];
+  clips: EditorClip[];
+  assets: EditorAsset[];
+  audioTracks: EditorAudioTrack[];
+  audioClips: EditorAudioClip[];
+  titles: EditorTitleClip[];
+  graphics: EditorGraphic[];
+  colorLooks: EditorColorLook[];
+  updatedAt: number;
+}
+
+export interface EditorViewHandle {
+  addPaths: (paths: string[]) => void;
+  addStudioAudio: (payload: StudioHandoffPayload) => void;
+}
+
+export type EditorSaveState = "idle" | "saving" | "saved" | "error";
+
+export type EditorExportQuality = "ultra" | "high" | "balanced";
+
+export type EditorExportFill = "fit" | "fill";
+export type EditorExportContainer = "mp4" | "mkv" | "webm";
+export type EditorExportVideoCodec = "h264" | "hevc" | "vp9";
+export type EditorExportAudioCodec = "aac" | "opus" | "flac";
+
+export interface EditorOutputFormat {
+  container: EditorExportContainer;
+  videoCodec: EditorExportVideoCodec;
+  audioCodec: EditorExportAudioCodec;
+  audioBitrateKbps: number | null;
+}
+
+export interface ImportedMedia {
+  path: string;
+  media: MediaInfo;
+  thumbnail: string | null;
+}
+
+export interface AudioFileInfo {
+  path: string;
+  durationSec: number;
+  codec: string;
+  sampleRate: number;
+  channels: number;
+}
+
+export type PreviewAccelKind =
+  | "nvidia"
+  | "vaapi"
+  | "amf"
+  | "qsv"
+  | "software";
+
+export interface PreviewAccelInfo {
+  kind: PreviewAccelKind;
+  label: string;
+  encoder: string;
+  decoder: string;
+  hardware: boolean;
+}
+
+export interface PreviewAcceleration {
+  preferred: PreviewAccelInfo;
+  available: PreviewAccelInfo[];
+}

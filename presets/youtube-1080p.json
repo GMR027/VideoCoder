@@ -1,0 +1,46 @@
+{
+  "id": "youtube-1080p",
+  "platform": "youtube",
+  "label": "YouTube 1080p",
+  "description": "Máster SDR para YouTube. H.264 High, 12–20 Mbps.",
+  "kind": "social",
+  "container": "mp4",
+  "video": {
+    "codec": "h264",
+    "profile": "high",
+    "level": "4.2",
+    "width": 1920,
+    "height": 1080,
+    "fpsMax": 60,
+    "crf": 16,
+    "maxrateMbps": 20,
+    "bufsizeMbps": 40,
+    "gopSeconds": 2,
+    "pixFmt": "yuv420p"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateKbps": 256,
+    "sampleRate": 48000,
+    "channels": 2,
+    "targetLufs": -14
+  },
+  "limits": {
+    "maxFileSizeMb": null,
+    "maxDurationSec": null
+  },
+  "faststart": true,
+  "defaultFill": false,
+  "allowHdr": true,
+  "allowUpscale": false,
+  "hdr": {
+    "codec": "hevc",
+    "profile": "main10",
+    "level": "4.1",
+    "pixFmt": "yuv420p10le",
+    "crf": 18,
+    "maxrateMbps": 15,
+    "bufsizeMbps": 30,
+    "preferSoftware": false
+  }
+}
