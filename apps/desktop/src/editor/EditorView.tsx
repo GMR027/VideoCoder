@@ -28,7 +28,6 @@ import type {
   EditorGraphic,
   EditorOutputFormat,
   EditorGraphicKind,
-  EditorSaveState,
   EditorTitleClip,
   EditorTransform,
   EditorTransition,
@@ -76,7 +75,6 @@ import {
   normalizeAudioClipTiming,
   normalizeClipTiming,
   normalizeGraphic,
-  normalizeProject,
   pipTransform,
   previousClipOnTrack,
   projectDuration,
@@ -293,7 +291,6 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [pxPerSec, setPxPerSec] = useState(48);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const [missing, setMissing] = useState<Set<string>>(new Set());
-  const [saveState, setSaveState] = useState<EditorSaveState>("idle");
   const [importing, setImporting] = useState(false);
   const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -3221,71 +3218,31 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [],
   );
 
+  // La app siempre arranca con un proyecto en blanco en el Editor: no se
+  // restaura el proyecto de la sesión anterior.
   useEffect(() => {
-    let disposed = false;
+    const next = createDefaultProject();
+    reset(next);
+    setNameDraft(next.name);
+    setLoaded(true);
+    loadedRef.current = true;
+    setActiveTrackId(next.videoTracks[0]?.id ?? "V1");
+    setSelectedClipId(null);
+    setSelectedAudioClipId(null);
+    setSelectedTitleId(null);
+    setSelectedGraphicId(null);
+    setCurrentTime(0);
 
-    void (async () => {
-      let next = createDefaultProject();
-      try {
-        const raw = await invoke<string | null>("editor_load");
-        if (raw) {
-          next = normalizeProject(JSON.parse(raw));
-        }
-      } catch (error) {
-        onToast(`No se pudo cargar el proyecto del Editor: ${String(error)}`);
-      }
-
-      if (disposed) {
-        return;
-      }
-
-      reset(next);
-      setNameDraft(next.name);
-      setLoaded(true);
-      loadedRef.current = true;
-
-      if (next.clips.length > 0) {
-        const first = [...next.clips].sort(
-          (left, right) => left.startSec - right.startSec,
-        )[0];
-        setSelectedClipId(first.id);
-        setActiveTrackId(first.trackId);
-        setCurrentTime(first.startSec);
-      } else {
-        setActiveTrackId(next.videoTracks[0]?.id ?? "V1");
-      }
-
-      const pending = pendingPathsRef.current.splice(0);
-      if (pending.length > 0) {
-        void importPathsRef.current(pending, true);
-      }
-      const pendingAudio = pendingStudioAudioRef.current;
-      pendingStudioAudioRef.current = null;
-      if (pendingAudio) {
-        void applyStudioAudioRef.current(pendingAudio);
-      }
-    })();
-
-    return () => {
-      disposed = true;
-    };
-  }, [onToast, reset]);
-
-  useEffect(() => {
-    if (!loadedRef.current) {
-      return;
+    const pending = pendingPathsRef.current.splice(0);
+    if (pending.length > 0) {
+      void importPathsRef.current(pending, true);
     }
-    setSaveState("saving");
-    const timer = window.setTimeout(() => {
-      invoke("editor_save", { state: JSON.stringify(project) })
-        .then(() => setSaveState("saved"))
-        .catch((error) => {
-          setSaveState("error");
-          onToast(`No se pudo guardar el proyecto: ${String(error)}`);
-        });
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [onToast, project]);
+    const pendingAudio = pendingStudioAudioRef.current;
+    pendingStudioAudioRef.current = null;
+    if (pendingAudio) {
+      void applyStudioAudioRef.current(pendingAudio);
+    }
+  }, [reset]);
 
   useEffect(() => {
     if (!loaded) {
@@ -3603,15 +3560,6 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     togglePlay,
     undo,
   ]);
-
-  const saveLabel =
-    saveState === "saving"
-      ? "Guardando…"
-      : saveState === "saved"
-        ? "Guardado"
-        : saveState === "error"
-          ? "Sin guardar"
-          : "";
 
   const libraryPanel = (
         <EditorLibrary
@@ -3936,11 +3884,6 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
               </div>
             )}
           </div>
-          {saveLabel && (
-            <span className={`editor-save-state is-${saveState}`}>
-              {saveLabel}
-            </span>
-          )}
           <button
             type="button"
             className="icon-button"

@@ -23,7 +23,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Orientación horizontal/vertical y fondo difuminado
 - [x] Recorte manual con timeline, filmstrip y proxy opcional
 - [x] Logo propio y tema visual neutro
-- [x] Editor multipista base: biblioteca, timeline, PiP y autoguardado
+- [x] Editor multipista base: biblioteca, timeline, PiP y proyecto en blanco al iniciar
 - [x] Editor: reproducción compuesta, audio mezclado y PiP arrastrable
 - [x] Editor: exportación base con capas, audio y progreso
 - [x] Editor: exportación H.264 por hardware con fallback automático a software
@@ -230,8 +230,8 @@ La pestaña **Editor** es un editor multipista no destructivo. Los resultados de
 la compresión tienen un botón **Editar** que los envía directamente al Editor;
 también puedes añadir videos desde la biblioteca o desde una carpeta externa.
 
-- El proyecto se guarda en `~/.config/com.vc.desktop/editor.json` y se
-  autoguarda.
+- Al abrir la app, el Editor y Estudio empiezan siempre con un proyecto en
+  blanco; no se restaura el proyecto de la sesión anterior.
 - La biblioteca permite añadir videos, imágenes y audio, y quitar elementos con
   el icono de papelera. Si el elemento está en la timeline, la app avisa y
   elimina también sus clips; el archivo original nunca se borra del disco.
@@ -566,8 +566,8 @@ sirve para validar HDR.
 - **Editor**: incluye biblioteca de video y audio, timeline multipista, PiP
   arrastrable, recorte, audio multipista con fades y puntos de volumen,
   transiciones de video con crossfade de audio, fundidos de imagen y audio,
-  títulos con estilo y fades, reproducción compuesta, autoguardado,
-  deshacer/rehacer y exportación a MP4 H.264/AAC con los títulos quemados. La
+  títulos con estilo y fades, reproducción compuesta, proyecto en blanco al
+  iniciar, deshacer/rehacer y exportación a MP4 H.264/AAC con los títulos quemados. La
   exportación ofrece destinos sociales verticales y horizontales con encuadre
   recortar/encajar. Usa el encoder H.264 configurado en Ajustes (VA-API, NVENC,
   QSV, AMF o software) y reintenta con x264 si el hardware falla; convierte HDR

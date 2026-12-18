@@ -49,7 +49,6 @@ import {
   makeStudioTrack,
   normalizeStudioClip,
   normalizeStudioMaster,
-  normalizeStudioProject,
   splitStudioClip,
   startForTrack,
   studioAssetFromFile,
@@ -66,7 +65,6 @@ import type {
   StudioHandoffPayload,
   StudioMaster,
   StudioProject,
-  StudioSaveState,
   StudioTrack,
   StudioViewHandle,
   WaveformData,
@@ -214,7 +212,6 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
       {},
     );
     const [missing, setMissing] = useState<Set<string>>(new Set());
-    const [saveState, setSaveState] = useState<StudioSaveState>("idle");
     const [importing, setImporting] = useState(false);
     const [exportOpen, setExportOpen] = useState(false);
     const [exportState, setExportState] = useState<StudioExportState>({
@@ -1460,54 +1457,23 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
       }
     }, [active, pausePlayback, stopAudition]);
 
+    // La app siempre arranca con un proyecto en blanco en Estudio: no se
+    // restaura el proyecto de la sesión anterior.
     useEffect(() => {
-      let disposed = false;
-      void (async () => {
-        let next = createDefaultStudioProject();
-        try {
-          const raw = await invoke<string | null>("studio_load");
-          if (raw) {
-            next = normalizeStudioProject(JSON.parse(raw));
-          }
-        } catch (error) {
-          onToast(
-            `No se pudo cargar el proyecto de Estudio: ${String(error)}`,
-          );
-        }
-        if (disposed) {
-          return;
-        }
-        reset(next);
-        setNameDraft(next.name);
-        setActiveTrackId(next.tracks[0]?.id ?? "");
-        setLoaded(true);
-        loadedRef.current = true;
-        onCountChange(next.clips.length);
-        const pending = pendingPathsRef.current.splice(0);
-        if (pending.length > 0) {
-          void importPathsRef.current(pending, true);
-        }
-      })();
-      return () => {
-        disposed = true;
-      };
-    }, [onCountChange, onToast, reset]);
-
-    useEffect(() => {
-      if (!loadedRef.current) {
-        return;
+      const next = createDefaultStudioProject();
+      reset(next);
+      setNameDraft(next.name);
+      setActiveTrackId(next.tracks[0]?.id ?? "");
+      setSelectedClipId(null);
+      setCurrentTime(0);
+      setLoaded(true);
+      loadedRef.current = true;
+      onCountChange(next.clips.length);
+      const pending = pendingPathsRef.current.splice(0);
+      if (pending.length > 0) {
+        void importPathsRef.current(pending, true);
       }
-      setSaveState("saving");
-      const timer = window.setTimeout(() => {
-        invoke("studio_save", { state: JSON.stringify(project) })
-          .then(() => setSaveState("saved"))
-          .catch((error) => {
-            setSaveState("error");
-            onToast(`No se pudo guardar el proyecto de Estudio: ${String(error)}`);
-          });
-      }, 500);
-      return () => window.clearTimeout(timer);
-    }, [onToast, project]);
+    }, [onCountChange, reset]);
 
     useEffect(() => {
       if (!loaded) {
@@ -1923,14 +1889,6 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
       );
     }
 
-    const saveLabel =
-      saveState === "saving"
-        ? "Guardando…"
-        : saveState === "saved"
-          ? "Guardado"
-          : saveState === "error"
-            ? "Sin guardar"
-            : "";
     const exportRunning = exportState.status === "running";
 
     return (
@@ -1960,9 +1918,6 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
           </div>
 
           <div className="studio-toolbar-actions">
-            <span className={`editor-save-state is-${saveState}`}>
-              {saveLabel}
-            </span>
             <button
               type="button"
               className="icon-button"
