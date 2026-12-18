@@ -396,8 +396,14 @@ pub struct EditorTitle {
     pub background_opacity: f64,
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    #[serde(default)]
+    pub font_path: Option<String>,
     #[serde(default = "default_true")]
     pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
     #[serde(default)]
     pub fade_in_sec: f64,
     #[serde(default)]
@@ -2482,7 +2488,16 @@ fn build_video_graph(
     let titles_path = write_editor_titles(project, output)?;
     let mut video_chain = format!("[{last_label}]format=yuv420p");
     if let Some(titles_path) = &titles_path {
-        video_chain.push_str(&format!(",ass=filename={}", filter_path(titles_path)));
+        let fonts_dir = editor_titles_fonts_dir(titles_path);
+        if fonts_dir.is_dir() {
+            video_chain.push_str(&format!(
+                ",ass=filename={}:fontsdir={}",
+                filter_path(titles_path),
+                filter_path(&fonts_dir)
+            ));
+        } else {
+            video_chain.push_str(&format!(",ass=filename={}", filter_path(titles_path)));
+        }
     }
     if output_width != width || output_height != height {
         let fill = target
@@ -3014,12 +3029,56 @@ pub fn editor_titles_path(output: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("vc-titles-{hash:016x}.ass"))
 }
 
+/// Carpeta temporal donde se copian las fuentes personalizadas para libass.
+pub fn editor_titles_fonts_dir(titles_path: &Path) -> PathBuf {
+    let mut path = titles_path.as_os_str().to_os_string();
+    path.push(".fonts");
+    PathBuf::from(path)
+}
+
 /// Escribe los títulos del proyecto en un archivo ASS temporal.
 pub fn write_editor_titles(project: &EditorProject, output: &Path) -> Result<Option<PathBuf>> {
     if project.titles.is_empty() {
         return Ok(None);
     }
     let path = editor_titles_path(output);
+    let fonts_dir = editor_titles_fonts_dir(&path);
+    let _ = fs::remove_dir_all(&fonts_dir);
+    let mut custom_fonts: Vec<&str> = project
+        .titles
+        .iter()
+        .filter_map(|title| title.font_path.as_deref())
+        .filter(|font_path| !font_path.trim().is_empty())
+        .collect();
+    custom_fonts.sort_unstable();
+    custom_fonts.dedup();
+    if !custom_fonts.is_empty() {
+        fs::create_dir_all(&fonts_dir).map_err(|error| {
+            Error::Other(format!(
+                "No se pudo preparar la carpeta de fuentes: {error}"
+            ))
+        })?;
+        let mut copied = 0usize;
+        for (index, font_path) in custom_fonts.iter().enumerate() {
+            let source = Path::new(font_path);
+            if !source.is_file() {
+                continue;
+            }
+            let extension = source
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(|value| value.to_ascii_lowercase())
+                .filter(|value| value == "ttf" || value == "otf" || value == "ttc")
+                .unwrap_or_else(|| "ttf".to_string());
+            let target = fonts_dir.join(format!("font-{index}.{extension}"));
+            if fs::copy(source, target).is_ok() {
+                copied += 1;
+            }
+        }
+        if copied == 0 {
+            let _ = fs::remove_dir_all(&fonts_dir);
+        }
+    }
     let script = editor_titles_script(project);
     fs::write(&path, script).map_err(|error| {
         Error::Other(format!(
@@ -3066,6 +3125,8 @@ fn editor_titles_script(project: &EditorProject) -> String {
             title.font_size.clamp(4.0, 1000.0)
         ));
         tags.push_str(if title.bold { "\\b1" } else { "\\b0" });
+        tags.push_str(if title.italic { "\\i1" } else { "\\i0" });
+        tags.push_str(if title.underline { "\\u1" } else { "\\u0" });
         tags.push_str(&format!("\\c{}", ass_color(&title.color)));
         match &title.background {
             Some(background) => {
@@ -3591,7 +3652,10 @@ mod tests {
             background: Some("#000000".into()),
             background_opacity: 0.5,
             font_family: "DejaVu Sans".into(),
+            font_path: None,
             bold: true,
+            italic: false,
+            underline: false,
             fade_in_sec: 0.2,
             fade_out_sec: 0.3,
         });

@@ -12,13 +12,15 @@ import {
   transitionLabel,
 } from "./project";
 import { formatTimecode } from "../lib/format";
-import { IconScissors, IconX } from "../components/Icons";
+import { IconLayers, IconScissors, IconX } from "../components/Icons";
 
 type Props = {
   clip: EditorClip;
   previous: EditorClip;
   transition: EditorTransition | null;
+  trackClipCount: number;
   onApply: (type: EditorTransitionType, durationSec: number) => void;
+  onApplyAll: (type: EditorTransitionType, durationSec: number) => void;
   onRemove: () => void;
   onClose: () => void;
 };
@@ -27,7 +29,9 @@ export function EditorTransitionDialog({
   clip,
   previous,
   transition,
+  trackClipCount,
   onApply,
+  onApplyAll,
   onRemove,
   onClose,
 }: Props) {
@@ -162,11 +166,12 @@ export function EditorTransitionDialog({
           </div>
           <div className="field-note">
             Máximo para estos clips: {formatTimecode(maxDuration, 2)}. La
-            duración real también depende del solape disponible.
+            duración real también depende del solape disponible. Al aplicar a
+            toda la pista, cada corte ajusta la duración a su solape.
           </div>
         </div>
 
-        <div className="modal-actions">
+        <div className="modal-actions editor-transition-actions">
           <button type="button" className="secondary-button" onClick={onClose}>
             Cancelar
           </button>
@@ -179,6 +184,15 @@ export function EditorTransitionDialog({
               Quitar
             </button>
           )}
+          <button
+            type="button"
+            className="secondary-button editor-transition-all-button"
+            onClick={() => onApplyAll(type, duration)}
+            disabled={trackClipCount < 2}
+            title="Aplica este tipo y duración a todos los cortes de la pista"
+          >
+            <IconLayers size={14} /> Aplicar a toda la pista
+          </button>
           <button
             type="button"
             className="primary-button small"

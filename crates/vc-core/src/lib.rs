@@ -3,6 +3,7 @@ pub mod color;
 pub mod editor;
 pub mod encoder;
 pub mod error;
+pub mod fonts;
 pub mod graphics;
 pub mod hardware;
 pub mod planner;
@@ -33,9 +34,10 @@ pub use editor::{
     build_editor_args_with_all_options, build_editor_args_with_audio_options,
     build_editor_args_with_encoder, build_editor_args_with_encoder_and_format,
     build_editor_args_with_render_options, build_editor_args_with_target,
-    build_editor_audio_premix_args, editor_duration, editor_titles_path, validate_editor_files,
-    validate_editor_project,
+    build_editor_audio_premix_args, editor_duration, editor_titles_fonts_dir, editor_titles_path,
+    validate_editor_files, validate_editor_project,
 };
+pub use fonts::font_family_name;
 pub use encoder::build_ffmpeg_args;
 pub use error::{Error, Result};
 pub use graphics::{

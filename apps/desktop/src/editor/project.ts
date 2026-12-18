@@ -294,6 +294,66 @@ export const BUILTIN_COLOR_LOOKS: Array<{
       sharpness: 0,
     },
   },
+  {
+    id: "dramatico",
+    name: "Dramático",
+    color: {
+      brightness: -5,
+      contrast: 26,
+      saturation: 88,
+      temperature: -4,
+      tint: 0,
+      sharpness: 16,
+    },
+  },
+  {
+    id: "vintage",
+    name: "Vintage",
+    color: {
+      brightness: 4,
+      contrast: -4,
+      saturation: 72,
+      temperature: 30,
+      tint: 10,
+      sharpness: 0,
+    },
+  },
+  {
+    id: "neon",
+    name: "Neón",
+    color: {
+      brightness: 2,
+      contrast: 18,
+      saturation: 158,
+      temperature: -16,
+      tint: 26,
+      sharpness: 22,
+    },
+  },
+  {
+    id: "atardecer",
+    name: "Atardecer",
+    color: {
+      brightness: 5,
+      contrast: 8,
+      saturation: 122,
+      temperature: 38,
+      tint: 14,
+      sharpness: 4,
+    },
+  },
+  {
+    id: "oceano",
+    name: "Océano",
+    color: {
+      brightness: -1,
+      contrast: 12,
+      saturation: 112,
+      temperature: -34,
+      tint: -10,
+      sharpness: 10,
+    },
+  },
 ];
 
 function parseColorLooks(value: unknown): EditorColorLook[] {
@@ -2367,7 +2427,10 @@ export function makeTitle(startSec: number): EditorTitleClip {
     background: "#000000",
     backgroundOpacity: 0.55,
     fontFamily: "Inter",
+    fontPath: null,
     bold: true,
+    italic: false,
+    underline: false,
     fadeInSec: 0.2,
     fadeOutSec: 0.2,
   };
@@ -3090,7 +3153,13 @@ function parseTitles(value: unknown): EditorTitleClip[] {
         typeof source.fontFamily === "string" && source.fontFamily
           ? source.fontFamily
           : "Inter",
+      fontPath:
+        typeof source.fontPath === "string" && source.fontPath.trim()
+          ? source.fontPath
+          : null,
       bold: source.bold !== false,
+      italic: Boolean(source.italic),
+      underline: Boolean(source.underline),
       fadeInSec: clamp(numberOr(source.fadeInSec, 0.2), 0, duration),
       fadeOutSec: clamp(numberOr(source.fadeOutSec, 0.2), 0, duration),
     });

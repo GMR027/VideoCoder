@@ -42,6 +42,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Editor: auto-reframe con seguimiento local del sujeto, guías y corrección manual
 - [x] Editor: color y acabado (ajustes por clip, looks, LUT .cube, auto color y tonemapping HDR→SDR configurable)
 - [x] Editor: recursos gráficos (stickers, formas, lower thirds, barra de progreso, GIF/APNG/WebP animado y chroma key)
+- [x] Biblioteca permanente de recursos (video, imagen, audio y LUT) reutilizable entre proyectos
 - [x] Marca de agua / logo global en el preparador y en el Editor
 - [x] Editor: dividir clips, navegación por frames, marcas I/O y ripple delete
 - [x] Editor: lienzo configurable con resolución, fps y modo automático
@@ -431,6 +432,32 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   NVENC, QSV, AMF o software para H.264/H.265; libvpx para VP9) y convierte HDR
   a SDR BT.709. Los destinos sociales cambian resolución, FPS y bitrate, pero no
   publican en la red: descargan el archivo listo para subir.
+
+### Biblioteca permanente
+
+La pestaña **Biblioteca** guarda recursos reutilizables entre proyectos en
+`~/Vídeos/VC/Biblioteca` (o `~/Videos/VC/Biblioteca` si no existe `~/Vídeos`),
+organizados en `videos/`, `imagenes/`, `audio/` y `luts/`.
+
+- **Importar archivos**, **Importar carpeta** o arrastrar archivos a la pestaña
+  copia los recursos a la biblioteca; los originales no se mueven ni se borran.
+  Si ya existe un archivo con el mismo nombre se guarda como `nombre-1.ext`.
+  Formatos: video y audio actuales, imágenes JPG/PNG/WebP/GIF/APNG/SVG y LUTs
+  `.cube`.
+- Desde cada tarjeta se puede añadir el recurso al Editor o a Estudio, abrirlo
+  con el sistema o quitarlo de la biblioteca. La carpeta se puede abrir desde
+  la propia cabecera.
+- En el panel **Biblioteca** del Editor y de Estudio, el selector **Proyecto |
+  Permanente** permite añadir recursos permanentes a la timeline con + o doble
+  clic (se referencia el archivo guardado en `Biblioteca`). Los recursos del
+  proyecto se pueden guardar en la biblioteca permanente con el botón de
+  guardar.
+- En **Editor → Color** se pueden aplicar LUTs de la biblioteca y guardar la
+  LUT actual en la biblioteca. En **Editor → Gráficos**, las imágenes de la
+  biblioteca aparecen como stickers disponibles.
+- Quitar un recurso de la biblioteca borra solo la copia guardada en
+  `Biblioteca`; si algún proyecto lo estaba usando aparecerá como archivo no
+  encontrado. Esta acción no se puede deshacer.
 
 ### HDR en YouTube
 

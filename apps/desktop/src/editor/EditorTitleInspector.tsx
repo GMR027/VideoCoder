@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import type { EditorTitleClip } from "./types";
 import {
   MIN_TITLE_SEC,
@@ -6,10 +7,12 @@ import {
   titleDuration,
 } from "./project";
 import { InspectorTabs } from "./InspectorTabs";
-import { formatTimecode } from "../lib/format";
+import { fileName, formatTimecode } from "../lib/format";
+import { fetchCustomFont, registerCustomFont } from "../lib/customFonts";
 import {
   IconPlay,
   IconTrash,
+  IconUpload,
 } from "../components/Icons";
 
 type Props = {
@@ -21,10 +24,29 @@ type Props = {
 
 const FONT_OPTIONS = [
   "Inter",
-  "DejaVu Sans",
-  "Liberation Sans",
+  "Roboto",
+  "Open Sans",
+  "Lato",
+  "Montserrat",
+  "Poppins",
+  "Ubuntu",
+  "Cantarell",
   "Noto Sans",
   "Noto Serif",
+  "DejaVu Sans",
+  "DejaVu Serif",
+  "DejaVu Sans Mono",
+  "Liberation Sans",
+  "Liberation Serif",
+  "Liberation Mono",
+  "Georgia",
+  "Times New Roman",
+  "Arial",
+  "Helvetica",
+  "Verdana",
+  "Trebuchet MS",
+  "Courier New",
+  "Impact",
 ];
 
 type TitleTab = "content" | "style";
@@ -36,11 +58,37 @@ export function EditorTitleInspector({
   onPlay,
 }: Props) {
   const [activeTab, setActiveTab] = useState<TitleTab>("content");
+  const [fontLoading, setFontLoading] = useState(false);
+  const [fontError, setFontError] = useState<string | null>(null);
   const duration = titleDuration(title);
 
   useEffect(() => {
     setActiveTab("content");
+    setFontError(null);
   }, [title.id]);
+
+  const pickCustomFont = async () => {
+    setFontError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        title: "Cargar fuente descargada",
+        filters: [{ name: "Fuente", extensions: ["ttf", "otf"] }],
+      });
+      const path = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof path !== "string" || !path) {
+        return;
+      }
+      setFontLoading(true);
+      const info = await fetchCustomFont(path);
+      await registerCustomFont(path, info.family, info.dataUrl);
+      onChange({ fontFamily: info.family, fontPath: path });
+    } catch (error) {
+      setFontError(String(error));
+    } finally {
+      setFontLoading(false);
+    }
+  };
 
   return (
     <section className="editor-panel editor-inspector">
@@ -94,10 +142,7 @@ export function EditorTitleInspector({
                       );
                       onChange({
                         startSec,
-                        endSec: Math.max(
-                          startSec + MIN_TITLE_SEC,
-                          title.endSec,
-                        ),
+                        endSec: startSec + Math.max(MIN_TITLE_SEC, duration),
                       });
                     }}
                   />
@@ -105,25 +150,31 @@ export function EditorTitleInspector({
                 </span>
               </label>
               <label className="field-row">
-                <span>Fin</span>
+                <span>Duración</span>
                 <span className="field-with-unit">
                   <input
                     type="number"
-                    min={title.startSec + MIN_TITLE_SEC}
+                    min={MIN_TITLE_SEC}
                     step={0.1}
-                    value={round(title.endSec, 2)}
-                    onChange={(event) =>
+                    value={round(duration, 2)}
+                    onChange={(event) => {
+                      const nextDuration = Math.max(
+                        MIN_TITLE_SEC,
+                        Number(event.target.value) || MIN_TITLE_SEC,
+                      );
                       onChange({
-                        endSec: Math.max(
-                          title.startSec + MIN_TITLE_SEC,
-                          Number(event.target.value) || 0,
-                        ),
-                      })
-                    }
+                        endSec: title.startSec + nextDuration,
+                        fadeInSec: Math.min(title.fadeInSec, nextDuration),
+                        fadeOutSec: Math.min(title.fadeOutSec, nextDuration),
+                      });
+                    }}
                   />
                   <em>s</em>
                 </span>
               </label>
+              <div className="field-note">
+                El título permanece visible durante la duración indicada.
+              </div>
             </div>
 
             <div className="inspector-section">
@@ -188,11 +239,20 @@ export function EditorTitleInspector({
               <label className="field-row">
                 <span>Fuente</span>
                 <select
-                  value={title.fontFamily}
-                  onChange={(event) =>
-                    onChange({ fontFamily: event.target.value })
-                  }
+                  value={title.fontPath ? "__custom__" : title.fontFamily}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    if (value === "__custom__") {
+                      return;
+                    }
+                    onChange({ fontFamily: value, fontPath: null });
+                  }}
                 >
+                  {title.fontPath && (
+                    <option value="__custom__">
+                      {title.fontFamily} (personalizada)
+                    </option>
+                  )}
                   {FONT_OPTIONS.map((font) => (
                     <option key={font} value={font}>
                       {font}
@@ -200,7 +260,37 @@ export function EditorTitleInspector({
                   ))}
                 </select>
               </label>
-              <div className="inspector-grid">
+              <div className="title-font-actions">
+                <button
+                  type="button"
+                  className="secondary-button compact"
+                  onClick={() => void pickCustomFont()}
+                  disabled={fontLoading}
+                >
+                  <IconUpload size={13} />{" "}
+                  {fontLoading ? "Cargando…" : "Cargar fuente…"}
+                </button>
+                {title.fontPath && (
+                  <button
+                    type="button"
+                    className="link-button title-font-clear"
+                    onClick={() =>
+                      onChange({ fontFamily: "Inter", fontPath: null })
+                    }
+                  >
+                    Quitar personalizada
+                  </button>
+                )}
+              </div>
+              {title.fontPath && (
+                <div className="field-note" title={title.fontPath}>
+                  Fuente cargada: {fileName(title.fontPath)}
+                </div>
+              )}
+              {fontError && (
+                <div className="inline-error">{fontError}</div>
+              )}
+              <div className="inspector-grid title-style-grid">
                 <label className="field-row">
                   <span>Color</span>
                   <input
@@ -211,16 +301,47 @@ export function EditorTitleInspector({
                     }
                   />
                 </label>
-                <label className="field-check">
-                  <input
-                    type="checkbox"
-                    checked={title.bold}
-                    onChange={(event) =>
-                      onChange({ bold: event.target.checked })
+                <div
+                  className="title-format-group"
+                  role="group"
+                  aria-label="Formato del texto"
+                >
+                  <button
+                    type="button"
+                    className={`title-format-button is-bold ${
+                      title.bold ? "is-active" : ""
+                    }`}
+                    aria-pressed={title.bold}
+                    title="Negrita"
+                    onClick={() => onChange({ bold: !title.bold })}
+                  >
+                    B
+                  </button>
+                  <button
+                    type="button"
+                    className={`title-format-button is-italic ${
+                      title.italic ? "is-active" : ""
+                    }`}
+                    aria-pressed={title.italic}
+                    title="Cursiva"
+                    onClick={() => onChange({ italic: !title.italic })}
+                  >
+                    I
+                  </button>
+                  <button
+                    type="button"
+                    className={`title-format-button is-underline ${
+                      title.underline ? "is-active" : ""
+                    }`}
+                    aria-pressed={title.underline}
+                    title="Subrayado"
+                    onClick={() =>
+                      onChange({ underline: !title.underline })
                     }
-                  />
-                  <span>Negrita</span>
-                </label>
+                  >
+                    U
+                  </button>
+                </div>
               </div>
               <label className="field-check">
                 <input

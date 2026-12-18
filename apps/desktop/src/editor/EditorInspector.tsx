@@ -76,6 +76,8 @@ type Props = {
   onChangeColorLooks: (looks: EditorColorLook[]) => void;
   onApplyColorToAll: () => void;
   onToast?: (message: string) => void;
+  libraryRoot?: string | null;
+  onSavePathToLibrary?: (path: string) => Promise<string | null>;
   advanced: boolean;
 };
 
@@ -125,6 +127,8 @@ export function EditorInspector({
   onChangeColorLooks,
   onApplyColorToAll,
   onToast,
+  libraryRoot,
+  onSavePathToLibrary,
   advanced,
 }: Props) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("project");
@@ -1667,6 +1671,9 @@ export function EditorInspector({
               onChangeClip={onChangeClip}
               onChangeColorLooks={onChangeColorLooks}
               onApplyToAll={onApplyColorToAll}
+              libraryRoot={libraryRoot ?? null}
+              onSavePathToLibrary={onSavePathToLibrary}
+              onToast={onToast}
             />
           )}
         </fieldset>

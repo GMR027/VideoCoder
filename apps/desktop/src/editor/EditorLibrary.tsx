@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState } from "react";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   BuiltinSticker,
@@ -9,6 +9,7 @@ import type {
   EditorProject,
 } from "./types";
 import {
+  IconCheck,
   IconFilm,
   IconFolder,
   IconImage,
@@ -17,13 +18,20 @@ import {
   IconPlus,
   IconScissors,
   IconTrash,
+  IconUpload,
   IconVideo,
   IconSpark,
   IconWarning,
 } from "../components/Icons";
-import { formatTimecode } from "../lib/format";
+import { formatBytes, formatTimecode } from "../lib/format";
 import { MIN_CLIP_SEC } from "./project";
 import { EditorLayers } from "./EditorLayers";
+import {
+  isInsideLibrary,
+  isSvgLibraryItem,
+  libraryKindLabel,
+} from "../library/library";
+import { useLibrary } from "../library/useLibrary";
 
 type Props = {
   project: EditorProject;
@@ -38,6 +46,9 @@ type Props = {
   onAddAsset: (assetId: string) => void;
   onTrimAsset: (assetId: string) => void;
   onRemoveAsset: (assetId: string) => void;
+  libraryRoot: string | null;
+  onAddLibraryPath: (path: string) => void;
+  onSaveToLibrary: (path: string) => void;
   onSelectTrack: (trackId: string) => void;
   onAddTrack: () => void;
   onRemoveTrack: (trackId: string) => void;
@@ -70,6 +81,9 @@ export function EditorLibrary({
   onAddAsset,
   onTrimAsset,
   onRemoveAsset,
+  libraryRoot,
+  onAddLibraryPath,
+  onSaveToLibrary,
   onSelectTrack,
   onAddTrack,
   onRemoveTrack,
@@ -85,30 +99,98 @@ export function EditorLibrary({
 }: Props) {
   const [mode, setMode] = useState<PanelMode>("library");
   const [kind, setKind] = useState<EditorAssetKind | "graphics">("video");
+  const [source, setSource] = useState<"project" | "permanent">("project");
+  const [libraryThumbs, setLibraryThumbs] = useState<Record<string, string>>(
+    {},
+  );
+  const libraryThumbAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!advanced && kind === "graphics") {
       setKind("video");
     }
   }, [advanced, kind]);
+  const isGraphics = kind === "graphics";
+  const libraryActive = source === "permanent" || isGraphics;
+  const { items: libraryItems } = useLibrary(libraryActive);
+  const kindForLibrary = isGraphics ? null : kind;
+  const permanentAssets = kindForLibrary
+    ? libraryItems.filter(
+        (item) =>
+          item.kind === kindForLibrary &&
+          !(kindForLibrary === "image" && isSvgLibraryItem(item)),
+      )
+    : [];
+  const permanentImages = libraryItems.filter(
+    (item) => item.kind === "image",
+  );
+  useEffect(() => {
+    if (!libraryActive) {
+      return;
+    }
+    const pending = libraryItems.filter(
+      (item) =>
+        item.kind === "video" &&
+        !libraryThumbs[item.path] &&
+        !libraryThumbAttemptedRef.current.has(item.path),
+    );
+    if (pending.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      for (const item of pending) {
+        if (cancelled) {
+          return;
+        }
+        try {
+          const thumb = await invoke<string>("generate_thumbnail", {
+            path: item.path,
+          });
+          if (cancelled) {
+            return;
+          }
+          setLibraryThumbs((current) => ({
+            ...current,
+            [item.path]: thumb,
+          }));
+        } catch {
+          // Sin miniatura: se muestra el icono de video.
+        }
+        if (cancelled) {
+          return;
+        }
+        libraryThumbAttemptedRef.current.add(item.path);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Solo depende de la lista para no cancelar el worker al recibir una miniatura.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [libraryActive, libraryItems]);
   const visibleAssets =
     kind === "graphics" ? [] : assets.filter((asset) => asset.kind === kind);
   const isAudio = kind === "audio";
   const isImage = kind === "image";
-  const isGraphics = kind === "graphics";
   const kindLabel = isAudio ? "audio" : isImage ? "imagen" : "video";
-  const libraryCount = isGraphics
-    ? `${(project.graphics ?? []).length} ${
-        (project.graphics ?? []).length === 1 ? "gráfico" : "gráficos"
-      }`
-    : `${visibleAssets.length} ${
-        visibleAssets.length === 1
-          ? kindLabel
-          : isAudio
-            ? "audios"
-            : isImage
-              ? "imágenes"
-              : "videos"
-      }`;
+  const libraryCount =
+    !isGraphics && source === "permanent"
+      ? `${permanentAssets.length} ${
+          permanentAssets.length === 1 ? "recurso" : "recursos"
+        }`
+      : isGraphics
+        ? `${(project.graphics ?? []).length} ${
+            (project.graphics ?? []).length === 1 ? "gráfico" : "gráficos"
+          }`
+        : `${visibleAssets.length} ${
+            visibleAssets.length === 1
+              ? kindLabel
+              : isAudio
+                ? "audios"
+                : isImage
+                  ? "imágenes"
+                  : "videos"
+          }`;
 
   const pickCustomSticker = async () => {
     const selected = await open({
@@ -200,6 +282,29 @@ export function EditorLibrary({
             )}
           </div>
 
+          {!isGraphics && (
+            <div
+              className="library-source-tabs"
+              role="tablist"
+              aria-label="Origen de los recursos"
+            >
+              <button
+                type="button"
+                className={source === "project" ? "is-active" : ""}
+                onClick={() => setSource("project")}
+              >
+                Proyecto
+              </button>
+              <button
+                type="button"
+                className={source === "permanent" ? "is-active" : ""}
+                onClick={() => setSource("permanent")}
+              >
+                Permanente
+              </button>
+            </div>
+          )}
+
           {isGraphics ? (
             <div className="editor-graphics-library">
               <div className="editor-library-actions">
@@ -235,6 +340,34 @@ export function EditorLibrary({
                   ))}
                 </div>
               </div>
+
+              {permanentImages.length > 0 && (
+                <div className="graphics-library-section">
+                  <span className="graphics-library-title">
+                    Biblioteca permanente
+                  </span>
+                  <div className="sticker-grid">
+                    {permanentImages.map((item) => (
+                      <button
+                        key={item.path}
+                        type="button"
+                        className="sticker-tile"
+                        title={item.name}
+                        onClick={() =>
+                          onAddGraphic("sticker", { assetPath: item.path })
+                        }
+                      >
+                        <img
+                          src={convertFileSrc(item.path)}
+                          alt={item.name}
+                          draggable={false}
+                        />
+                        <span>{item.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="graphics-library-section">
                 <span className="graphics-library-title">Formas</span>
@@ -300,39 +433,117 @@ export function EditorLibrary({
             </div>
           ) : (
           <>
-          <div className="editor-library-actions">
-            <button
-              type="button"
-              className="secondary-button compact"
-              onClick={() => onPickFiles(kind)}
-              disabled={importing}
-            >
-              {importing ? (
-                <IconLoader size={14} className="spin" />
-              ) : isAudio ? (
-                <IconMusic size={14} />
-              ) : isImage ? (
-                <IconImage size={14} />
-              ) : (
-                <IconVideo size={14} />
-              )}
-              Añadir {kindLabel}
-            </button>
-            <button
-              type="button"
-              className="icon-button mini"
-              onClick={() => onPickFolder(kind)}
-              disabled={importing}
-              title={`Añadir ${
-                isAudio ? "todos los audios" : isImage ? "todas las imágenes" : "todos los videos"
-              } de una carpeta`}
-            >
-              <IconFolder size={15} />
-            </button>
-          </div>
+          {source === "project" ? (
+            <div className="editor-library-actions">
+              <button
+                type="button"
+                className="secondary-button compact"
+                onClick={() => onPickFiles(kind)}
+                disabled={importing}
+              >
+                {importing ? (
+                  <IconLoader size={14} className="spin" />
+                ) : isAudio ? (
+                  <IconMusic size={14} />
+                ) : isImage ? (
+                  <IconImage size={14} />
+                ) : (
+                  <IconVideo size={14} />
+                )}
+                Añadir {kindLabel}
+              </button>
+              <button
+                type="button"
+                className="icon-button mini"
+                onClick={() => onPickFolder(kind)}
+                disabled={importing}
+                title={`Añadir ${
+                  isAudio ? "todos los audios" : isImage ? "todas las imágenes" : "todos los videos"
+                } de una carpeta`}
+              >
+                <IconFolder size={15} />
+              </button>
+            </div>
+          ) : (
+            <div className="editor-library-permanent-hint">
+              Recursos guardados en la carpeta Biblioteca de VC. Doble clic o +
+              para añadirlos al proyecto y a la timeline.
+            </div>
+          )}
 
           <div className="editor-library-list">
-            {visibleAssets.length === 0 ? (
+            {source === "permanent" ? (
+              permanentAssets.length === 0 ? (
+                <div className="editor-library-empty">
+                  {isAudio ? (
+                    <IconMusic size={26} />
+                  ) : isImage ? (
+                    <IconImage size={26} />
+                  ) : (
+                    <IconFilm size={26} />
+                  )}
+                  <strong>
+                    {isAudio
+                      ? "Sin audio permanente"
+                      : isImage
+                        ? "Sin imágenes permanentes"
+                        : "Sin videos permanentes"}
+                  </strong>
+                  <span>
+                    Añade recursos desde la pestaña Biblioteca de la app o
+                    guarda aquí un recurso del proyecto con el botón de guardar.
+                  </span>
+                </div>
+              ) : (
+                permanentAssets.map((item) => {
+                  const thumb =
+                    item.kind === "image"
+                      ? convertFileSrc(item.path)
+                      : libraryThumbs[item.path];
+                  return (
+                    <article
+                      className={`asset-card library-permanent-card ${
+                        item.kind === "audio" ? "is-audio" : ""
+                      } ${item.kind === "image" ? "is-image" : ""}`}
+                      key={item.path}
+                      onDoubleClick={() => onAddLibraryPath(item.path)}
+                      title={item.path}
+                    >
+                      <div className="asset-thumb">
+                        {item.kind === "audio" ? (
+                          <IconMusic size={18} />
+                        ) : thumb ? (
+                          <img src={thumb} alt="" />
+                        ) : item.kind === "image" ? (
+                          <IconImage size={18} />
+                        ) : (
+                          <IconVideo size={18} />
+                        )}
+                      </div>
+                      <div className="asset-main">
+                        <div className="asset-name">{item.name}</div>
+                        <div className="asset-meta">
+                          {libraryKindLabel(item.kind)} ·{" "}
+                          {formatBytes(item.sizeBytes)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-button mini asset-add"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onAddLibraryPath(item.path);
+                        }}
+                        title="Añadir al timeline"
+                        aria-label={`Añadir ${item.name} al timeline`}
+                      >
+                        <IconPlus size={14} />
+                      </button>
+                    </article>
+                  );
+                })
+              )
+            ) : visibleAssets.length === 0 ? (
               <div className="editor-library-empty">
                 {isAudio ? (
                   <IconMusic size={26} />
@@ -352,7 +563,7 @@ export function EditorLibrary({
                   {isAudio
                     ? "Añade música, voz o efectos en MP3, WAV, M4A, OGG, OPUS o FLAC."
                     : isImage
-                      ? "Añade logotipos o fotos en JPG, PNG o WebP. Se colocan en la capa activa."
+                      ? "Añade logotipos o fotos en JPG, PNG o WebP. Luego insértalas en la capa activa con + o doble clic."
                       : "Añade un máster recién preparado o cualquier video de tu equipo."}
                 </span>
               </div>
@@ -365,7 +576,9 @@ export function EditorLibrary({
                   <article
                     className={`asset-card ${isMissing ? "is-missing" : ""} ${
                       isAudio ? "is-audio" : ""
-                    } ${isImage ? "is-image" : ""}`}
+                    } ${isImage ? "is-image" : ""} ${
+                      used > 0 ? "is-used" : ""
+                    }`}
                     key={asset.id}
                     onDoubleClick={() => onAddAsset(asset.id)}
                     title={asset.path}
@@ -379,6 +592,19 @@ export function EditorLibrary({
                         <IconImage size={18} />
                       ) : (
                         <IconVideo size={18} />
+                      )}
+                      {used > 0 && (
+                        <span
+                          className="asset-used-badge"
+                          title={`En pista: ${used} ${
+                            used === 1 ? "clip" : "clips"
+                          }`}
+                          aria-label={`En pista: ${used} ${
+                            used === 1 ? "clip" : "clips"
+                          }`}
+                        >
+                          <IconCheck size={9} strokeWidth={3} />
+                        </span>
                       )}
                     </div>
                     <div className="asset-main">
@@ -430,6 +656,20 @@ export function EditorLibrary({
                     >
                       <IconPlus size={14} />
                     </button>
+                    {!isInsideLibrary(asset.path, libraryRoot) && (
+                      <button
+                        type="button"
+                        className="icon-button mini asset-save"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSaveToLibrary(asset.path);
+                        }}
+                        title="Guardar copia en la biblioteca permanente"
+                        aria-label={`Guardar ${asset.name} en la biblioteca permanente`}
+                      >
+                        <IconUpload size={13} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="icon-button mini asset-remove"
@@ -449,11 +689,13 @@ export function EditorLibrary({
           </div>
 
           <div className="editor-library-foot">
-            {isAudio
-              ? "Se coloca en la pista de audio activa, al final. Usa las tijeras para recortar y elegir pista."
-              : isImage
-                ? "Se coloca en la capa activa, en el cursor, con 5 s."
-                : "Doble clic para añadir · + al final · tijeras para recortar y elegir pista"}
+            {source === "permanent"
+              ? "Doble clic o + para añadir al proyecto y a la timeline. Se usa el archivo guardado en la biblioteca permanente."
+              : isAudio
+                ? "Doble clic o + para añadir al final de la pista de audio activa. Usa las tijeras para recortar y elegir pista."
+                : isImage
+                  ? "Se coloca en la capa activa, en el cursor, con 5 s."
+                  : "Doble clic para añadir · + al final · tijeras para recortar y elegir pista"}
           </div>
           </>
           )}

@@ -23,8 +23,11 @@ import {
   IconPlus,
   IconSpark,
   IconTrash,
+  IconUpload,
   IconWarning,
 } from "../components/Icons";
+import { isInsideLibrary } from "../library/library";
+import { useLibrary } from "../library/useLibrary";
 
 type Props = {
   project: EditorProject;
@@ -33,6 +36,9 @@ type Props = {
   onChangeClip: (patch: Partial<EditorClip>) => void;
   onChangeColorLooks: (looks: EditorColorLook[]) => void;
   onApplyToAll: () => void;
+  libraryRoot?: string | null;
+  onSavePathToLibrary?: (path: string) => Promise<string | null>;
+  onToast?: (message: string) => void;
 };
 
 type ColorSliderProps = {
@@ -82,12 +88,19 @@ export function ColorPanel({
   onChangeClip,
   onChangeColorLooks,
   onApplyToAll,
+  libraryRoot = null,
+  onSavePathToLibrary,
+  onToast,
 }: Props) {
   const color = normalizeColor(clip.color);
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoError, setAutoError] = useState<string | null>(null);
   const [autoNote, setAutoNote] = useState<string | null>(null);
   const [lookName, setLookName] = useState("");
+  const [lutSaving, setLutSaving] = useState(false);
+  const { items: libraryItems } = useLibrary(true);
+  const libraryLuts = libraryItems.filter((item) => item.kind === "lut");
+  const lutInLibrary = isInsideLibrary(clip.lutPath, libraryRoot);
   const colorActive = isColorActive(color);
   const lutActive = Boolean(clip.lutPath) && clip.lutIntensity > 0;
   const autoRequestRef = useRef(0);
@@ -196,6 +209,25 @@ export function ColorPanel({
       }
     } catch (reason) {
       setAutoError(String(reason));
+    }
+  };
+
+  const saveLutToLibrary = async () => {
+    if (!clip.lutPath || !onSavePathToLibrary || lutSaving) {
+      return;
+    }
+    setLutSaving(true);
+    try {
+      const savedPath = await onSavePathToLibrary(clip.lutPath);
+      if (savedPath) {
+        invalidateAutoColor();
+        onChangeClip({ lutPath: savedPath });
+        onToast?.(
+          `LUT guardada en la biblioteca permanente: ${fileName(savedPath)}`,
+        );
+      }
+    } finally {
+      setLutSaving(false);
     }
   };
 
@@ -400,6 +432,11 @@ export function ColorPanel({
                 <IconTrash size={12} />
               </button>
             </div>
+            {lutInLibrary && (
+              <div className="field-note">
+                LUT guardada en la biblioteca permanente.
+              </div>
+            )}
             <ColorSlider
               label="Intensidad"
               value={clip.lutIntensity}
@@ -423,6 +460,36 @@ export function ColorPanel({
             en el proyecto.
           </div>
         )}
+        {libraryLuts.length > 0 && (
+          <div className="color-lut-library">
+            <div className="color-lut-library-title">
+              LUTs de la biblioteca
+            </div>
+            <div className="volume-point-list">
+              {libraryLuts.map((item) => (
+                <span className="volume-point-chip" key={item.path}>
+                  <button
+                    type="button"
+                    className={`color-look-apply ${
+                      clip.lutPath === item.path ? "is-active" : ""
+                    }`}
+                    title={item.path}
+                    onClick={() => {
+                      invalidateAutoColor();
+                      onChangeClip({
+                        lutPath: item.path,
+                        lutIntensity:
+                          clip.lutIntensity > 0 ? clip.lutIntensity : 100,
+                      });
+                    }}
+                  >
+                    {item.name}
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="inspector-button-row">
           <button
             type="button"
@@ -444,6 +511,29 @@ export function ColorPanel({
             Aplicar a todos
           </button>
         </div>
+        {clip.lutPath &&
+          !lutInLibrary &&
+          onSavePathToLibrary && (
+            <div className="inspector-button-row">
+              <button
+                type="button"
+                className="secondary-button compact"
+                disabled={lutSaving}
+                onClick={() => void saveLutToLibrary()}
+                title="Copia esta LUT a la biblioteca permanente para reutilizarla en otros proyectos"
+              >
+                {lutSaving ? (
+                  <>
+                    <IconLoader size={12} className="spin" /> Guardando…
+                  </>
+                ) : (
+                  <>
+                    <IconUpload size={12} /> Guardar LUT en biblioteca
+                  </>
+                )}
+              </button>
+            </div>
+          )}
       </div>
     </>
   );

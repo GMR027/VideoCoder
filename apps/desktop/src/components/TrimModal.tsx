@@ -10,6 +10,12 @@ import { mediaUrl } from "../lib/media";
 import type { TrimRange } from "../types";
 import { formatTimecode } from "../lib/format";
 import {
+  PREVIEW_RESOLUTIONS,
+  normalizePreviewResolution,
+  previewHeightFor,
+  type PreviewResolution,
+} from "../editor/previewResolution";
+import {
   IconFilm,
   IconFolder,
   IconLoader,
@@ -45,6 +51,7 @@ type Props = {
   initialTrim: TrimRange | null;
   poster?: string | null;
   kind?: "video" | "audio";
+  previewResolution?: PreviewResolution;
   destination?: TrimDestination;
   onApply?: (trim: TrimRange) => void;
   onClose: () => void;
@@ -62,6 +69,7 @@ export function TrimModal({
   initialTrim,
   poster,
   kind = "video",
+  previewResolution = "auto",
   destination,
   onApply,
   onClose,
@@ -91,9 +99,13 @@ export function TrimModal({
   const [storyboard, setStoryboard] = useState<string[]>([]);
   const [storyboardLoading, setStoryboardLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [resolution, setResolution] = useState<PreviewResolution>(() =>
+    normalizePreviewResolution(previewResolution),
+  );
   const [proxyPath, setProxyPath] = useState<string | null>(null);
   const [proxyLoading, setProxyLoading] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
+  const previewHeight = previewHeightFor(resolution);
   const [destinationTrackId, setDestinationTrackId] = useState(() => {
     if (!destination) {
       return "";
@@ -114,6 +126,9 @@ export function TrimModal({
   const timelineRef = useRef<HTMLDivElement>(null);
   const trimRef = useRef({ start: initialStart, end: initialEnd });
   const selectionPlayRef = useRef(false);
+  const restoreStateRef = useRef<{ time: number; playing: boolean } | null>(
+    null,
+  );
   const selectedTrack =
     destination?.tracks.find((track) => track.id === destinationTrackId) ??
     null;
@@ -303,17 +318,122 @@ export function TrimModal({
     seek(0);
   };
 
+  useEffect(() => {
+    setFailed(false);
+    setProxyPath(null);
+    setProxyError(null);
+    restoreStateRef.current = null;
+  }, [path, kind]);
+
+  useEffect(() => {
+    if (kind === "audio") {
+      setProxyLoading(false);
+      setProxyError(null);
+      return;
+    }
+    if (previewHeight === null) {
+      const media = mediaRef.current;
+      if (media) {
+        restoreStateRef.current = {
+          time: media.currentTime,
+          playing: !media.paused && !media.ended,
+        };
+      }
+      setProxyLoading(false);
+      setProxyError(null);
+      setProxyPath(null);
+      return;
+    }
+
+    let disposed = false;
+    setProxyLoading(true);
+    setProxyError(null);
+    void invoke<string>("generate_preview_proxy", {
+      path,
+      maxHeight: previewHeight,
+    })
+      .then((generated) => {
+        if (disposed) {
+          return;
+        }
+        const media = mediaRef.current;
+        if (media) {
+          restoreStateRef.current = {
+            time: media.currentTime,
+            playing: !media.paused && !media.ended,
+          };
+        }
+        setProxyPath(generated);
+        setFailed(false);
+      })
+      .catch((error) => {
+        if (!disposed) {
+          setProxyError(String(error));
+        }
+      })
+      .finally(() => {
+        if (!disposed) {
+          setProxyLoading(false);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [kind, path, previewHeight]);
+
   const generateProxy = async () => {
     setProxyLoading(true);
     setProxyError(null);
     try {
-      const generated = await invoke<string>("generate_preview_proxy", { path });
+      const generated = await invoke<string>("generate_preview_proxy", {
+        path,
+        maxHeight: previewHeight ?? 720,
+      });
+      const media = mediaRef.current;
+      if (media) {
+        restoreStateRef.current = {
+          time: media.currentTime,
+          playing: !media.paused && !media.ended,
+        };
+      }
       setProxyPath(generated);
       setFailed(false);
     } catch (error) {
       setProxyError(String(error));
     } finally {
       setProxyLoading(false);
+    }
+  };
+
+  const changeResolution = (next: PreviewResolution) => {
+    if (next === resolution) {
+      return;
+    }
+    const media = mediaRef.current;
+    if (media) {
+      restoreStateRef.current = {
+        time: media.currentTime,
+        playing: !media.paused && !media.ended,
+      };
+    }
+    setResolution(next);
+  };
+
+  const handleLoadedMetadata = (media: HTMLMediaElement) => {
+    const restore = restoreStateRef.current;
+    restoreStateRef.current = null;
+    const target = restore?.time ?? currentTime;
+    if (target > 0.01) {
+      const bounded = Math.min(target, media.duration || duration);
+      try {
+        media.currentTime = bounded;
+      } catch {
+        // El video puede no permitir saltos hasta tener metadatos completos.
+      }
+      setCurrentTime(Math.min(bounded, duration));
+    }
+    if (restore?.playing) {
+      void media.play().catch(() => setPlaying(false));
     }
   };
 
@@ -376,14 +496,40 @@ export function TrimModal({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={onClose}
-            aria-label="Cerrar recorte"
-          >
-            <IconX size={17} />
-          </button>
+          <div className="trim-head-actions">
+            {kind !== "audio" && (
+              <label
+                className="trim-quality"
+                title="Resolución de la vista previa del recorte"
+              >
+                <span>Vista previa</span>
+                <select
+                  value={resolution}
+                  onChange={(event) =>
+                    changeResolution(
+                      normalizePreviewResolution(event.target.value),
+                    )
+                  }
+                >
+                  {PREVIEW_RESOLUTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.value === "auto"
+                        ? "Automática (720p)"
+                        : option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              className="icon-button"
+              onClick={onClose}
+              aria-label="Cerrar recorte"
+            >
+              <IconX size={17} />
+            </button>
+          </div>
         </div>
 
         <div className="trim-preview">
@@ -481,6 +627,9 @@ export function TrimModal({
                   poster={poster ?? undefined}
                   preload="metadata"
                   playsInline
+                  onLoadedMetadata={(event) =>
+                    handleLoadedMetadata(event.currentTarget)
+                  }
                   onTimeUpdate={(event) => {
                     const video = event.currentTarget;
                     setCurrentTime(video.currentTime);
@@ -513,6 +662,12 @@ export function TrimModal({
               <span className="trim-time-readout">
                 {formatTimecode(currentTime)} / {formatTimecode(duration)}
               </span>
+              {proxyLoading && previewHeight !== null && (
+                <span className="trim-proxy-badge">
+                  <IconLoader size={12} className="spin" /> Preparando{" "}
+                  {previewHeight}p…
+                </span>
+              )}
             </>
           )}
         </div>

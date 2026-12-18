@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import type { StudioAsset, WaveformData } from "./types";
-import { formatTimecode } from "../lib/format";
+import { formatBytes, formatTimecode } from "../lib/format";
 import { IconFolder, IconMusic, IconPause, IconPlay, IconPlus, IconScissors, IconTrash, IconUpload, IconVideo, IconX } from "../components/Icons";
+import { isInsideLibrary } from "../library/library";
+import { useLibrary } from "../library/useLibrary";
 
 type Props = {
   assets: StudioAsset[];
@@ -17,6 +19,9 @@ type Props = {
   onTrimAsset: (assetId: string) => void;
   onToggleAudition: (assetId: string) => void;
   onRemoveAsset: (assetId: string) => void;
+  libraryRoot: string | null;
+  onAddLibraryPath: (path: string) => void;
+  onSaveToLibrary: (path: string) => void;
 };
 
 function channelLabel(channels: number): string {
@@ -42,8 +47,16 @@ export function StudioLibrary({
   onTrimAsset,
   onToggleAudition,
   onRemoveAsset,
+  libraryRoot,
+  onAddLibraryPath,
+  onSaveToLibrary,
 }: Props) {
   const [confirmAsset, setConfirmAsset] = useState<StudioAsset | null>(null);
+  const [source, setSource] = useState<"project" | "permanent">("project");
+  const { items: libraryItems } = useLibrary(source === "permanent");
+  const permanentAssets = libraryItems.filter(
+    (item) => item.kind === "audio" || item.kind === "video",
+  );
 
   const requestRemove = (asset: StudioAsset) => {
     const uses = usageCounts[asset.id] ?? 0;
@@ -60,35 +73,116 @@ export function StudioLibrary({
         <div>
           <h2>Biblioteca</h2>
           <span className="editor-head-hint">
-            {assets.length} {assets.length === 1 ? "audio" : "audios"}
+            {source === "permanent"
+              ? `${permanentAssets.length} ${
+                  permanentAssets.length === 1 ? "recurso" : "recursos"
+                }`
+              : `${assets.length} ${assets.length === 1 ? "audio" : "audios"}`}
           </span>
         </div>
         <span className="track-chip track-chip-audio">Audio</span>
       </div>
 
-      <div className="studio-library-actions">
+      <div
+        className="library-source-tabs"
+        role="tablist"
+        aria-label="Origen de los recursos"
+      >
         <button
           type="button"
-          className="secondary-button compact"
-          onClick={onPickFiles}
-          disabled={importing}
-          title="Importar audios o videos (de los videos solo se usa el audio)"
+          className={source === "project" ? "is-active" : ""}
+          onClick={() => setSource("project")}
         >
-          <IconUpload size={13} /> Importar
+          Proyecto
         </button>
         <button
           type="button"
-          className="secondary-button compact"
-          onClick={onPickFolder}
-          disabled={importing}
-          title="Importar todos los audios y videos de una carpeta"
+          className={source === "permanent" ? "is-active" : ""}
+          onClick={() => setSource("permanent")}
         >
-          <IconFolder size={13} /> Carpeta
+          Permanente
         </button>
       </div>
 
+      {source === "project" ? (
+        <div className="studio-library-actions">
+          <button
+            type="button"
+            className="secondary-button compact"
+            onClick={onPickFiles}
+            disabled={importing}
+            title="Importar audios o videos (de los videos solo se usa el audio)"
+          >
+            <IconUpload size={13} /> Importar
+          </button>
+          <button
+            type="button"
+            className="secondary-button compact"
+            onClick={onPickFolder}
+            disabled={importing}
+            title="Importar todos los audios y videos de una carpeta"
+          >
+            <IconFolder size={13} /> Carpeta
+          </button>
+        </div>
+      ) : (
+        <div className="studio-library-permanent-hint">
+          Recursos guardados en la carpeta Biblioteca de VC. Pulsa + para
+          añadirlos al proyecto y a la pista activa.
+        </div>
+      )}
+
       <div className="studio-library-list">
-        {assets.length === 0 ? (
+        {source === "permanent" ? (
+          permanentAssets.length === 0 ? (
+            <div className="editor-library-empty">
+              <strong>Sin recursos permanentes</strong>
+              <span>
+                Añade audios o videos desde la pestaña Biblioteca de la app o
+                guarda aquí un recurso del proyecto con el botón de guardar.
+              </span>
+            </div>
+          ) : (
+            permanentAssets.map((item) => {
+              const isVideo = item.kind === "video";
+              return (
+                <article
+                  key={item.path}
+                  className="studio-asset"
+                  title={item.path}
+                >
+                  <div className="studio-asset-main">
+                    <div className="studio-asset-info">
+                      <div className="studio-asset-name">
+                        {isVideo ? (
+                          <IconVideo size={12} />
+                        ) : (
+                          <IconMusic size={12} />
+                        )}{" "}
+                        {item.name}
+                      </div>
+                      <div className="studio-asset-meta">
+                        {isVideo ? "Video · solo audio" : "Audio"} ·{" "}
+                        {formatBytes(item.sizeBytes)}
+                      </div>
+                    </div>
+                    <div className="studio-asset-actions">
+                      <button
+                        type="button"
+                        className="icon-button mini"
+                        onClick={() => onAddLibraryPath(item.path)}
+                        title="Añadir a la pista activa en el cursor"
+                        aria-label={`Añadir ${item.name} a la pista`}
+                      >
+                        <IconPlus size={14} />
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })
+          )
+        ) : assets.length === 0 ? (
           <div className="editor-library-empty">
             <strong>Sin audios todavía</strong>
             <span>
@@ -184,6 +278,17 @@ export function StudioLibrary({
                     >
                       <IconPlus size={14} />
                     </button>
+                    {!isInsideLibrary(asset.path, libraryRoot) && (
+                      <button
+                        type="button"
+                        className="icon-button mini"
+                        onClick={() => onSaveToLibrary(asset.path)}
+                        title="Guardar copia en la biblioteca permanente"
+                        aria-label={`Guardar ${asset.name} en la biblioteca permanente`}
+                      >
+                        <IconUpload size={13} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="icon-button mini"
@@ -207,9 +312,9 @@ export function StudioLibrary({
       </div>
 
       <div className="studio-library-foot">
-        Arrastra audios o videos a la ventana para importarlos y añadirlos a la
-        pista activa. Usa las tijeras para recortar y elegir pista. De los
-        videos solo se usa su audio.
+        {source === "permanent"
+          ? "Recursos permanentes de VC. Pulsa + para añadirlos al proyecto y a la pista activa. De los videos solo se usa su audio."
+          : "Arrastra audios o videos a la ventana para importarlos y añadirlos a la pista activa. Usa las tijeras para recortar y elegir pista. De los videos solo se usa su audio."}
       </div>
 
       {confirmAsset &&

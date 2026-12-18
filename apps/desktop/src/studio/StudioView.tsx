@@ -15,6 +15,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type { AudioFileInfo } from "../editor/types";
 import type { DonePayload, EncodeProgress, TrimRange } from "../types";
 import { fileName, formatTimecode, newJobId } from "../lib/format";
+import {
+  notifyLibraryChanged,
+  type LibraryImportResult,
+} from "../library/library";
 import { TrimModal, type TrimPlacement } from "../components/TrimModal";
 import {
   IconArrowRight,
@@ -229,6 +233,7 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
     const [loudness, setLoudness] = useState<AudioLoudness | null>(null);
     const [measuring, setMeasuring] = useState(false);
     const [nameDraft, setNameDraft] = useState("Proyecto de audio");
+    const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
 
     const loadedRef = useRef(false);
     const selectedClipRef = useRef<string | null>(null);
@@ -260,6 +265,67 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
     } | null>(null);
     const cancelAudioLoadRef = useRef<(() => void) | null>(null);
     const blobUrlRef = useRef<string | null>(null);
+
+    useEffect(() => {
+      let disposed = false;
+      invoke<string>("library_dir")
+        .then((root) => {
+          if (!disposed) {
+            setLibraryRoot(root);
+          }
+        })
+        .catch(() => {
+          // La biblioteca permanente es opcional.
+        });
+      return () => {
+        disposed = true;
+      };
+    }, []);
+
+    const savePathToLibrary = useCallback(
+      async (path: string): Promise<string | null> => {
+        try {
+          const result = await invoke<LibraryImportResult>("library_import", {
+            paths: [path],
+          });
+          const item = result.items[0];
+          if (item) {
+            notifyLibraryChanged();
+            return item.path;
+          }
+          onToast(
+            result.errors[0] ??
+              "No se pudo guardar el recurso en la biblioteca permanente.",
+          );
+          return null;
+        } catch (error) {
+          onToast(
+            `No se pudo guardar en la biblioteca permanente: ${String(error)}`,
+          );
+          return null;
+        }
+      },
+      [onToast],
+    );
+
+    const saveAssetToLibrary = useCallback(
+      (path: string) => {
+        void (async () => {
+          const saved = await savePathToLibrary(path);
+          if (saved) {
+            onToast(`Guardado en la biblioteca permanente: ${fileName(saved)}`);
+          }
+        })();
+      },
+      [onToast, savePathToLibrary],
+    );
+
+    const addLibraryPath = useCallback((path: string) => {
+      if (!path) {
+        return;
+      }
+      void importPathsRef.current([path], true);
+    }, []);
 
     const stamp = `${revision}:${project.updatedAt}`;
     stampRef.current = stamp;
@@ -1792,6 +1858,9 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
         onTrimAsset={openLibraryTrim}
         onToggleAudition={(assetId) => void toggleAudition(assetId)}
         onRemoveAsset={removeAsset}
+        libraryRoot={libraryRoot}
+        onAddLibraryPath={addLibraryPath}
+        onSaveToLibrary={saveAssetToLibrary}
       />
     );
 

@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
@@ -31,7 +31,8 @@ use vc_core::{
     build_studio_premix_args, build_studio_preview_args, build_studio_track_preview_args,
     build_vmaf_args, builtin_stickers, compute_waveform_peaks,
     detect_encoders as detect_encoders_core, detect_preview_backends, editor_duration,
-    editor_titles_path, ffmpeg_with_filter, final_gain_db, level_audio_temp_path, leveling_filter,
+    editor_titles_fonts_dir, editor_titles_path, ffmpeg_with_filter, final_gain_db,
+    level_audio_temp_path, leveling_filter,
     load_builtin_presets, measure_loudness, measure_loudness_range, parse_vmaf_log,
     plan_encode as plan_encode_core, preset_by_id, preview_acceleration_summary,
     preview_proxy_height, probe_audio as probe_audio_core, probe_media as probe_media_core,
@@ -887,6 +888,43 @@ fn generate_image_thumbnail(path: String) -> Result<String, String> {
     Err(last_error)
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomFontInfo {
+    family: String,
+    data_url: String,
+}
+
+#[tauri::command]
+fn load_custom_font(path: String) -> Result<CustomFontInfo, String> {
+    let family = vc_core::font_family_name(&path).map_err(|error| error.to_string())?;
+    let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+    if metadata.len() > 25 * 1024 * 1024 {
+        return Err("La fuente es demasiado grande (máximo 25 MB).".to_string());
+    }
+    let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+    let extension = Path::new(&path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match extension.as_str() {
+        "otf" => "font/otf",
+        "ttc" => "font/collection",
+        _ => "font/ttf",
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(CustomFontInfo {
+        family,
+        data_url: format!("data:{mime};base64,{encoded}"),
+    })
+}
+
+fn cleanup_editor_title_files(titles_path: &Path) {
+    let _ = fs::remove_file(titles_path);
+    let _ = fs::remove_dir_all(editor_titles_fonts_dir(titles_path));
+}
+
 #[tauri::command]
 async fn generate_storyboard(path: String, count: Option<u32>) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || storyboard_blocking(&path, count.unwrap_or(12)))
@@ -908,16 +946,39 @@ fn storyboard_blocking(path: &str, count: u32) -> Result<Vec<String>, String> {
         "scale=160:-2:flags=lanczos"
     };
 
-    let mut frames = Vec::new();
-    for index in 0..count {
-        let seek = info.duration_sec * (index as f64 + 0.5) / count as f64;
-        if let Ok(bytes) = thumbnail_at_filter(&ffmpeg, path, &format!("{seek:.3}"), filter) {
-            frames.push(format!(
-                "data:image/jpeg;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            ));
+    let total = count as usize;
+    let workers = total.min(4).max(1);
+    let next = AtomicUsize::new(0);
+    let mut ordered: Vec<Option<String>> = vec![None; total];
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let ffmpeg = &ffmpeg;
+            let next = &next;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= total {
+                    break;
+                }
+                let seek = info.duration_sec * (index as f64 + 0.5) / count as f64;
+                if let Ok(bytes) =
+                    thumbnail_at_filter(ffmpeg, path, &format!("{seek:.3}"), filter)
+                {
+                    let frame = format!(
+                        "data:image/jpeg;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                    );
+                    let _ = sender.send((index, frame));
+                }
+            });
         }
-    }
+        drop(sender);
+        for (index, frame) in receiver {
+            ordered[index] = Some(frame);
+        }
+    });
+    let frames: Vec<String> = ordered.into_iter().flatten().collect();
 
     if frames.is_empty() {
         return Err("No se pudo generar el filmstrip.".to_string());
@@ -955,11 +1016,20 @@ async fn generate_preview_proxy(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
+    max_height: Option<u32>,
 ) -> Result<String, String> {
     let allow_hardware = preview_hardware_allowed(&state);
     let preview_state = state.preview.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        preview_proxy_range_blocking(&app, &path, 0.0, None, None, &preview_state, allow_hardware)
+        preview_proxy_range_blocking(
+            &app,
+            &path,
+            0.0,
+            None,
+            max_height,
+            &preview_state,
+            allow_hardware,
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1896,18 +1966,27 @@ fn unique_output_path(input: &str, preset_id: &str, output_dir: &str) -> PathBuf
     candidate
 }
 
-fn default_output_dir() -> String {
+fn default_vc_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         for name in ["Vídeos", "Videos"] {
             let videos = home.join(name);
             if videos.is_dir() {
-                return videos.join("VC").to_string_lossy().to_string();
+                return videos.join("VC");
             }
         }
-        return home.join("Videos").join("VC").to_string_lossy().to_string();
+        return home.join("Videos").join("VC");
     }
-    ".".to_string()
+    PathBuf::from(".")
+}
+
+fn default_output_dir() -> String {
+    default_vc_dir().to_string_lossy().to_string()
+}
+
+/// Carpeta fija de la biblioteca permanente de recursos, dentro de la carpeta VC.
+fn library_root() -> PathBuf {
+    default_vc_dir().join("Biblioteca")
 }
 
 fn settings_path(app: &AppHandle) -> Option<PathBuf> {
@@ -2043,6 +2122,13 @@ const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "aiff", "aif", "alac",
 ];
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "apng"];
+const LIBRARY_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "apng", "svg"];
+const LUT_EXTENSIONS: &[&str] = &["cube"];
+const LIBRARY_ALL_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts", "mp3", "wav", "m4a", "aac",
+    "ogg", "opus", "flac", "aiff", "aif", "alac", "jpg", "jpeg", "png", "webp", "gif", "apng",
+    "svg", "cube",
+];
 
 fn scan_folder_with_extensions(dir: &str, extensions: &[&str]) -> Result<Vec<String>, String> {
     let directory = PathBuf::from(dir);
@@ -2085,6 +2171,266 @@ fn scan_audio_folder(dir: String) -> Result<Vec<String>, String> {
 #[tauri::command]
 fn scan_image_folder(dir: String) -> Result<Vec<String>, String> {
     scan_folder_with_extensions(&dir, IMAGE_EXTENSIONS)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryItem {
+    path: String,
+    name: String,
+    kind: String,
+    size_bytes: u64,
+    modified_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryImportResult {
+    items: Vec<LibraryItem>,
+    errors: Vec<String>,
+}
+
+fn library_kind_for_extension(extension: &str) -> Option<&'static str> {
+    if VIDEO_EXTENSIONS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+    {
+        Some("video")
+    } else if AUDIO_EXTENSIONS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+    {
+        Some("audio")
+    } else if LIBRARY_IMAGE_EXTENSIONS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+    {
+        Some("image")
+    } else if LUT_EXTENSIONS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+    {
+        Some("lut")
+    } else {
+        None
+    }
+}
+
+fn library_kind_for_path(path: &Path) -> Option<&'static str> {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .and_then(library_kind_for_extension)
+}
+
+fn library_subdir(kind: &str) -> &'static str {
+    match kind {
+        "video" => "videos",
+        "audio" => "audio",
+        "image" => "imagenes",
+        "lut" => "luts",
+        _ => "otros",
+    }
+}
+
+fn library_ensure_dirs(root: &Path) -> Result<(), String> {
+    for kind in ["video", "image", "audio", "lut"] {
+        let directory = root.join(library_subdir(kind));
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn file_modified_ms(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn library_item(path: &Path, kind: &str) -> Option<LibraryItem> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(LibraryItem {
+        path: path.to_string_lossy().to_string(),
+        name: path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Recurso")
+            .to_string(),
+        kind: kind.to_string(),
+        size_bytes: metadata.len(),
+        modified_ms: file_modified_ms(&metadata),
+    })
+}
+
+fn library_scan_at(root: &Path) -> Result<Vec<LibraryItem>, String> {
+    let mut items = Vec::new();
+    for kind in ["video", "image", "audio", "lut"] {
+        let directory = root.join(library_subdir(kind));
+        if !directory.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let Some(item_kind) = library_kind_for_path(&path) else {
+                continue;
+            };
+            if item_kind != kind {
+                continue;
+            }
+            if let Some(item) = library_item(&path, item_kind) {
+                items.push(item);
+            }
+        }
+    }
+    items.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    Ok(items)
+}
+
+fn unique_library_destination(directory: &Path, file_name: &str) -> PathBuf {
+    let source_name = Path::new(file_name);
+    let raw_stem = source_name
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("recurso");
+    let stem = sanitize_file_stem(raw_stem);
+    let extension = source_name
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    let name_for = |base: &str| {
+        if extension.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}.{extension}")
+        }
+    };
+    let mut candidate = directory.join(name_for(&stem));
+    let mut index = 1;
+    while candidate.exists() {
+        candidate = directory.join(name_for(&format!("{stem}-{index}")));
+        index += 1;
+    }
+    candidate
+}
+
+fn library_import_into(root: &Path, paths: &[String]) -> LibraryImportResult {
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+    let canonical_root = fs::canonicalize(root).ok();
+
+    for raw in paths {
+        let source = PathBuf::from(raw);
+        let Some(name) = source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_string())
+        else {
+            errors.push(format!("{raw}: ruta no válida"));
+            continue;
+        };
+        let Some(kind) = library_kind_for_path(&source) else {
+            errors.push(format!(
+                "{name}: formato no admitido (video, imagen, audio o LUT .cube)"
+            ));
+            continue;
+        };
+        match fs::metadata(&source) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                errors.push(format!("{name}: no es un archivo"));
+                continue;
+            }
+            Err(error) => {
+                errors.push(format!("{name}: {error}"));
+                continue;
+            }
+        }
+        if let (Some(root_canonical), Ok(source_canonical)) =
+            (canonical_root.as_ref(), fs::canonicalize(&source))
+            && source_canonical.starts_with(root_canonical)
+        {
+            errors.push(format!("{name}: ya está en la biblioteca"));
+            continue;
+        }
+        let directory = root.join(library_subdir(kind));
+        if let Err(error) = fs::create_dir_all(&directory) {
+            errors.push(format!("{name}: {error}"));
+            continue;
+        }
+        let destination = unique_library_destination(&directory, &name);
+        match fs::copy(&source, &destination) {
+            Ok(_) => {
+                if let Some(item) = library_item(&destination, kind) {
+                    items.push(item);
+                }
+            }
+            Err(error) => errors.push(format!("{name}: {error}")),
+        }
+    }
+
+    LibraryImportResult { items, errors }
+}
+
+fn library_delete_in(root: &Path, path: &str) -> Result<(), String> {
+    let root_canonical =
+        fs::canonicalize(root).map_err(|_| "La biblioteca permanente no existe.".to_string())?;
+    let candidate = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    if !candidate.starts_with(&root_canonical) {
+        return Err("Solo se pueden borrar archivos de la biblioteca permanente.".to_string());
+    }
+    let metadata = fs::metadata(&candidate).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Solo se pueden borrar archivos de la biblioteca.".to_string());
+    }
+    fs::remove_file(&candidate).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn library_dir() -> Result<String, String> {
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    Ok(root.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn library_scan() -> Result<Vec<LibraryItem>, String> {
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    library_scan_at(&root)
+}
+
+#[tauri::command]
+async fn library_import(paths: Vec<String>) -> Result<LibraryImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = library_root();
+        library_ensure_dirs(&root)?;
+        Ok(library_import_into(&root, &paths))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn scan_library_folder(dir: String) -> Result<Vec<String>, String> {
+    scan_folder_with_extensions(&dir, LIBRARY_ALL_EXTENSIONS)
+}
+
+#[tauri::command]
+fn library_delete(path: String) -> Result<(), String> {
+    let root = library_root();
+    library_delete_in(&root, &path)
 }
 
 fn sanitize_file_stem(name: &str) -> String {
@@ -2831,7 +3177,7 @@ fn start_editor_export(
                 cancelled,
             )
             .map_err(|error| {
-                let _ = fs::remove_file(&titles_path);
+                cleanup_editor_title_files(&titles_path);
                 error
             })?;
             let primary_result = run_ffmpeg_job(
@@ -2848,22 +3194,22 @@ fn start_editor_export(
             );
             let primary_error = match primary_result {
                 Ok(done) => {
-                    let _ = fs::remove_file(&titles_path);
+                    cleanup_editor_title_files(&titles_path);
                     return Ok(done);
                 }
                 Err(JobError::Cancelled) => {
-                    let _ = fs::remove_file(&titles_path);
+                    cleanup_editor_title_files(&titles_path);
                     return Err(JobError::Cancelled);
                 }
                 Err(JobError::Failed(message)) => message,
             };
 
             let Some(fallback_encoder) = fallback_encoder else {
-                let _ = fs::remove_file(&titles_path);
+                cleanup_editor_title_files(&titles_path);
                 return Err(JobError::Failed(primary_error));
             };
             if cancelled.load(Ordering::SeqCst) {
-                let _ = fs::remove_file(&titles_path);
+                cleanup_editor_title_files(&titles_path);
                 return Err(JobError::Cancelled);
             }
             let _ = app.emit(
@@ -2889,11 +3235,11 @@ fn start_editor_export(
             ) {
                 Ok(args) => args,
                 Err(JobError::Cancelled) => {
-                    let _ = fs::remove_file(&titles_path);
+                    cleanup_editor_title_files(&titles_path);
                     return Err(JobError::Cancelled);
                 }
                 Err(JobError::Failed(message)) => {
-                    let _ = fs::remove_file(&titles_path);
+                    cleanup_editor_title_files(&titles_path);
                     return Err(JobError::Failed(format!(
                         "{primary_error}\n\nFallback software:\n{message}"
                     )));
@@ -2911,7 +3257,7 @@ fn start_editor_export(
                 &ffmpeg_path,
                 &[],
             );
-            let _ = fs::remove_file(&titles_path);
+            cleanup_editor_title_files(&titles_path);
             match fallback_result {
                 Ok(done) => Ok(done),
                 Err(JobError::Cancelled) => Err(JobError::Cancelled),
@@ -3088,6 +3434,7 @@ pub fn run() {
             probe_audio,
             generate_thumbnail,
             generate_image_thumbnail,
+            load_custom_font,
             generate_storyboard,
             generate_preview_proxy,
             generate_editor_proxy,
@@ -3113,6 +3460,11 @@ pub fn run() {
             scan_video_folder,
             scan_audio_folder,
             scan_image_folder,
+            scan_library_folder,
+            library_dir,
+            library_scan,
+            library_import,
+            library_delete,
             analyze_audio_loudness,
             analyze_voice_level,
             generate_audio_waveform,
@@ -3190,6 +3542,85 @@ mod tests {
         assert!(files.iter().any(|path| path.ends_with("dos.MOV")));
 
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn library_kind_detection() {
+        assert_eq!(library_kind_for_extension("mp4"), Some("video"));
+        assert_eq!(library_kind_for_extension("MOV"), Some("video"));
+        assert_eq!(library_kind_for_extension("mp3"), Some("audio"));
+        assert_eq!(library_kind_for_extension("flac"), Some("audio"));
+        assert_eq!(library_kind_for_extension("png"), Some("image"));
+        assert_eq!(library_kind_for_extension("SVG"), Some("image"));
+        assert_eq!(library_kind_for_extension("cube"), Some("lut"));
+        assert_eq!(library_kind_for_extension("txt"), None);
+    }
+
+    #[test]
+    fn scan_library_folder_filters_all_library_types() {
+        let directory = std::env::temp_dir().join(format!("vc-library-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        for name in ["a.mp4", "b.png", "c.svg", "d.cube", "e.flac", "f.txt"] {
+            fs::write(directory.join(name), b"x").unwrap();
+        }
+
+        let files = scan_library_folder(directory.to_string_lossy().to_string()).unwrap();
+        assert_eq!(files.len(), 5);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn library_import_scan_and_delete_roundtrip() {
+        let root = std::env::temp_dir().join(format!("vc-library-root-{}", std::process::id()));
+        let sources = std::env::temp_dir().join(format!("vc-library-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sources);
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(sources.join("clip.mp4"), b"video").unwrap();
+        fs::write(sources.join("look.CUBE"), b"lut").unwrap();
+        fs::write(sources.join("notas.txt"), b"x").unwrap();
+        library_ensure_dirs(&root).unwrap();
+
+        let result = library_import_into(
+            &root,
+            &[
+                sources.join("clip.mp4").to_string_lossy().to_string(),
+                sources.join("look.CUBE").to_string_lossy().to_string(),
+                sources.join("notas.txt").to_string_lossy().to_string(),
+            ],
+        );
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.items.iter().any(|item| item.kind == "video"));
+        assert!(result.items.iter().any(|item| item.kind == "lut"));
+        assert!(root.join("videos").join("clip.mp4").is_file());
+        assert!(root.join("luts").join("look.cube").is_file());
+        assert!(sources.join("clip.mp4").is_file());
+
+        let second = library_import_into(
+            &root,
+            &[sources.join("clip.mp4").to_string_lossy().to_string()],
+        );
+        assert_eq!(second.items.len(), 1);
+        assert!(second.items[0].name.contains("clip-1"));
+
+        let inside = library_import_into(&root, &[second.items[0].path.clone()]);
+        assert!(inside.items.is_empty());
+        assert_eq!(inside.errors.len(), 1);
+
+        let items = library_scan_at(&root).unwrap();
+        assert_eq!(items.len(), 3);
+
+        assert!(
+            library_delete_in(&root, &sources.join("clip.mp4").to_string_lossy()).is_err()
+        );
+        library_delete_in(&root, &result.items[0].path).unwrap();
+        assert_eq!(library_scan_at(&root).unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sources);
     }
 
     #[test]

@@ -36,6 +36,7 @@ import type {
   EditorTransitionType,
   EditorViewHandle,
   BuiltinSticker,
+  PreviewAcceleration,
   ReframeAnalysis,
   WaveformData,
 } from "./types";
@@ -116,7 +117,16 @@ import { EditorTransitionDialog } from "./EditorTransitionDialog";
 import { VideoPreview } from "../components/VideoPreview";
 import { TrimModal, type TrimPlacement } from "../components/TrimModal";
 import type { StudioHandoffPayload } from "../studio/types";
-import { dirName, fileName, formatTimecode } from "../lib/format";
+import {
+  notifyLibraryChanged,
+  type LibraryImportResult,
+} from "../library/library";
+import {
+  dirName,
+  encoderKindLabel,
+  fileName,
+  formatTimecode,
+} from "../lib/format";
 import {
   IconChevronDown,
   IconFilm,
@@ -134,6 +144,7 @@ type Props = {
   appBusy: boolean;
   outputDir: string;
   encoderPreference: EncoderPreference;
+  onEncoderPreferenceChange: (preference: EncoderPreference) => void;
   catalog: EncoderCatalog | null;
   onBusyChange: (busy: boolean) => void;
   onCountChange: (count: number) => void;
@@ -241,6 +252,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     appBusy,
     outputDir,
     encoderPreference,
+    onEncoderPreferenceChange,
     catalog,
     onBusyChange,
     onCountChange,
@@ -283,6 +295,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [missing, setMissing] = useState<Set<string>>(new Set());
   const [saveState, setSaveState] = useState<EditorSaveState>("idle");
   const [importing, setImporting] = useState(false);
+  const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [trimClipId, setTrimClipId] = useState<string | null>(null);
   const [libraryTrimAssetId, setLibraryTrimAssetId] = useState<string | null>(
@@ -318,8 +331,63 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [toolsMode, setToolsMode] = useState<ToolsMode>(prefs.toolsMode);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
+  const [acceleration, setAcceleration] =
+    useState<PreviewAcceleration | null>(null);
   const previewHeight = previewHeightFor(previewResolution);
   const advanced = toolsMode === "advanced";
+  const hardwareEncoders =
+    catalog?.encoders.filter(
+      (encoder) =>
+        encoder.available &&
+        encoder.codec === "h264" &&
+        encoder.kind !== "software",
+    ) ?? [];
+  const hardwareAvailable =
+    (acceleration?.preferred.hardware ?? false) ||
+    hardwareEncoders.length > 0;
+  const hardwareLabel = acceleration?.preferred.hardware
+    ? acceleration.preferred.label
+    : [...new Set(hardwareEncoders.map((encoder) => encoderKindLabel(encoder.kind)))]
+        .join(" · ");
+  const usage =
+    encoderPreference === "software"
+      ? {
+          tone: "is-software",
+          title: "En uso: CPU (software)",
+          detail:
+            "x264 / x265 y proxies de vista previa por procesador. Máxima compatibilidad.",
+        }
+      : encoderPreference === "hardware"
+        ? hardwareAvailable
+          ? {
+              tone: "is-hardware",
+              title: `En uso: GPU · ${hardwareLabel || "hardware"}`,
+              detail: acceleration?.preferred.hardware
+                ? `Decodificación ${acceleration.preferred.decoder} · Codificación ${acceleration.preferred.encoder}`
+                : "Exportación y proxies con aceleración por hardware.",
+            }
+          : {
+              tone: "is-software",
+              title: "GPU no disponible · se usará CPU",
+              detail:
+                "No se detectó aceleración por hardware compatible en este equipo.",
+            }
+        : hardwareAvailable
+          ? {
+              tone: "is-hardware",
+              title: "En uso: GPU + CPU (ambos)",
+              detail: `${hardwareLabel || "GPU"} para acelerar y CPU como respaldo automático.${
+                acceleration?.preferred.hardware
+                  ? ` Codificación ${acceleration.preferred.encoder}.`
+                  : ""
+              }`,
+            }
+          : {
+              tone: "is-software",
+              title: "En uso: CPU (sin GPU compatible)",
+              detail:
+                "No se detectó aceleración por hardware; se usa software (libx264).",
+            };
   const editorEncoder = useMemo(() => {
     if (exportFormat.videoCodec === "vp9") {
       return { name: "libvpx-vp9", kind: "software" as const };
@@ -395,6 +463,67 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     onToast,
   });
 
+  useEffect(() => {
+    let disposed = false;
+    invoke<string>("library_dir")
+      .then((root) => {
+        if (!disposed) {
+          setLibraryRoot(root);
+        }
+      })
+      .catch(() => {
+        // La biblioteca permanente es opcional.
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  const savePathToLibrary = useCallback(
+    async (path: string): Promise<string | null> => {
+      try {
+        const result = await invoke<LibraryImportResult>("library_import", {
+          paths: [path],
+        });
+        const item = result.items[0];
+        if (item) {
+          notifyLibraryChanged();
+          return item.path;
+        }
+        onToast(
+          result.errors[0] ??
+            "No se pudo guardar el recurso en la biblioteca permanente.",
+        );
+        return null;
+      } catch (error) {
+        onToast(
+          `No se pudo guardar en la biblioteca permanente: ${String(error)}`,
+        );
+        return null;
+      }
+    },
+    [onToast],
+  );
+
+  const saveAssetToLibrary = useCallback(
+    (path: string) => {
+      void (async () => {
+        const saved = await savePathToLibrary(path);
+        if (saved) {
+          onToast(`Guardado en la biblioteca permanente: ${fileName(saved)}`);
+        }
+      })();
+    },
+    [onToast, savePathToLibrary],
+  );
+
+  const addLibraryPathToTimeline = useCallback((path: string) => {
+    if (!path) {
+      return;
+    }
+    void importPathsRef.current([path], true);
+  }, []);
+
   const pendingExportCount = exportQueue.items.filter(
     (item) =>
       item.status === "pending" ||
@@ -436,6 +565,27 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [settingsMenuOpen]);
+
+  useEffect(() => {
+    if (!settingsMenuOpen) {
+      return;
+    }
+    let disposed = false;
+    invoke<PreviewAcceleration>("preview_acceleration")
+      .then((value) => {
+        if (!disposed) {
+          setAcceleration(value);
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          setAcceleration(null);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [encoderPreference, settingsMenuOpen]);
 
   useEffect(() => {
     selectedClipRef.current = selectedClipId;
@@ -635,7 +785,6 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       setSelectedTitleId(null);
       setSelectedGraphicId(null);
       setActiveTrackId(clip.trackId);
-      setCurrentTime(clip.startSec);
       setPreviewError(null);
     },
     [pausePlayback],
@@ -655,7 +804,6 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       setSelectedTitleId(null);
       setSelectedGraphicId(null);
       setActiveAudioTrackId(clip.trackId);
-      setCurrentTime(clip.startSec);
       setPreviewError(null);
     },
     [pausePlayback],
@@ -1263,7 +1411,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   }, [togglePlay]);
 
   const selectTitle = useCallback(
-    (titleId: string, seek = true) => {
+    (titleId: string) => {
       pausePlayback();
       const title = findTitle(projectRef.current, titleId);
       if (!title) {
@@ -1273,17 +1421,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       setSelectedClipId(null);
       setSelectedAudioClipId(null);
       setSelectedGraphicId(null);
-      if (seek) {
-        setCurrentTime(title.startSec);
-      }
       setPreviewError(null);
     },
     [pausePlayback],
-  );
-
-  const focusTitle = useCallback(
-    (titleId: string) => selectTitle(titleId, false),
-    [selectTitle],
   );
 
   const addTitle = useCallback(() => {
@@ -1360,7 +1500,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   }, [togglePlay]);
 
   const selectGraphic = useCallback(
-    (graphicId: string, seek = true) => {
+    (graphicId: string) => {
       pausePlayback();
       const graphic = (projectRef.current.graphics ?? []).find(
         (item) => item.id === graphicId,
@@ -1372,17 +1512,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       setSelectedClipId(null);
       setSelectedAudioClipId(null);
       setSelectedTitleId(null);
-      if (seek) {
-        setCurrentTime(graphic.startSec);
-      }
       setPreviewError(null);
     },
     [pausePlayback],
-  );
-
-  const focusGraphic = useCallback(
-    (graphicId: string) => selectGraphic(graphicId, false),
-    [selectGraphic],
   );
 
   const addGraphic = useCallback(
@@ -1567,6 +1699,92 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         ),
       }));
       setTransitionClipId(null);
+    },
+    [onToast, projectRef, transitionClipId, update],
+  );
+
+  const toggleClipMuted = useCallback(
+    (clipId: string) => {
+      const current = projectRef.current;
+      const clip = findClip(current, clipId);
+      if (!clip) {
+        return;
+      }
+      if (trackIsLocked(current, clip.trackId)) {
+        onToast("La capa está bloqueada. Desbloquéala para silenciar el clip.");
+        return;
+      }
+      updateClip(clipId, { muted: !clip.muted });
+    },
+    [onToast, projectRef, updateClip],
+  );
+
+  const applyTransitionToTrack = useCallback(
+    (type: EditorTransitionType, durationSec: number) => {
+      const current = projectRef.current;
+      const clip = transitionClipId
+        ? findClip(current, transitionClipId)
+        : null;
+      if (!clip) {
+        setTransitionClipId(null);
+        return;
+      }
+      if (trackIsLocked(current, clip.trackId)) {
+        setTransitionClipId(null);
+        onToast("La capa está bloqueada. Desbloquéala para editar transiciones.");
+        return;
+      }
+      const trackClips = current.clips
+        .filter((item) => item.trackId === clip.trackId)
+        .sort((left, right) => left.startSec - right.startSec);
+      if (trackClips.length < 2) {
+        setTransitionClipId(null);
+        onToast(
+          "La pista necesita al menos dos clips para aplicar transiciones.",
+        );
+        return;
+      }
+      const requested = Math.max(
+        MIN_TRANSITION_SEC,
+        Math.min(durationSec, MAX_TRANSITION_SEC),
+      );
+      const updated = new Map<string, EditorClip>();
+      let previous = trackClips[0];
+      for (let index = 1; index < trackClips.length; index += 1) {
+        const item = trackClips[index];
+        const maxDuration = Math.max(
+          MIN_TRANSITION_SEC,
+          Math.min(
+            MAX_TRANSITION_SEC,
+            clipDuration(previous),
+            clipDuration(item),
+          ),
+        );
+        const appliedDuration = Math.max(
+          MIN_TRANSITION_SEC,
+          Math.min(requested, maxDuration),
+        );
+        const startSec = Math.max(0, clipEnd(previous) - appliedDuration);
+        const nextClip: EditorClip = {
+          ...item,
+          startSec,
+          transitionIn: {
+            type,
+            durationSec: appliedDuration,
+          },
+        };
+        updated.set(nextClip.id, nextClip);
+        previous = nextClip;
+      }
+      update((state) => ({
+        ...state,
+        clips: state.clips.map((item) => updated.get(item.id) ?? item),
+      }));
+      const cuts = trackClips.length - 1;
+      setTransitionClipId(null);
+      onToast(
+        `Transición aplicada a ${cuts} ${cuts === 1 ? "corte" : "cortes"} de la pista.`,
+      );
     },
     [onToast, projectRef, transitionClipId, update],
   );
@@ -2806,7 +3024,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           : selected
             ? [selected]
             : [];
-        await importPathsRef.current(paths, true);
+        await importPathsRef.current(paths, false);
       } catch (error) {
         onToast(`No se pudo abrir el selector: ${String(error)}`);
       }
@@ -3409,6 +3627,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           onAddAsset={addAssetToTimeline}
           onTrimAsset={openLibraryTrim}
           onRemoveAsset={requestRemoveAsset}
+          libraryRoot={libraryRoot}
+          onAddLibraryPath={addLibraryPathToTimeline}
+          onSaveToLibrary={saveAssetToLibrary}
           onSelectTrack={setActiveTrackId}
           onAddTrack={addVideoTrack}
           onRemoveTrack={requestRemoveTrack}
@@ -3512,6 +3733,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             onChangeColorLooks={changeColorLooks}
             onApplyColorToAll={applyColorToAllClips}
             onToast={onToast}
+            libraryRoot={libraryRoot}
+            onSavePathToLibrary={savePathToLibrary}
             advanced={advanced}
           />
         )
@@ -3571,7 +3794,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
               onClick={() => setSettingsMenuOpen((open) => !open)}
               aria-expanded={settingsMenuOpen}
               aria-haspopup="menu"
-              title="Ajustes del editor: lienzo, reproducción y herramientas"
+              title="Ajustes del editor: lienzo, reproducción, CPU/GPU y herramientas"
             >
               <IconSettings size={14} /> Ajustes
               <IconChevronDown size={12} />
@@ -3626,10 +3849,63 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
                   <div className="field-note">
                     Resolución de reproducción de la vista previa. Automática
                     usa proxies de hasta 720p para trabajar fluido con 4K;
-                    Original reproduce el archivo fuente. Los proxies usan
-                    aceleración por hardware NVIDIA (CUDA/NVENC) o AMD
-                    (VA-API/AMF) cuando está disponible y respetan el ajuste
-                    de encoder de Ajustes.
+                    Original reproduce el archivo fuente.
+                  </div>
+                </div>
+
+                <div className="editor-settings-section">
+                  <div className="editor-settings-title">CPU / GPU</div>
+                  <div className={`editor-accel-status ${usage.tone}`}>
+                    <span className="editor-accel-dot" />
+                    <div>
+                      <strong>{usage.title}</strong>
+                      <em>{usage.detail}</em>
+                    </div>
+                  </div>
+                  <div className="editor-usage-options">
+                    {(
+                      [
+                        {
+                          value: "software" as const,
+                          label: "CPU",
+                          desc: "Solo software",
+                        },
+                        {
+                          value: "hardware" as const,
+                          label: "GPU",
+                          desc: "Solo hardware",
+                        },
+                        {
+                          value: "auto" as const,
+                          label: "Ambos",
+                          desc: "GPU + CPU",
+                        },
+                      ] as const
+                    ).map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={encoderPreference === option.value}
+                        className={`editor-settings-option ${
+                          encoderPreference === option.value
+                            ? "is-selected"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          onEncoderPreferenceChange(option.value)
+                        }
+                        title={option.desc}
+                      >
+                        <span>{option.label}</span>
+                        <em>{option.desc}</em>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="field-note">
+                    Afecta a la vista previa, los proxies y las exportaciones
+                    del Editor y del Preparador. Ambos usa la GPU cuando está
+                    disponible y la CPU como respaldo.
                   </div>
                 </div>
 
@@ -3750,7 +4026,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           onTransformSnapshot={snapshot}
           onTransformChange={transformClipLive}
           selectedTitleId={selectedTitleId}
-          onSelectTitle={focusTitle}
+          onSelectTitle={selectTitle}
           onTitleSnapshot={snapshot}
           onTitleChange={moveTitleLive}
           previewResolution={previewResolution}
@@ -3758,7 +4034,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           encoderPreference={encoderPreference}
           onPreviewResolutionChange={setPreviewResolution}
           selectedGraphicId={selectedGraphicId}
-          onSelectGraphic={focusGraphic}
+          onSelectGraphic={selectGraphic}
           onGraphicSnapshot={snapshot}
           onGraphicChange={moveGraphicLive}
         />
@@ -3808,6 +4084,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         onEditTransition={openTransition}
         onVideoFade={changeVideoFade}
         onAudioFade={changeAudioFade}
+        onToggleClipMuted={toggleClipMuted}
         onZoomChange={setPxPerSec}
       />
 
@@ -3828,6 +4105,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             endSec: trimClip.trimEndSec,
           }}
           poster={thumbnails[trimAsset.id]}
+          previewResolution={previewResolution}
           onApply={applyTrimRange}
           onClose={() => setTrimClipId(null)}
           onOpenExternal={() => void openExternal(trimAsset.path)}
@@ -3843,6 +4121,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           maxDurationSec={null}
           initialTrim={null}
           poster={thumbnails[libraryTrimAsset.id]}
+          previewResolution={previewResolution}
           destination={{
             tracks:
               libraryTrimAsset.kind === "audio"
@@ -3891,7 +4170,13 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           clip={transitionClip}
           previous={transitionPrevious}
           transition={transitionClip.transitionIn ?? null}
+          trackClipCount={
+            project.clips.filter(
+              (item) => item.trackId === transitionClip.trackId,
+            ).length
+          }
           onApply={applyTransition}
+          onApplyAll={applyTransitionToTrack}
           onRemove={removeTransition}
           onClose={() => setTransitionClipId(null)}
         />

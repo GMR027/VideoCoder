@@ -300,7 +300,10 @@ export interface EditorTitleClip {
   background: string | null;
   backgroundOpacity: number;
   fontFamily: string;
+  fontPath: string | null;
   bold: boolean;
+  italic: boolean;
+  underline: boolean;
   fadeInSec: number;
   fadeOutSec: number;
 }

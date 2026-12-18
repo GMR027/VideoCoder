@@ -111,6 +111,7 @@ type Props = {
     clipId: string,
     patch: { fadeInSec?: number; fadeOutSec?: number },
   ) => void;
+  onToggleClipMuted: (clipId: string) => void;
   onZoomChange: (value: number) => void;
 };
 
@@ -201,6 +202,7 @@ export function EditorTimeline({
   onEditTransition,
   onVideoFade,
   onAudioFade,
+  onToggleClipMuted,
   onZoomChange,
 }: Props) {
   const projectRef = useRef(project);
@@ -1106,7 +1108,9 @@ export function EditorTimeline({
                             trimmingId === clip.id ? "is-trimming" : ""
                           } ${fadingId === clip.id ? "is-fading" : ""} ${
                             missing.has(clip.assetId) ? "is-missing" : ""
-                          } ${track.locked ? "is-locked" : ""}`}
+                          } ${track.locked ? "is-locked" : ""} ${
+                            clip.muted ? "is-muted" : ""
+                          }`}
                           key={clip.id}
                           style={{
                             left: clip.startSec * pxPerSec,
@@ -1140,8 +1144,47 @@ export function EditorTimeline({
                           )}
                           <div className="timeline-clip-shade" />
                           <div className="timeline-clip-content">
-                            <span className="timeline-clip-name">
-                              {asset?.name ?? "Archivo no encontrado"}
+                            <span className="timeline-clip-title-row">
+                              <span className="timeline-clip-name">
+                                {asset?.name ?? "Archivo no encontrado"}
+                              </span>
+                              {asset?.hasAudio && (
+                                <button
+                                  type="button"
+                                  className={`timeline-clip-mute ${
+                                    clip.muted ? "is-muted" : ""
+                                  }`}
+                                  disabled={track.locked}
+                                  aria-pressed={clip.muted}
+                                  aria-label={
+                                    clip.muted
+                                      ? "Activar audio del clip"
+                                      : "Silenciar clip"
+                                  }
+                                  title={
+                                    track.locked
+                                      ? "Capa bloqueada"
+                                      : clip.muted
+                                        ? "Activar audio del clip"
+                                        : "Silenciar clip"
+                                  }
+                                  onPointerDown={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                  }}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    onToggleClipMuted(clip.id);
+                                  }}
+                                  onKeyDown={(event) => event.stopPropagation()}
+                                >
+                                  {clip.muted ? (
+                                    <IconVolumeOff size={11} />
+                                  ) : (
+                                    <IconVolume size={11} />
+                                  )}
+                                </button>
+                              )}
                             </span>
                             <span className="timeline-clip-meta">
                               {formatTimecode(clipDuration(clip), 0)}

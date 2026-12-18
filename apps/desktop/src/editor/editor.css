@@ -405,6 +405,47 @@
   color: var(--text);
 }
 
+/* Selector Proyecto / Permanente en las bibliotecas de Editor y Estudio */
+
+.library-source-tabs {
+  display: flex;
+  gap: 3px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.library-source-tabs button {
+  flex: 1;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.library-source-tabs button:hover {
+  background: #202226;
+  color: var(--text);
+}
+
+.library-source-tabs button.is-active {
+  border-color: var(--border);
+  background: #24272c;
+  color: var(--text);
+}
+
+.editor-library-permanent-hint,
+.studio-library-permanent-hint {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--dim);
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
 .editor-library-actions .secondary-button {
   flex: 1;
   justify-content: center;
@@ -458,6 +499,10 @@
   opacity: 0.62;
 }
 
+.asset-card.is-used {
+  border-color: rgba(143, 175, 146, 0.18);
+}
+
 .asset-card.is-audio .asset-thumb {
   background: rgba(143, 175, 146, 0.1);
   color: var(--success);
@@ -469,6 +514,7 @@
 }
 
 .asset-thumb {
+  position: relative;
   display: flex;
   width: 56px;
   height: 36px;
@@ -479,6 +525,21 @@
   border-radius: 6px;
   background: #111316;
   color: var(--dim);
+}
+
+.asset-used-badge {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  display: grid;
+  width: 14px;
+  height: 14px;
+  place-items: center;
+  border: 1px solid rgba(10, 12, 14, 0.65);
+  border-radius: 50%;
+  background: var(--success);
+  color: #101214;
+  pointer-events: none;
 }
 
 .asset-thumb img {
@@ -520,17 +581,25 @@
 
 .asset-add,
 .asset-remove,
-.asset-trim {
+.asset-trim,
+.asset-save {
   opacity: 0;
 }
 
 .asset-card:hover .asset-add,
 .asset-card:hover .asset-remove,
 .asset-card:hover .asset-trim,
+.asset-card:hover .asset-save,
 .asset-add:focus-visible,
 .asset-remove:focus-visible,
-.asset-trim:focus-visible {
+.asset-trim:focus-visible,
+.asset-save:focus-visible {
   opacity: 1;
+}
+
+.asset-card .asset-save:hover:not(:disabled) {
+  background: rgba(143, 175, 146, 0.12);
+  color: var(--success);
 }
 
 .asset-card .asset-remove:hover:not(:disabled) {
@@ -1709,6 +1778,66 @@
   border-color: var(--border-strong);
 }
 
+.title-font-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.title-font-clear {
+  margin-top: 0;
+  font-size: 10px;
+}
+
+.title-style-grid {
+  align-items: center;
+}
+
+.title-format-group {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.title-format-button {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #141619;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.title-format-button:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.title-format-button.is-active {
+  border-color: var(--accent-2);
+  background: rgba(169, 180, 194, 0.14);
+  color: var(--text);
+}
+
+.title-format-button.is-bold {
+  font-weight: 700;
+}
+
+.title-format-button.is-italic {
+  font-style: italic;
+}
+
+.title-format-button.is-underline {
+  text-decoration: underline;
+}
+
 .field-row input[type="color"] {
   width: 42px;
   height: 26px;
@@ -2292,7 +2421,16 @@
   padding: 5px 7px;
 }
 
+.timeline-clip-title-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .timeline-clip-name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   color: var(--text);
   font-size: 9px;
@@ -2300,6 +2438,49 @@
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.timeline-clip-mute {
+  display: inline-grid;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 4px;
+  background: rgba(12, 14, 19, 0.65);
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    color 0.12s ease,
+    border-color 0.12s ease,
+    background 0.12s ease;
+}
+
+.timeline-clip-mute:hover:not(:disabled) {
+  border-color: var(--accent-2);
+  background: rgba(12, 14, 19, 0.9);
+  color: var(--text);
+}
+
+.timeline-clip-mute.is-muted {
+  border-color: rgba(201, 138, 138, 0.7);
+  background: rgba(201, 138, 138, 0.24);
+  color: #f2b8b8;
+}
+
+.timeline-clip-mute:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.timeline-clip.is-muted .timeline-clip-shade {
+  background: linear-gradient(
+    90deg,
+    rgba(10, 11, 13, 0.86),
+    rgba(74, 36, 36, 0.22)
+  );
 }
 
 .timeline-clip-meta {
@@ -2806,6 +2987,16 @@
   flex-wrap: wrap;
   gap: 5px;
   margin-top: 8px;
+}
+
+.editor-transition-actions {
+  flex-wrap: wrap;
+}
+
+.editor-transition-all-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .timeline-chip-button {
@@ -3712,6 +3903,23 @@
   text-overflow: ellipsis;
 }
 
+.color-lut-library {
+  margin-top: 6px;
+}
+
+.color-lut-library-title {
+  margin-bottom: 3px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.color-look-apply.is-active {
+  color: var(--accent-2);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 
 /* Editor con paneles laterales a pantalla completa: biblioteca/capas a la
    izquierda e inspector a la derecha, dejando el centro para la vista previa
@@ -4152,6 +4360,12 @@
 .editor-settings-options {
   display: grid;
   grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.editor-usage-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 5px;
 }
 

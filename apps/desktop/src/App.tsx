@@ -11,6 +11,7 @@ import type {
   EncodePlan,
   EncodeProgress,
   EncoderCatalog,
+  EncoderPreference,
   FillMode,
   MediaInfo,
   Orientation,
@@ -45,6 +46,7 @@ import { EditorView } from "./editor/EditorView";
 import type { EditorViewHandle } from "./editor/types";
 import { StudioView } from "./studio/StudioView";
 import type { StudioHandoffPayload, StudioViewHandle } from "./studio/types";
+import { LibraryView, type LibraryViewHandle } from "./library/LibraryView";
 import {
   IconArrowRight,
   IconFilm,
@@ -107,7 +109,7 @@ export default function App() {
     poster?: string | null;
   } | null>(null);
   const [view, setView] = useState<
-    "individual" | "queue" | "editor" | "studio"
+    "individual" | "queue" | "editor" | "studio" | "library"
   >("individual");
   const [queueCount, setQueueCount] = useState(0);
   const [queueBusy, setQueueBusy] = useState(false);
@@ -127,6 +129,7 @@ export default function App() {
   const queueRef = useRef<QueueViewHandle>(null);
   const editorRef = useRef<EditorViewHandle>(null);
   const studioRef = useRef<StudioViewHandle>(null);
+  const libraryRef = useRef<LibraryViewHandle>(null);
   const viewRef = useRef(view);
 
   useEffect(() => {
@@ -431,6 +434,13 @@ export default function App() {
             if (viewRef.current === "queue") {
               if (event.payload.paths.length > 0) {
                 queueRef.current?.addPaths(event.payload.paths);
+              }
+              return;
+            }
+
+            if (viewRef.current === "library") {
+              if (event.payload.paths.length > 0) {
+                libraryRef.current?.importPaths(event.payload.paths);
               }
               return;
             }
@@ -978,11 +988,40 @@ export default function App() {
     setView("editor");
   }, []);
 
+  const addLibraryToEditor = useCallback((path: string) => {
+    if (!path) {
+      return;
+    }
+    setView("editor");
+    editorRef.current?.addPaths([path]);
+  }, []);
+
+  const addLibraryToStudio = useCallback((path: string) => {
+    if (!path) {
+      return;
+    }
+    setView("studio");
+    studioRef.current?.addPaths([path]);
+  }, []);
+
   const saveSettings = useCallback(async (next: Settings) => {
     await invoke("set_settings", { settings: next });
     setSettings(next);
     setSettingsOpen(false);
   }, []);
+
+  const changeEncoderPreference = useCallback(
+    async (preference: EncoderPreference) => {
+      const next = { ...currentSettings, encoderPreference: preference };
+      try {
+        await invoke("set_settings", { settings: next });
+        setSettings(next);
+      } catch (err) {
+        setToast(`No se pudo guardar el uso de CPU/GPU: ${String(err)}`);
+      }
+    },
+    [currentSettings],
+  );
 
   const removeMedia = useCallback(() => {
     if (busyRef.current) {
@@ -1157,6 +1196,13 @@ export default function App() {
               <span className="tab-badge">{studioClipCount}</span>
             )}
             {studioBusy && <span className="tab-live" />}
+          </button>
+          <button
+            type="button"
+            className={`view-tab ${view === "library" ? "is-active" : ""}`}
+            onClick={() => setView("library")}
+          >
+            Biblioteca
           </button>
         </div>
       </nav>
@@ -1559,6 +1605,9 @@ export default function App() {
           }
           outputDir={settings?.outputDir ?? ""}
           encoderPreference={currentSettings.encoderPreference}
+          onEncoderPreferenceChange={(preference) =>
+            void changeEncoderPreference(preference)
+          }
           catalog={catalog}
           onBusyChange={setEditorBusy}
           onCountChange={setEditorClipCount}
@@ -1584,6 +1633,19 @@ export default function App() {
           onCountChange={setStudioClipCount}
           onSendToEditor={sendStudioToEditor}
           onToast={setToast}
+        />
+      </div>
+
+      <div
+        className={`view-container ${view === "library" ? "" : "view-hidden"}`}
+      >
+        <LibraryView
+          ref={libraryRef}
+          active={view === "library"}
+          dragging={dragging}
+          onToast={setToast}
+          onAddToEditor={addLibraryToEditor}
+          onAddToStudio={addLibraryToStudio}
         />
       </div>
 

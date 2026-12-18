@@ -52,6 +52,7 @@ import {
   videoClipAudioGainAt,
 } from "./project";
 import { formatTimecode } from "../lib/format";
+import { registerCustomFont } from "../lib/customFonts";
 import {
   AUTO_PREVIEW_HEIGHT,
   PREVIEW_RESOLUTIONS,
@@ -214,6 +215,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     const resolutionMenuRef = useRef<HTMLDivElement | null>(null);
     const [acceleration, setAcceleration] =
       useState<PreviewAcceleration | null>(null);
+    const [, setFontRevision] = useState(0);
     const [playbackStats, setPlaybackStats] = useState<PlaybackStats | null>(
       null,
     );
@@ -287,6 +289,34 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         setProxyReadyName(null);
       }
     }, [playing]);
+
+    useEffect(() => {
+      let disposed = false;
+      const customTitles = project.titles.filter(
+        (title) => title.fontPath && title.fontFamily,
+      );
+      if (customTitles.length === 0) {
+        return;
+      }
+      void (async () => {
+        let loaded = false;
+        for (const title of customTitles) {
+          if (!title.fontPath) {
+            continue;
+          }
+          const ok = await registerCustomFont(title.fontPath, title.fontFamily);
+          if (ok) {
+            loaded = true;
+          }
+        }
+        if (!disposed && loaded) {
+          setFontRevision((value) => value + 1);
+        }
+      })();
+      return () => {
+        disposed = true;
+      };
+    }, [project.titles]);
 
     useEffect(() => {
       let disposed = false;
@@ -1814,6 +1844,8 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                         )
                       : "transparent",
                     fontWeight: title.bold ? 700 : 400,
+                    fontStyle: title.italic ? "italic" : "normal",
+                    textDecoration: title.underline ? "underline" : "none",
                     fontFamily: `"${title.fontFamily}", sans-serif`,
                     opacity,
                     pointerEvents: "auto",

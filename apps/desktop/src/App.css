@@ -2592,6 +2592,53 @@ input:focus-visible,
   line-height: 1.4;
 }
 
+.settings-usage {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--muted);
+}
+
+.settings-usage-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 6px currentColor;
+}
+
+.settings-usage.is-hardware .settings-usage-dot {
+  color: var(--success);
+}
+
+.settings-usage.is-software .settings-usage-dot {
+  color: var(--warning);
+  box-shadow: none;
+}
+
+.settings-usage strong {
+  display: block;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.settings-usage em {
+  display: block;
+  margin-top: 2px;
+  color: var(--dim);
+  font-size: 9.5px;
+  font-style: normal;
+  line-height: 1.4;
+}
+
 .settings-encoders {
   margin-top: 10px;
   color: var(--dim);

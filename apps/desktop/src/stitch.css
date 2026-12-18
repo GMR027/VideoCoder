@@ -1686,6 +1686,52 @@ body::before {
   gap: 12px;
 }
 
+.trim-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.trim-quality {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.trim-quality select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  outline: none;
+  background: #121315;
+  color: var(--text);
+  font-size: 11px;
+}
+
+.trim-quality select:focus {
+  border-color: var(--border-strong);
+}
+
+.trim-proxy-badge {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  background: rgba(12, 14, 19, 0.82);
+  color: var(--muted);
+  font-size: 10px;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+
 .trim-title-group {
   display: flex;
   align-items: center;

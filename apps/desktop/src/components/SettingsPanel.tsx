@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   EncoderCatalog,
   EncoderPreference,
   Settings,
 } from "../types";
+import type { PreviewAcceleration } from "../editor/types";
 import { encoderKindLabel } from "../lib/format";
 import {
   IconFolder,
@@ -30,18 +31,18 @@ const encoderOptions: Array<{
 }> = [
   {
     value: "auto",
-    label: "Automático",
-    desc: "Usa hardware (NVIDIA/AMD/Intel) si está disponible y cae a software si hace falta, también en la vista previa.",
+    label: "Ambos (GPU + CPU)",
+    desc: "Usa la GPU (NVIDIA/AMD/Intel) si está disponible y la CPU como respaldo, también en la vista previa.",
   },
   {
     value: "hardware",
-    label: "Hardware",
-    desc: "VA-API, NVENC, AMF o QSV. Acelera exportación y proxies de vista previa.",
+    label: "GPU (hardware)",
+    desc: "Fuerza VA-API, NVENC, AMF o QSV para exportar y generar proxies.",
   },
   {
     value: "software",
-    label: "Software",
-    desc: "x264 / x265 y proxies de vista previa por CPU. Más lento, máxima compatibilidad.",
+    label: "CPU (software)",
+    desc: "Fuerza x264 / x265 y proxies por CPU. Máxima compatibilidad.",
   },
 ];
 
@@ -55,10 +56,30 @@ export function SettingsPanel({
   const [draft, setDraft] = useState<Settings>(settings);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [acceleration, setAcceleration] =
+    useState<PreviewAcceleration | null>(null);
 
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
+
+  useEffect(() => {
+    let disposed = false;
+    invoke<PreviewAcceleration>("preview_acceleration")
+      .then((value) => {
+        if (!disposed) {
+          setAcceleration(value);
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          setAcceleration(null);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [settings.encoderPreference]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -128,6 +149,46 @@ export function SettingsPanel({
   ];
   const hardwareLabel =
     hardwareKinds.length > 0 ? hardwareKinds.join(" · ") : "no disponible";
+  const gpuAvailable =
+    (acceleration?.preferred.hardware ?? false) || (hardware?.length ?? 0) > 0;
+  const gpuLabel = acceleration?.preferred.hardware
+    ? acceleration.preferred.label
+    : hardwareLabel;
+  const usage =
+    draft.encoderPreference === "software"
+      ? {
+          tone: "is-software",
+          title: "En uso: CPU (software)",
+          detail:
+            "x264 / x265 y proxies de vista previa por procesador. Máxima compatibilidad.",
+        }
+      : draft.encoderPreference === "hardware"
+        ? gpuAvailable
+          ? {
+              tone: "is-hardware",
+              title: `En uso: GPU · ${gpuLabel}`,
+              detail: acceleration?.preferred.hardware
+                ? `Decodificación ${acceleration.preferred.decoder} · Codificación ${acceleration.preferred.encoder}`
+                : "Exportación y proxies con aceleración por hardware.",
+            }
+          : {
+              tone: "is-software",
+              title: "GPU no disponible · se usará CPU",
+              detail:
+                "No se detectó aceleración por hardware compatible en este equipo.",
+            }
+        : gpuAvailable
+          ? {
+              tone: "is-hardware",
+              title: "En uso: GPU + CPU (ambos)",
+              detail: `${gpuLabel} para acelerar y CPU como respaldo automático.`,
+            }
+          : {
+              tone: "is-software",
+              title: "En uso: CPU (sin GPU compatible)",
+              detail:
+                "No se detectó aceleración por hardware; se usa software (libx264).",
+            };
   const ffmpegLabel = catalog
     ? catalog.ffmpegVersion.replace(/\s+Copyright.*$/i, "")
     : "Detectando FFmpeg…";
@@ -189,7 +250,14 @@ export function SettingsPanel({
         </div>
 
         <div className="field">
-          <div className="field-label">Encoder</div>
+          <div className="field-label">CPU / GPU (encoder)</div>
+          <div className={`settings-usage ${usage.tone}`}>
+            <span className="settings-usage-dot" />
+            <div>
+              <strong>{usage.title}</strong>
+              <em>{usage.detail}</em>
+            </div>
+          </div>
           <div className="encoder-choice">
             {encoderOptions.map((option) => (
               <button
