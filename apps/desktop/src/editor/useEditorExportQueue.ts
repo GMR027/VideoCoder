@@ -328,6 +328,7 @@ export function useEditorExportQueue({
             status: "error",
             error: event.payload.message,
             progress: null,
+            note: undefined,
           });
           activeJobRef.current = null;
           setRunningBoth(false);

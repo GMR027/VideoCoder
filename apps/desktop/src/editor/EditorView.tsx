@@ -3683,6 +3683,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             onToast={onToast}
             libraryRoot={libraryRoot}
             onSavePathToLibrary={savePathToLibrary}
+            catalog={catalog}
             advanced={advanced}
           />
         )

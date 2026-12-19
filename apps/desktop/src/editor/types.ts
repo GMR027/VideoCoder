@@ -1,4 +1,8 @@
-import type { MediaInfo, VoiceLevelPreset } from "../types";
+import type {
+  MediaInfo,
+  StabilizationSettings,
+  VoiceLevelPreset,
+} from "../types";
 import type { StudioHandoffPayload } from "../studio/types";
 
 export type EditorFit = "fit" | "fill" | "blur";
@@ -252,6 +256,7 @@ export interface EditorClip {
   chromaKey: EditorChromaKey;
   lutPath: string | null;
   lutIntensity: number;
+  stabilization: StabilizationSettings;
 }
 
 export interface EditorVideoTrack {

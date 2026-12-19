@@ -14,6 +14,9 @@ import { AudioLevelTools } from "./AudioLevelTools";
 import { VoiceLevelControls } from "./VoiceLevelControls";
 import { ColorPanel } from "./ColorPanel";
 import { SpeedRampEditor } from "./SpeedRampEditor";
+import { StabilizationControls } from "../components/StabilizationControls";
+import { defaultStabilization } from "../lib/stabilization";
+import type { EncoderCatalog } from "../types";
 import { InspectorSection, useInspectorPanelLayout } from "./InspectorSection";
 import { InspectorTabs } from "./InspectorTabs";
 import {
@@ -78,6 +81,7 @@ type Props = {
   onToast?: (message: string) => void;
   libraryRoot?: string | null;
   onSavePathToLibrary?: (path: string) => Promise<string | null>;
+  catalog: EncoderCatalog | null;
   advanced: boolean;
 };
 
@@ -101,6 +105,7 @@ const CLIP_SECTION_DEFAULTS = [
   "geometry",
   "chroma",
   "autoreframe",
+  "stabilization",
 ];
 
 export function EditorInspector({
@@ -129,6 +134,7 @@ export function EditorInspector({
   onToast,
   libraryRoot,
   onSavePathToLibrary,
+  catalog,
   advanced,
 }: Props) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("project");
@@ -150,6 +156,7 @@ export function EditorInspector({
     isBaseTrack(project, clip.trackId)
       ? ["autoreframe"]
       : []),
+    ...(clip && asset?.kind === "video" ? ["stabilization"] : []),
   ];
   const clipLayout = useInspectorPanelLayout(
     "clip",
@@ -1511,6 +1518,29 @@ export function EditorInspector({
                     El análisis se guarda en caché por archivo y rango. El
                     resultado es editable como cualquier keyframe.
                   </div>
+                </InspectorSection>
+              )}
+
+              {asset?.kind === "video" && (
+                <InspectorSection
+                  id="stabilization"
+                  title="Estabilización de imagen"
+                  layout={clipLayout}
+                >
+                  <StabilizationControls
+                    value={clip.stabilization ?? defaultStabilization()}
+                    onChange={(stabilization) =>
+                      onChangeClip({ stabilization })
+                    }
+                    catalog={catalog}
+                    disabled={locked}
+                    showAdvanced={advanced}
+                    analyzeRequest={{
+                      path: asset.path,
+                      startSec: clip.trimStartSec,
+                      durationSec: Math.max(0.01, sourceSpan),
+                    }}
+                  />
                 </InspectorSection>
               )}
               </>

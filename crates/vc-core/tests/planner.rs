@@ -122,6 +122,8 @@ fn catalog(hardware: bool, software: bool) -> EncoderCatalog {
         ffmpeg_path: "/usr/bin/ffmpeg".to_string(),
         ffmpeg_version: "test".to_string(),
         has_tonemap: true,
+        has_vidstab: true,
+        has_deshake: true,
         encoders,
     }
 }

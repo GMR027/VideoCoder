@@ -1,4 +1,8 @@
-import type { EncodePlan } from "../types";
+import type { EncodePlan, StabilizationSettings } from "../types";
+import {
+  isStabilizationActive,
+  stabilizationPresetLabel,
+} from "../lib/stabilization";
 import {
   encoderKindLabel,
   encoderNameLabel,
@@ -15,9 +19,15 @@ type Props = {
   plan: EncodePlan | null;
   loading: boolean;
   onTrim: () => void;
+  stabilization?: StabilizationSettings | null;
 };
 
-export function PlanSummary({ plan, loading, onTrim }: Props) {
+export function PlanSummary({
+  plan,
+  loading,
+  onTrim,
+  stabilization = null,
+}: Props) {
   if (!plan && loading) {
     return (
       <section className="panel plan-card">
@@ -125,6 +135,11 @@ export function PlanSummary({ plan, loading, onTrim }: Props) {
           </span>
         )}
         {plan.tonemap && <span className="plan-flag is-accent">HDR → SDR</span>}
+        {isStabilizationActive(stabilization) && (
+          <span className="plan-flag is-accent">
+            Estabilización {stabilizationPresetLabel(stabilization!.preset)}
+          </span>
+        )}
         {plan.trimSec != null && (
           <button
             type="button"

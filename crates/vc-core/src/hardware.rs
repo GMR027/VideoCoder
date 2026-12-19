@@ -43,6 +43,10 @@ pub struct EncoderCatalog {
     pub ffmpeg_path: String,
     pub ffmpeg_version: String,
     pub has_tonemap: bool,
+    #[serde(default)]
+    pub has_vidstab: bool,
+    #[serde(default)]
+    pub has_deshake: bool,
     pub encoders: Vec<EncoderInfo>,
 }
 
@@ -88,7 +92,10 @@ pub fn detect_encoders() -> Result<EncoderCatalog> {
     let ffmpeg_path_string = ffmpeg_path.to_string_lossy().to_string();
     let version = tool_version(&ffmpeg_path_string);
     let listed = list_encoder_names(&ffmpeg_path)?;
-    let has_tonemap = check_filters(&ffmpeg_path);
+    let filters = check_filters(&ffmpeg_path);
+    let has_tonemap = filters.tonemap && filters.zscale;
+    let has_vidstab = filters.vidstabdetect && filters.vidstabtransform;
+    let has_deshake = filters.deshake;
 
     let candidates = [
         ("h264_nvenc", "h264", EncoderKind::Nvenc),
@@ -136,6 +143,8 @@ pub fn detect_encoders() -> Result<EncoderCatalog> {
         ffmpeg_path: ffmpeg_path_string,
         ffmpeg_version: version,
         has_tonemap,
+        has_vidstab,
+        has_deshake,
         encoders,
     })
 }
@@ -182,27 +191,37 @@ fn list_encoder_names(ffmpeg: &Path) -> Result<HashSet<String>> {
     Ok(names)
 }
 
-fn check_filters(ffmpeg: &Path) -> bool {
+#[derive(Debug, Clone, Copy, Default)]
+struct FilterSupport {
+    tonemap: bool,
+    zscale: bool,
+    vidstabdetect: bool,
+    vidstabtransform: bool,
+    deshake: bool,
+}
+
+fn check_filters(ffmpeg: &Path) -> FilterSupport {
     let Ok(output) = Command::new(ffmpeg)
         .args(["-hide_banner", "-filters"])
         .output()
     else {
-        return false;
+        return FilterSupport::default();
     };
 
-    let mut has_tonemap = false;
-    let mut has_zscale = false;
+    let mut support = FilterSupport::default();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         for token in line.split_whitespace() {
-            if token == "tonemap" {
-                has_tonemap = true;
-            }
-            if token == "zscale" {
-                has_zscale = true;
+            match token {
+                "tonemap" => support.tonemap = true,
+                "zscale" => support.zscale = true,
+                "vidstabdetect" => support.vidstabdetect = true,
+                "vidstabtransform" => support.vidstabtransform = true,
+                "deshake" => support.deshake = true,
+                _ => {}
             }
         }
     }
-    has_tonemap && has_zscale
+    support
 }
 
 fn test_encoder(ffmpeg: &Path, name: &str) -> bool {

@@ -6,6 +6,7 @@ use crate::graphics::{
     EditorGraphic, EditorGraphicKind, color_to_ffmpeg, graphic_pixel_box, graphic_svg,
     validate_graphic,
 };
+use crate::stabilize::StabilizationSettings;
 use crate::util::{even, filter_path};
 use crate::watermark::WatermarkOverlay;
 use serde::{Deserialize, Serialize};
@@ -656,6 +657,8 @@ pub struct EditorClip {
     pub speed: f64,
     #[serde(default)]
     pub speed_keyframes: Vec<EditorSpeedKeyframe>,
+    #[serde(default)]
+    pub stabilization: StabilizationSettings,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1163,6 +1166,35 @@ pub fn build_editor_args_with_encoder_and_format(
     output_format: EditorOutputFormat,
     output: &Path,
 ) -> Result<Vec<String>> {
+    build_editor_args_with_encoder_format_and_stabilization(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        watermark,
+        encoder_name,
+        output_format,
+        &HashMap::new(),
+        output,
+    )
+}
+
+/// Igual que `build_editor_args_with_encoder_and_format`, pero inserta un
+/// filtro de estabilización al inicio de la cadena de cada clip (por `clip.id`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_encoder_format_and_stabilization(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    encoder_name: &str,
+    output_format: EditorOutputFormat,
+    stabilization_filters: &HashMap<String, String>,
+    output: &Path,
+) -> Result<Vec<String>> {
     validate_editor_project(project)?;
     let output_format = output_format.normalized()?;
     let encoder_codec = if encoder_name.contains("265") || encoder_name.contains("hevc") {
@@ -1288,6 +1320,7 @@ pub fn build_editor_args_with_encoder_and_format(
         &prepared_graphics,
         watermark_input,
         hardware_upload,
+        stabilization_filters,
         output,
     )?;
 
@@ -2128,6 +2161,7 @@ fn build_video_graph(
     graphics: &[PreparedGraphic],
     watermark: Option<(&WatermarkOverlay, usize)>,
     hardware_upload: bool,
+    stabilization_filters: &HashMap<String, String>,
     output: &Path,
 ) -> Result<String> {
     let mut graph =
@@ -2241,6 +2275,27 @@ fn build_video_graph(
         } else {
             normalized_speed_points(&clip.speed_keyframes)
         };
+        let stabilization_filter = if is_image {
+            None
+        } else {
+            stabilization_filters
+                .get(&clip.id)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|filter| !filter.is_empty())
+        };
+        let tonemap_before_stabilization = stabilization_filter.is_some() && entry.asset.is_hdr;
+        let source_prefix = if tonemap_before_stabilization {
+            format!(
+                "[{index}:v]{tonemap_filter},{},",
+                stabilization_filter.unwrap_or_default()
+            )
+        } else {
+            match stabilization_filter {
+                Some(filter) => format!("[{index}:v]{filter},"),
+                None => format!("[{index}:v]"),
+            }
+        };
         let mut chain = if !speed_points.is_empty() {
             let remap_label = format!("vremap{index}");
             let step_source = source_span / SPEED_RAMP_STEPS as f64;
@@ -2248,7 +2303,7 @@ fn build_video_graph(
                 .map(|step| format!("[vs{step}]"))
                 .collect::<String>();
             graph.push_str(&format!(
-                ";[{index}:v]split={SPEED_RAMP_STEPS}{split_outputs}"
+                ";{source_prefix}split={SPEED_RAMP_STEPS}{split_outputs}"
             ));
             let mut concat_inputs = String::new();
             for step in 0..SPEED_RAMP_STEPS {
@@ -2270,11 +2325,11 @@ fn build_video_graph(
             ));
             format!("[{remap_label}]setpts=PTS-STARTPTS")
         } else if (speed - 1.0).abs() >= 0.0005 {
-            format!("[{index}:v]setpts=(PTS-STARTPTS)/{speed:.4}")
+            format!("{source_prefix}setpts=(PTS-STARTPTS)/{speed:.4}")
         } else {
-            format!("[{index}:v]setpts=PTS-STARTPTS")
+            format!("{source_prefix}setpts=PTS-STARTPTS")
         };
-        if entry.asset.is_hdr {
+        if entry.asset.is_hdr && !tonemap_before_stabilization {
             chain.push(',');
             chain.push_str(&tonemap_filter);
         }
@@ -3403,6 +3458,7 @@ mod tests {
                     chroma_key: EditorChromaKey::default(),
                     lut_path: None,
                     lut_intensity: 100.0,
+                    stabilization: StabilizationSettings::default(),
                 },
                 EditorClip {
                     id: "c2".into(),
@@ -3439,6 +3495,7 @@ mod tests {
                     chroma_key: EditorChromaKey::default(),
                     lut_path: None,
                     lut_intensity: 100.0,
+                    stabilization: StabilizationSettings::default(),
                 },
             ],
             audio_tracks: vec![],
@@ -3469,6 +3526,117 @@ mod tests {
     #[test]
     fn duration_is_timeline_end() {
         assert!((editor_duration(&project()) - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn estabilizacion_hdr_aplica_tonemap_antes_del_filtro() {
+        let mut project = project();
+        project.assets[0].is_hdr = true;
+        let mut filters = HashMap::new();
+        filters.insert(
+            "c1".to_string(),
+            "vidstabtransform=input='/tmp/c1.trf':smoothing=15".to_string(),
+        );
+        let output = PathBuf::from("/tmp/salida.mp4");
+        let args = build_editor_args_with_encoder_and_stabilization_for_test(
+            &project,
+            &filters,
+            &output,
+        );
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        let tonemap = graph.find("zscale=t=linear").unwrap();
+        let stabilize = graph.find("vidstabtransform=input='/tmp/c1.trf'").unwrap();
+        assert!(tonemap < stabilize);
+        let after = &graph[stabilize..];
+        assert!(after.contains(",setpts=PTS-STARTPTS"));
+        assert_eq!(graph.matches("zscale=t=linear").count(), 1);
+        assert!(graph.contains("vidstabtransform=input='/tmp/c1.trf':smoothing=15,setpts=PTS-STARTPTS"));
+    }
+
+    fn build_editor_args_with_encoder_and_stabilization_for_test(
+        project: &EditorProject,
+        filters: &HashMap<String, String>,
+        output: &Path,
+    ) -> Vec<String> {
+        build_editor_args_with_encoder_format_and_stabilization(
+            project,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx264",
+            EditorOutputFormat::default(),
+            filters,
+            output,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stabilization_filter_se_inserta_al_inicio_de_cada_clip() {
+        let project = project();
+        let mut filters = HashMap::new();
+        filters.insert(
+            "c1".to_string(),
+            "vidstabtransform=input='/tmp/c1.trf':smoothing=15".to_string(),
+        );
+        filters.insert(
+            "c2".to_string(),
+            "deshake=rx=16:ry=16".to_string(),
+        );
+        let output = PathBuf::from("/tmp/salida.mp4");
+        let args = build_editor_args_with_encoder_format_and_stabilization(
+            &project,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx264",
+            EditorOutputFormat::default(),
+            &filters,
+            &output,
+        )
+        .unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains(
+            "[0:v]vidstabtransform=input='/tmp/c1.trf':smoothing=15,setpts=PTS-STARTPTS"
+        ));
+        assert!(graph.contains("[1:v]deshake=rx=16:ry=16,setpts=PTS-STARTPTS"));
+        // La imagen no recibe el filtro aunque exista una entrada en el mapa.
+        let mut with_image = filters.clone();
+        with_image.insert("c2".to_string(), "vidstabtransform=input='/tmp/x.trf'".to_string());
+        let mut project_image = project.clone();
+        project_image.assets[1].kind = EditorAssetKind::Image;
+        project_image.assets[1].path = "/tmp/logo.png".into();
+        let image_args = build_editor_args_with_encoder_format_and_stabilization(
+            &project_image,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx264",
+            EditorOutputFormat::default(),
+            &with_image,
+            &output,
+        )
+        .unwrap();
+        let image_graph = image_args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| image_args[index + 1].clone())
+            .unwrap();
+        assert!(!image_graph.contains("[1:v]vidstabtransform"));
     }
 
     #[test]

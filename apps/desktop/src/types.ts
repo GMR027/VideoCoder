@@ -27,6 +27,44 @@ export interface VoiceLevelAnalysis {
   suggestedPreset: VoiceLevelPreset;
 }
 
+export type StabilizationPreset =
+  | "off"
+  | "soft"
+  | "balanced"
+  | "strong"
+  | "action"
+  | "tripod";
+
+export type StabilizationCrop = "keep" | "black";
+
+export type StabilizationInterpolation =
+  | "none"
+  | "linear"
+  | "bilinear"
+  | "bicubic";
+
+export interface StabilizationSettings {
+  preset: StabilizationPreset;
+  smoothing?: number | null;
+  zoom?: number | null;
+  crop?: StabilizationCrop | null;
+  maxShift?: number | null;
+  maxAngle?: number | null;
+  interpolation?: StabilizationInterpolation | null;
+  tripod?: boolean | null;
+}
+
+export interface StabilizationAnalysis {
+  engine: "vidstab" | "deshake";
+  durationSec: number;
+  framesAnalyzed: number;
+  meanMotionPx: number;
+  peakMotionPx: number;
+  jitterPx: number;
+  shakeScore: number;
+  suggestedPreset: StabilizationPreset;
+}
+
 export interface TrimRange {
   startSec: number;
   endSec: number;
@@ -150,6 +188,8 @@ export interface EncoderCatalog {
   ffmpegPath: string;
   ffmpegVersion: string;
   hasTonemap: boolean;
+  hasVidstab: boolean;
+  hasDeshake: boolean;
   encoders: EncoderInfo[];
 }
 
@@ -186,6 +226,7 @@ export interface EncodePlan {
   pixFmt: string;
   filters: string[];
   filterComplex: string | null;
+  preFilter?: string | null;
   blur: boolean;
   tonemap: boolean;
   sourceHdr: boolean;
@@ -218,6 +259,7 @@ export interface Settings {
   encoderPreference: EncoderPreference;
   watermark: WatermarkSettings;
   voiceLeveling: VoiceLevelPreset;
+  stabilization: StabilizationSettings;
 }
 
 export interface EncodeProgress {
@@ -273,6 +315,7 @@ export interface BatchJob {
   inputPath?: string;
   fill?: FillMode;
   trim?: TrimRange | null;
+  stabilization?: StabilizationSettings;
   status: BatchJobStatus;
   progress: EncodeProgress | null;
   outputPath?: string;
@@ -303,6 +346,8 @@ export interface QueueItem {
   trim?: TrimRange | null;
   voiceLeveling?: VoiceLevelPreset;
   voiceAnalysis?: VoiceLevelAnalysis | null;
+  stabilization?: StabilizationSettings;
+  stabilizationAnalysis?: StabilizationAnalysis | null;
   status: QueueStatus;
   progress: EncodeProgress | null;
   outputPath?: string;

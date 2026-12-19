@@ -108,6 +108,10 @@ pub struct EncodePlan {
     pub pix_fmt: String,
     pub filters: Vec<String>,
     pub filter_complex: Option<String>,
+    /// Filtro que debe ejecutarse antes que `filters`/`filter_complex`
+    /// (por ejemplo `vidstabtransform` o `deshake`).
+    #[serde(default)]
+    pub pre_filter: Option<String>,
     pub blur: bool,
     pub tonemap: bool,
     pub source_hdr: bool,
@@ -362,6 +366,7 @@ pub fn plan_encode(
         pix_fmt,
         filters,
         filter_complex,
+        pre_filter: None,
         blur,
         tonemap,
         source_hdr: info.is_hdr,

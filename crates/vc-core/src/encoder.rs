@@ -1,6 +1,31 @@
 use crate::error::{Error, Result};
 use crate::planner::EncodePlan;
 
+fn prepend_pre_filter_to_graph(graph: &str, pre_filter: &str, after_tonemap: bool) -> String {
+    let pre_filter = pre_filter.trim();
+    if pre_filter.is_empty() {
+        return graph.to_string();
+    }
+    if after_tonemap
+        && let Some(position) = graph.find(",setsar=1")
+    {
+        return format!(
+            "{},{pre_filter}{}",
+            &graph[..position],
+            &graph[position..]
+        );
+    }
+    if let Some(rest) = graph.strip_prefix("[0:v]") {
+        if rest.starts_with(',') {
+            format!("[0:v]{pre_filter}{rest}")
+        } else {
+            format!("[0:v]{pre_filter},{rest}")
+        }
+    } else {
+        graph.to_string()
+    }
+}
+
 pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -39,7 +64,22 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     }
 
     let is_vaapi = plan.encoder.ends_with("_vaapi");
-    let mut filters = plan.filters.join(",");
+    let pre_filter = plan
+        .pre_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|filter| !filter.is_empty());
+    let mut filter_parts = plan.filters.clone();
+    if let Some(pre_filter) = pre_filter {
+        // `vidstabtransform` solo trabaja en 8 bits; en fuentes HDR el
+        // tonemapping debe convertir antes de estabilizar para no perder color.
+        if plan.tonemap && !filter_parts.is_empty() {
+            filter_parts.insert(1, pre_filter.to_string());
+        } else {
+            filter_parts.insert(0, pre_filter.to_string());
+        }
+    }
+    let mut filters = filter_parts.join(",");
     let watermark_present = plan.watermark.is_some();
 
     if is_vaapi {
@@ -61,6 +101,9 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     }
 
     let mut graph = plan.filter_complex.clone();
+    if let (Some(graph_value), Some(pre_filter)) = (graph.as_mut(), pre_filter) {
+        *graph_value = prepend_pre_filter_to_graph(graph_value, pre_filter, plan.tonemap);
+    }
     let mut map_label = "[vout]".to_string();
     if let Some(watermark) = &plan.watermark {
         let wm_chain = watermark.filter_chain(1, "wm");
@@ -395,6 +438,7 @@ mod tests {
             pix_fmt: "yuv420p".into(),
             filters: vec![],
             filter_complex: None,
+            pre_filter: None,
             blur: false,
             tonemap: false,
             source_hdr: false,
@@ -454,5 +498,103 @@ mod tests {
         let args = build_ffmpeg_args(&plan).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["-map", "2:a:0"]));
         assert!(args.windows(2).any(|pair| pair == ["-map", "[vout_wm]"]));
+    }
+
+    #[test]
+    fn pre_filter_va_al_inicio_de_vf_y_de_los_grafos() {
+        let mut plan = plan();
+        plan.filters = vec!["scale=1280:720".into(), "format=yuv420p".into()];
+        plan.pre_filter = Some("vidstabtransform=input='/tmp/c1.trf':smoothing=15".into());
+        let args = build_ffmpeg_args(&plan).unwrap();
+        let vf = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert_eq!(
+            vf,
+            "vidstabtransform=input='/tmp/c1.trf':smoothing=15,scale=1280:720,format=yuv420p"
+        );
+
+        let mut blur = plan.clone();
+        blur.filters.clear();
+        blur.filter_complex = Some(
+            "[0:v]setsar=1,split=2[bg][fg];[bg]scale=320:180[bgblur];[bgblur][fg]overlay=(W-w)/2:(H-h)/2[vout]"
+                .into(),
+        );
+        let args = build_ffmpeg_args(&blur).unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.starts_with(
+            "[0:v]vidstabtransform=input='/tmp/c1.trf':smoothing=15,setsar=1,split=2[bg][fg]"
+        ));
+
+        let mut with_watermark = plan.clone();
+        with_watermark.watermark = Some(WatermarkOverlay {
+            path: "/tmp/logo.png".into(),
+            width: 100,
+            margin: 10,
+            opacity: 0.8,
+            position: WatermarkPosition::TopRight,
+        });
+        let args = build_ffmpeg_args(&with_watermark).unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.starts_with(
+            "[0:v]vidstabtransform=input='/tmp/c1.trf':smoothing=15,scale=1280:720,format=yuv420p[base];"
+        ));
+
+        // El encoder por hardware y el fallback no cambian por estabilizar.
+        let mut hardware = plan.clone();
+        hardware.encoder = "h264_nvenc".into();
+        hardware.encoder_kind = EncoderKind::Nvenc;
+        let args = build_ffmpeg_args(&hardware).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "h264_nvenc"]));
+        let vf = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(vf.starts_with("vidstabtransform="));
+    }
+
+    #[test]
+    fn pre_filter_va_despues_del_tonemap_en_hdr() {
+        const TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+        let mut plan = plan();
+        plan.tonemap = true;
+        plan.filters = vec![TONEMAP.into(), "scale=1280:720".into(), "format=yuv420p".into()];
+        plan.pre_filter = Some("vidstabtransform=input='/tmp/c1.trf':smoothing=15".into());
+        let args = build_ffmpeg_args(&plan).unwrap();
+        let vf = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert_eq!(
+            vf,
+            format!("{TONEMAP},vidstabtransform=input='/tmp/c1.trf':smoothing=15,scale=1280:720,format=yuv420p")
+        );
+
+        let mut blur = plan.clone();
+        blur.filters.clear();
+        blur.filter_complex = Some(format!(
+            "[0:v]{TONEMAP},setsar=1,split=2[bg][fg];[bg][fg]overlay[vout]"
+        ));
+        let args = build_ffmpeg_args(&blur).unwrap();
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.starts_with(&format!(
+            "[0:v]{TONEMAP},vidstabtransform=input='/tmp/c1.trf':smoothing=15,setsar=1,split=2[bg][fg]"
+        )));
     }
 }

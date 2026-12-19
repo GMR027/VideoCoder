@@ -25,6 +25,8 @@ import type {
   QueueStatus,
   QualityMode,
   Settings,
+  StabilizationAnalysis,
+  StabilizationSettings,
   VoiceLevelAnalysis,
   VoiceLevelPreset,
 } from "../types";
@@ -55,6 +57,14 @@ import {
 } from "./Icons";
 import { TrimModal } from "./TrimModal";
 import { VmafPanel } from "./VmafPanel";
+import { StabilizationControls } from "./StabilizationControls";
+import {
+  defaultStabilization,
+  isStabilizationActive,
+  normalizeStabilization,
+  stabilizationPresetLabel,
+  stabilizationSummary,
+} from "../lib/stabilization";
 
 export interface QueueViewHandle {
   addPaths: (paths: string[]) => void;
@@ -101,6 +111,9 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
   const [quality, setQuality] = useState<QualityMode>("max");
   const [voiceLeveling, setVoiceLeveling] = useState<VoiceLevelPreset>(
     settings?.voiceLeveling ?? "off",
+  );
+  const [stabilization, setStabilization] = useState<StabilizationSettings>(
+    normalizeStabilization(settings?.stabilization ?? defaultStabilization()),
   );
   const [orientationMode, setOrientationMode] = useState<"auto" | Orientation>(
     "auto",
@@ -195,6 +208,9 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
           trim: item.trim ?? null,
           encoderOverride: null,
           voiceLeveling: item.voiceLeveling ?? "off",
+          stabilization: normalizeStabilization(
+            item.stabilization ?? stabilization,
+          ),
         });
 
         if (!activeRef.current) {
@@ -212,7 +228,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         processNext();
       }
     },
-    [updateItem, persist, processNext],
+    [updateItem, persist, processNext, stabilization],
   );
 
   useEffect(() => {
@@ -238,6 +254,11 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               ...item,
               progress: null,
               voiceLeveling: item.voiceLeveling ?? "off",
+              stabilization: normalizeStabilization(
+                item.stabilization ??
+                  settings?.stabilization ??
+                  defaultStabilization(),
+              ),
               status:
                 item.status === "encoding"
                   ? ("interrupted" as const)
@@ -318,6 +339,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               status: "error",
               error: event.payload.message,
               progress: null,
+              note: undefined,
             });
             activeJobRef.current = null;
             setRunning(false);
@@ -473,6 +495,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
             fill: "blur",
             orientation,
             voiceLeveling,
+            stabilization,
             status: "pending",
             progress: null,
             width: info.displayWidth,
@@ -515,8 +538,35 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
       presets,
       quality,
       setToast,
+      stabilization,
       voiceLeveling,
     ],
+  );
+
+  useEffect(() => {
+    if (settings?.stabilization) {
+      setStabilization((current) =>
+        isStabilizationActive(current)
+          ? current
+          : normalizeStabilization(settings.stabilization),
+      );
+    }
+  }, [settings?.stabilization]);
+
+  const applyStabilization = useCallback(
+    (value: StabilizationSettings) => {
+      const nextValue = normalizeStabilization(value);
+      setStabilization(nextValue);
+      const next = itemsRef.current.map((item) =>
+        item.status === "pending" || item.status === "interrupted"
+          ? { ...item, stabilization: nextValue, updatedAt: Date.now() }
+          : item,
+      );
+      itemsRef.current = next;
+      setItems(next);
+      void persist(next, pausedRef.current);
+    },
+    [persist],
   );
 
   const applyVoiceLeveling = useCallback(
@@ -571,6 +621,59 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
       `Analizados ${analyzed} video${analyzed === 1 ? "" : "s"}. Revisa la recomendación por fila.`,
     );
   }, [adding, persist, setToast, updateItem]);
+
+  const analyzeStabilization = useCallback(async () => {
+    if (adding) {
+      return;
+    }
+    if (!catalog?.hasVidstab) {
+      setToast(
+        "Este FFmpeg no incluye vidstab; no se puede analizar la vibración.",
+      );
+      return;
+    }
+    const pending = itemsRef.current.filter(
+      (item) => item.status === "pending" || item.status === "interrupted",
+    );
+    if (pending.length === 0) {
+      setToast("Añade videos al lote para analizar la vibración.");
+      return;
+    }
+
+    setAdding(true);
+    let analyzed = 0;
+    for (const item of pending) {
+      try {
+        const startSec = item.trim?.startSec ?? 0;
+        const durationSec =
+          item.trim
+            ? item.trim.endSec - item.trim.startSec
+            : (item.durationSec ?? 0);
+        if (!(durationSec > 0)) {
+          continue;
+        }
+        const analysis = await invoke<StabilizationAnalysis>(
+          "analyze_stabilization",
+          {
+            path: item.inputPath,
+            startSec,
+            durationSec,
+          },
+        );
+        updateItem(item.id, { stabilizationAnalysis: analysis });
+        analyzed += 1;
+      } catch (error) {
+        setToast(
+          `No se pudo analizar la vibración de ${item.inputName}: ${String(error)}`,
+        );
+      }
+    }
+    await persist(itemsRef.current, pausedRef.current);
+    setAdding(false);
+    setToast(
+      `Analizados ${analyzed} video${analyzed === 1 ? "" : "s"}. Revisa la recomendación de estabilización por fila.`,
+    );
+  }, [adding, catalog, persist, setToast, updateItem]);
 
   const pickFiles = useCallback(async () => {
     try {
@@ -921,6 +1024,50 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
             </p>
           </div>
 
+          <div className="queue-section queue-stab-section">
+            <div className="queue-section-head">
+              <span>Estabilización de imagen</span>
+              <span className="panel-hint">CPU · se aplica al exportar</span>
+            </div>
+            <StabilizationControls
+              value={stabilization}
+              onChange={applyStabilization}
+              catalog={catalog}
+              disabled={running || adding}
+              compact
+            />
+            <div className="queue-level-row">
+              <button
+                type="button"
+                className="queue-action"
+                onClick={() => void analyzeStabilization()}
+                disabled={
+                  adding ||
+                  running ||
+                  items.length === 0 ||
+                  !catalog?.hasVidstab
+                }
+                title={
+                  catalog?.hasVidstab
+                    ? "Mide la vibración de cada video del lote y sugiere un preset"
+                    : "Analizar vibración necesita un FFmpeg con vidstab (libvidstab)"
+                }
+              >
+                {adding ? (
+                  <IconLoader className="spin" size={13} />
+                ) : (
+                  <IconPlay size={13} />
+                )}
+                Analizar vibración
+              </button>
+            </div>
+            <p className="queue-hint">
+              Reduce el temblor de la imagen con vidstab (2 pasadas) y deshake
+              como respaldo. El análisis se cachea por video y rango; la
+              codificación sigue usando la GPU.
+            </p>
+          </div>
+
           <div className="queue-output">
             <IconFolder size={14} />
             <span title={outputDir}>
@@ -1249,6 +1396,28 @@ function QueueRow({
               {voiceLevelLabel(item.voiceAnalysis.suggestedPreset)}
             </span>
           )}
+          {isStabilizationActive(item.stabilization) && (
+            <span
+              className="queue-stab"
+              title={stabilizationSummary(item.stabilization)}
+            >
+              {stabilizationPresetLabel(item.stabilization!.preset)}
+            </span>
+          )}
+          {item.stabilizationAnalysis && (
+            <span
+              className={`queue-stab ${
+                item.stabilizationAnalysis.shakeScore >= 60 ? "is-high" : ""
+              }`}
+              title={`Vibración ${item.stabilizationAnalysis.jitterPx.toFixed(2)} px/fotograma (1080p) · movimiento medio ${item.stabilizationAnalysis.meanMotionPx.toFixed(2)} px`}
+            >
+              Vibración{" "}
+              {Math.round(item.stabilizationAnalysis.shakeScore)}/100 ·{" "}
+              {stabilizationPresetLabel(
+                item.stabilizationAnalysis.suggestedPreset,
+              )}
+            </span>
+          )}
         </div>
 
         {item.status === "encoding" && (
@@ -1313,7 +1482,11 @@ function QueueRow({
         {item.status === "done" && item.outputPath && (
           <VmafPanel
             compact
-            disabledReason={vmafDisabledReason}
+            disabledReason={
+              isStabilizationActive(item.stabilization)
+                ? "VMAF compara con el original sin estabilizar; no se muestra con estabilización en esta fase."
+                : vmafDisabledReason
+            }
             request={{
               input: item.inputPath,
               output: item.outputPath,

@@ -36,6 +36,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Editor: capas con visibilidad, bloqueo, opacidad y orden
 - [x] Editor: audio profesional (loudness, formas de onda, medidor, ducking, efectos de voz y normalización al exportar)
 - [x] Preparador: nivelación de voz por lotes (presets, automático y normalización al target)
+- [x] Estabilización de imagen (vidstab 2 pasadas + deshake) en Individual, Lote y Editor
 - [x] Editor: inspector por pestañas (Clip, Audio/Efectos, Mezcla, Ducking, Estilo…)
 - [x] Editor: retiming (velocidad 0.25×–4×, rampas por keyframes, freeze frame y ajuste a duración)
 - [x] Editor: transformación animada (keyframes de PiP/opacidad, Ken Burns, recorte, espejo y rotación)
@@ -223,6 +224,55 @@ La validación inicial está en [`lab/audio/README.md`](lab/audio/README.md) e
 incluye fragmentos de Blender Open Movies y una voz sintética con 28,8 LU de
 variación. En esos ejemplos, **Equilibrado** y **Fuerte** reducen la variación
 sin superar −1 dBTP.
+
+### Estabilización de imagen
+
+La estabilización reduce el temblor de la cámara en los videos. Está
+**desactivada por defecto** y se aplica con **FFmpeg `vidstab` en 2 pasadas**
+(`vidstabdetect` + `vidstabtransform`); si el FFmpeg instalado no trae
+`libvidstab`, usa **`deshake`** en una pasada como respaldo. El análisis y el
+filtro se ejecutan en **CPU**; la codificación de salida sigue usando la
+aceleración por GPU (VA-API, NVENC, QSV, AMF) cuando está disponible.
+
+Presets:
+
+| Preset | Uso |
+| --- | --- |
+| **Desactivado** | No se modifica la imagen |
+| **Suave** | Vibración ligera; conserva casi todo el encuadre |
+| **Equilibrado** | Recomendado para cámara en mano |
+| **Fuerte** | Temblor claro o grabación caminando |
+| **Acción** | Movimientos rápidos con respuesta más inmediata |
+| **Trípode** | Cámara fija; bloquea paneos y movimientos intencionales |
+
+Cada preset se puede afinar con los **ajustes avanzados** (suavizado, zoom
+extra, recorte de bordes, desplazamiento y ángulo máximos, interpolación y
+modo trípode). La transformación recorta o zoomea ligeramente el encuadre para
+ocultar los bordes descubiertos por la compensación. Los presets incluyen
+límites de desplazamiento y giro (40–160 px y 0,02–0,07 rad según el preset)
+para evitar zoom excesivo en escenas con agua o movimiento caótico; se pueden
+desactivar con `-1` en los ajustes avanzados.
+
+- **Analizar vibración**: mide el movimiento con `vidstabdetect` (en caché, sin
+  modificar el archivo), muestra la vibración equivalente a 1080p y sugiere un
+  preset. Requiere FFmpeg con `libvidstab`.
+- **Individual**: sección **Herramientas de imagen** en la columna izquierda.
+  El valor por defecto se elige en **Ajustes → Estabilización de imagen**.
+- **Lote**: sección **Estabilización de imagen** en la columna de configuración
+  de la pestaña Lote. El preset se guarda en `queue.json` por trabajo y
+  `Analizar vibración` procesa los videos pendientes.
+- **Editor**: sección **Estabilización de imagen** por clip en el inspector
+  (pestaña Clip); los ajustes avanzados se muestran en modo Avanzado. La vista
+  previa no ejecuta `vidstab`: el filtro se aplica al exportar y se avisa en
+  la propia sección.
+- El análisis `.trf` se guarda en la caché de la app
+  (`~/.cache/com.vc.desktop/stabilize`) con clave por archivo, tamaño, fecha,
+  rango y versión, así que se reutiliza al preparar el mismo video para varias
+  redes o al repetir exportaciones.
+- Si el FFmpeg no incluye `vidstab`/`deshake`, el análisis o la transformación
+  fallan, el trabajo termina con error claro y **no se exporta** un video sin
+  estabilizar. La validación inicial está en
+  [`lab/stabilize/README.md`](lab/stabilize/README.md).
 
 ### Editor
 
@@ -606,8 +656,10 @@ sirve para validar HDR.
   tonemapping es configurable, pero la exportación HDR10 nativa del editor
   (10 bits, BT.2020/PQ con overlays y títulos) sigue pendiente como fase
   avanzada; por ahora el editor exporta SDR BT.709.
-- **VMAF**: no mide audio y se desactiva para HDR. Depende de que el FFmpeg
-  instalado incluya `libvmaf`; si no, el resto de la app sigue funcionando.
+- **VMAF**: no mide audio y se desactiva para HDR y para salidas con
+  estabilización (la referencia sería el video sin estabilizar). Depende de que
+  el FFmpeg instalado incluya `libvmaf`; si no, el resto de la app sigue
+  funcionando.
 - **Audio**: el auto-ducking usa como sidechain las pistas externas marcadas
   como **Voz** (el audio original de los clips de video no actúa como voz). El
   medidor de la vista previa estima el nivel a partir de las formas de onda y la
@@ -619,6 +671,20 @@ sirve para validar HDR.
   mover la música; no separa voces ni instrumentos. El pico real final puede
   quedar ligeramente por debajo de −1 dBTP por el limitador. En videos con
   clipping de origen no se puede recuperar la información perdida.
+- **Estabilización**: `vidstab` y `deshake` son filtros de CPU; no hay
+  estabilización por GPU en FFmpeg (solo `deshake_opencl`, no usado). El
+  análisis decodifica todo el rango una vez y se cachea; en clips 4K largos
+  puede tardar. `libvidstab` es GPL, con la misma advertencia de licencias que
+  x264/x265. La transformación recorta o zoomea ligeramente para ocultar
+  bordes. La vista previa no muestra el resultado; se aplica al exportar. Si
+  falta el filtro o falla el análisis, el trabajo falla y no se exporta sin
+  estabilizar. En el Editor se aplica por clip; las imágenes no se estabilizan.
+  En salidas HDR de YouTube la estabilización no está disponible en esta fase
+  (se convierte a 8 bits dentro del filtro); en fuentes HDR hacia destinos SDR
+  el tonemapping se aplica antes de estabilizar. Los límites de desplazamiento
+  y ángulo de los presets evitan zoom excesivo en escenas de agua o movimiento
+  caótico; en clips con temblor extremo conviene subirlos o probar varios
+  presets.
 - **Subida**: la app no publica en las redes; exporta el archivo.
 - **Licencias**: durante el MVP se usa el FFmpeg del sistema. Antes de distribuir
   la app cerrada hay que decidir entre FFmpeg LGPL + solo hardware, una licencia
@@ -629,7 +695,7 @@ sirve para validar HDR.
 ```
 apps/desktop/        Tauri 2 + React
 apps/desktop/src/stitch.css  tema visual basado en el diseño de Stitch
-crates/vc-core/      probe, presets, planner, hardware, encoder, progress
+crates/vc-core/      probe, presets, planner, hardware, encoder, estabilización, progress
 crates/vc-cli/       CLI de laboratorio
 presets/             presets JSON embebidos en el binario
 lab/                 VMAF, HDR, corpus y procedimiento de validación

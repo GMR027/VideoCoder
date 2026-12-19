@@ -12,6 +12,7 @@ pub mod preview;
 pub mod probe;
 pub mod progress;
 pub mod reframe;
+pub mod stabilize;
 pub mod studio;
 pub mod util;
 pub mod vmaf;
@@ -27,12 +28,13 @@ pub use color::{
     parse_signalstats, suggest_from_stats,
 };
 pub use editor::{
-    EDITOR_SCHEMA_VERSION, EditorAudioExportOptions, EditorAudioTrackRole, EditorChromaKey,
-    EditorColor, EditorDucking, EditorExportAudioCodec, EditorExportContainer, EditorExportFill,
-    EditorExportQuality, EditorExportTarget, EditorExportVideoCodec, EditorOutputFormat,
-    EditorProject, EditorTonemap, EditorTonemapAlgorithm, build_editor_args,
+    EDITOR_SCHEMA_VERSION, EditorAssetKind, EditorAudioExportOptions, EditorAudioTrackRole,
+    EditorChromaKey, EditorColor, EditorDucking, EditorExportAudioCodec, EditorExportContainer,
+    EditorExportFill, EditorExportQuality, EditorExportTarget, EditorExportVideoCodec,
+    EditorOutputFormat, EditorProject, EditorTonemap, EditorTonemapAlgorithm, build_editor_args,
     build_editor_args_with_all_options, build_editor_args_with_audio_options,
     build_editor_args_with_encoder, build_editor_args_with_encoder_and_format,
+    build_editor_args_with_encoder_format_and_stabilization,
     build_editor_args_with_render_options, build_editor_args_with_target,
     build_editor_audio_premix_args, editor_duration, editor_titles_fonts_dir, editor_titles_path,
     validate_editor_files, validate_editor_project,
@@ -64,6 +66,14 @@ pub use progress::{EncodeProgress, ProgressParser};
 pub use reframe::{
     REFRAME_FPS, ReframeAnalysis, ReframeSample, analyze_reframe,
     build_reframe_args as build_reframe_extract_args,
+};
+pub use stabilize::{
+    ResolvedStabilization, STABILIZATION_CACHE_VERSION, StabilizationAnalysis,
+    StabilizationCrop, StabilizationEngine, StabilizationInterpolation, StabilizationPreset,
+    StabilizationSettings, analyze_trf_ascii, analyze_trf_bytes, build_deshake_filter,
+    build_vidstab_detect_args,
+    build_vidstab_transform_filter, resolve_stabilization_engine, suggest_stabilization_preset,
+    vidstab_detect_filter,
 };
 pub use studio::{
     STUDIO_SCHEMA_VERSION, StudioAsset, StudioClip, StudioExportFormat, StudioExportOptions,

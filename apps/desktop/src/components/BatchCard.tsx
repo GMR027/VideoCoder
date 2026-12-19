@@ -1,5 +1,6 @@
 import type { BatchJob } from "../types";
 import { formatBytes, formatDuration, platformColor } from "../lib/format";
+import { isStabilizationActive } from "../lib/stabilization";
 import {
   IconCheck,
   IconFolder,
@@ -107,7 +108,11 @@ export function BatchCard({
                     <VmafPanel
                       compact
                       disabledReason={
-                        running ? "Espera a que termine el lote." : null
+                        running
+                          ? "Espera a que termine el lote."
+                          : isStabilizationActive(job.stabilization)
+                            ? "VMAF compara con el original sin estabilizar; no se muestra con estabilización en esta fase."
+                            : null
                       }
                       request={{
                         input: job.inputPath,

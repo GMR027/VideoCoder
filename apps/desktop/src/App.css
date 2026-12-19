@@ -2862,3 +2862,258 @@ input:focus-visible,
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+
+/* Estabilización de imagen (compartido por Preparador, Lote y Editor) */
+.stab-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.stab-controls.is-compact {
+  gap: 8px;
+}
+
+.stab-preset-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stab-preset-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.stab-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.stab-preset-field select,
+.stab-field select {
+  width: 100%;
+  min-width: 0;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.stab-preset-field select:focus,
+.stab-field select:focus {
+  outline: none;
+  border-color: var(--border-strong);
+}
+
+.stab-analyze-button {
+  flex: 0 0 auto;
+}
+
+.stab-engine-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.stab-engine-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.stab-engine-note {
+  color: var(--dim);
+}
+
+.stab-note {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.stab-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(199, 167, 107, 0.28);
+  background: rgba(199, 167, 107, 0.08);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.stab-warning code,
+.stab-note code {
+  font-size: 11px;
+}
+
+.stab-analysis {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12px;
+}
+
+.stab-analysis.is-medium {
+  border-color: rgba(199, 167, 107, 0.28);
+}
+
+.stab-analysis.is-high {
+  border-color: rgba(201, 138, 138, 0.34);
+  background: rgba(201, 138, 138, 0.07);
+}
+
+.stab-analysis-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.stab-analysis-head em {
+  font-style: normal;
+  color: var(--dim);
+}
+
+.stab-analysis-score {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.stab-analysis-meta {
+  color: var(--dim);
+  font-size: 11.5px;
+}
+
+.stab-analysis-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.stab-advanced {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 11px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.stab-advanced summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+}
+
+.stab-advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 11px 14px;
+  margin-top: 11px;
+}
+
+.stab-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.stab-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.stab-field-head em {
+  font-style: normal;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.stab-field input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.stab-advanced-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 11px;
+}
+
+.stab-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.stab-check input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
+.queue-stab {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(169, 180, 194, 0.28);
+  background: rgba(169, 180, 194, 0.08);
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.queue-stab.is-high {
+  border-color: rgba(201, 138, 138, 0.35);
+  color: var(--danger);
+}
+
+.queue-stab-section .stab-controls {
+  margin-bottom: 8px;
+}
+
+.studio-inspector-body .stab-controls,
+.editor-inspector .stab-controls {
+  font-size: 13px;
+}
+
+.modal {
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}

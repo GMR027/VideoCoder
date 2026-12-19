@@ -19,9 +19,15 @@ import type {
   QualityChoice,
   QualityMode,
   Settings,
+  StabilizationSettings,
   TrimRange,
 } from "./types";
 import logoIcon from "./assets/logo.svg";
+import {
+  defaultStabilization,
+  isStabilizationActive,
+  normalizeStabilization,
+} from "./lib/stabilization";
 import {
   dirName,
   encoderKindLabel,
@@ -39,6 +45,7 @@ import { PlanSummary } from "./components/PlanSummary";
 import { ProgressCard } from "./components/ProgressCard";
 import { ResultCard } from "./components/ResultCard";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { StabilizationControls } from "./components/StabilizationControls";
 import { TrimModal } from "./components/TrimModal";
 import { VideoPreview } from "./components/VideoPreview";
 import { QueueView, type QueueViewHandle } from "./components/QueueView";
@@ -90,6 +97,9 @@ export default function App() {
   const [fill, setFill] = useState<FillMode>("blur");
   const [trim, setTrim] = useState<TrimRange | null>(null);
   const [trimOpen, setTrimOpen] = useState(false);
+  const [stabilization, setStabilization] = useState<StabilizationSettings>(
+    defaultStabilization,
+  );
 
   const [plan, setPlan] = useState<EncodePlan | null>(null);
   const [planLoading, setPlanLoading] = useState(false);
@@ -148,7 +158,14 @@ export default function App() {
       opacity: 80,
     },
     voiceLeveling: "off",
+    stabilization: defaultStabilization(),
   };
+
+  useEffect(() => {
+    if (settings?.stabilization) {
+      setStabilization(normalizeStabilization(settings.stabilization));
+    }
+  }, [settings?.stabilization]);
 
   const socialPresets = useMemo(
     () => presets.filter((preset) => preset.kind === "social"),
@@ -291,6 +308,7 @@ export default function App() {
             opacity: 80,
           },
           voiceLeveling: "off",
+          stabilization: defaultStabilization(),
         });
         setBootError(String(settingsResult.reason));
       }
@@ -550,6 +568,7 @@ export default function App() {
         trim: job.trim ?? null,
         encoderOverride: null,
         voiceLeveling: currentSettings.voiceLeveling ?? "off",
+        stabilization,
       });
 
       if (batchCancelledRef.current) {
@@ -664,6 +683,7 @@ export default function App() {
             updateBatchJob(active.index, {
               status: "error",
               error: event.payload.message,
+              note: undefined,
             });
             activeJobRef.current = null;
 
@@ -842,6 +862,7 @@ export default function App() {
         trim,
         encoderOverride: null,
         voiceLeveling: currentSettings.voiceLeveling ?? "off",
+        stabilization,
       });
     } catch (err) {
       activeJobRef.current = null;
@@ -859,6 +880,7 @@ export default function App() {
     trim,
     engineBusy,
     currentSettings.voiceLeveling,
+    stabilization,
   ]);
 
   const startBatch = () => {
@@ -889,6 +911,7 @@ export default function App() {
         orientation: sourceOrientation,
         inputPath: media.path,
         fill: "blur",
+        stabilization,
         trim:
           trim &&
           preset.limits.trimToLimit &&
@@ -1426,6 +1449,36 @@ export default function App() {
               </section>
             )}
 
+          {media &&
+            step !== "encoding" &&
+            step !== "done" &&
+            step !== "batch" && (
+              <section className="panel">
+                <div className="panel-title-row">
+                  <h2>Herramientas de imagen</h2>
+                  <span className="panel-hint">
+                    Estabilización · análisis en CPU
+                  </span>
+                </div>
+                <StabilizationControls
+                  value={stabilization}
+                  onChange={setStabilization}
+                  catalog={catalog}
+                  disabled={engineBusy}
+                  analyzeRequest={{
+                    path: media.path,
+                    startSec: trim?.startSec ?? 0,
+                    durationSec: Math.max(
+                      0.01,
+                      trim
+                        ? trim.endSec - trim.startSec
+                        : media.durationSec,
+                    ),
+                  }}
+                />
+              </section>
+            )}
+
           {step === "done" && (
             <section className="panel done-left">
               <div className="panel-title-row">
@@ -1509,7 +1562,9 @@ export default function App() {
               vmafDisabledReason={
                 plan.hdr
                   ? "VMAF no está disponible para exportaciones HDR en esta fase."
-                  : null
+                  : isStabilizationActive(stabilization)
+                    ? "VMAF compara con el original sin estabilizar; no se muestra con estabilización en esta fase."
+                    : null
               }
             />
           ) : (
@@ -1527,6 +1582,7 @@ export default function App() {
                     plan={plan}
                     loading={planLoading}
                     onTrim={() => setTrimOpen(true)}
+                    stabilization={stabilization}
                   />
                   <div className="action-stack">
                     <button

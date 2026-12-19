@@ -9,6 +9,11 @@ import type {
 import type { PreviewAcceleration } from "../editor/types";
 import { encoderKindLabel } from "../lib/format";
 import {
+  defaultStabilization,
+  normalizeStabilization,
+} from "../lib/stabilization";
+import { StabilizationControls } from "./StabilizationControls";
+import {
   IconFolder,
   IconImage,
   IconSettings,
@@ -115,6 +120,9 @@ export function SettingsPanel({
     }
   };
 
+  const stabilization = normalizeStabilization(
+    draft.stabilization ?? defaultStabilization(),
+  );
   const watermark = draft.watermark ?? {
     enabled: false,
     path: null,
@@ -310,6 +318,20 @@ export function SettingsPanel({
           <div className="field-note">
             Reduce las diferencias de volumen entre voces y también nivela la
             música. En el Lote se elige un preset por lote.
+          </div>
+        </div>
+
+        <div className="field">
+          <div className="field-label">Estabilización de imagen</div>
+          <StabilizationControls
+            value={stabilization}
+            onChange={(next) => setDraft({ ...draft, stabilization: next })}
+            catalog={catalog}
+            compact
+          />
+          <div className="field-note">
+            Valor por defecto del Preparador individual y del Lote; en el
+            Lote se puede cambiar por lote. En el Editor se activa por clip.
           </div>
         </div>
 

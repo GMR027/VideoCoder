@@ -161,6 +161,7 @@ mod tests {
                 "format=yuv420p".into(),
             ],
             filter_complex: None,
+            pre_filter: None,
             blur: false,
             tonemap: false,
             source_hdr: false,

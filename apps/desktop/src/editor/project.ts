@@ -1,5 +1,9 @@
 import type { MediaInfo } from "../types";
 import { fileName, newJobId } from "../lib/format";
+import {
+  defaultStabilization,
+  normalizeStabilization,
+} from "../lib/stabilization";
 import type {
   AudioFileInfo,
   EditorAsset,
@@ -1193,6 +1197,9 @@ export function normalizeClipTiming(clip: EditorClip): EditorClip {
         ? clip.lutPath
         : null,
     lutIntensity: clamp(numberOr(clip.lutIntensity, 100), 0, 100),
+    stabilization: normalizeStabilization(
+      clip.stabilization ?? defaultStabilization(),
+    ),
   };
   const duration = Math.max(0.01, clipDuration(timed));
   const videoFades = clampFadePair(
@@ -1929,6 +1936,7 @@ export function insertFreezeFrameClip(
     chromaKey: defaultChromaKey(),
     lutPath: null,
     lutIntensity: 100,
+    stabilization: defaultStabilization(),
   });
 
   const threshold = insertionTime - 0.0005;
@@ -2557,6 +2565,7 @@ export function makeClip(
     chromaKey: defaultChromaKey(),
     lutPath: null,
     lutIntensity: 100,
+    stabilization: defaultStabilization(),
   };
 }
 
@@ -3016,6 +3025,9 @@ function parseClips(
           ? source.lutPath
           : null,
       lutIntensity: clamp(numberOr(source.lutIntensity, 100), 0, 100),
+      stabilization: normalizeStabilization(
+        source.stabilization ?? defaultStabilization(),
+      ),
     }));
   }
   return clips;
