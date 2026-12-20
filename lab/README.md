@@ -4,7 +4,8 @@
 la estabilización, con tus propios clips (`lab/bench.sh clip.mp4@5`).
 
 El laboratorio de audio y nivelación de voz está en
-[`lab/audio/README.md`](audio/README.md).
+[`lab/audio/README.md`](audio/README.md), y el del seguimiento de zonas en
+[`lab/tracking/README.md`](tracking/README.md).
 
 El objetivo del laboratorio es validar los presets con datos, no con intuición.
 La app puede generar un archivo limpio, pero la calidad final depende de la

@@ -294,6 +294,55 @@ desactivar con `-1` en los ajustes avanzados.
   estabilizar. La validación inicial está en
   [`lab/stabilize/README.md`](lab/stabilize/README.md).
 
+### Seguimiento de zonas (tracking)
+
+En el **Editor**, la pestaña **Seguimiento** del inspector de un clip de video
+(o el botón **Seguimiento** de la vista previa) permite marcar una zona y que
+algo se mueva pegado a ella. Está disponible en modo Básico y Avanzado.
+
+1. Pon el cabezal dentro del clip y dibuja la zona: **rectángulo**, **elipse**,
+   **polígono** (clic en cada punto; Enter o clic en el primero para cerrar) o
+   **trazo libre**, que se suaviza en curvas. Con **Editar puntos** se mueven,
+   añaden o quitan vértices.
+2. Elige el modo: **Objeto** sigue posición, tamaño y giro (caras, placas,
+   personas); **Superficie** sigue las 4 esquinas con perspectiva (pantallas,
+   carteles).
+3. Pulsa **◀ Atrás**, **Todo el clip** o **Adelante ▶**. La zona se mueve en la
+   vista previa mientras se analiza y se puede **Detener**.
+4. Si el objeto se tapa, sale de cuadro o la zona es demasiado lisa, el análisis
+   para, el cabezal salta a ese fotograma y aparece un aviso: recoloca la zona y
+   pulsa **Continuar desde aquí**, o **Terminar aquí**. La franja de confianza
+   bajo los botones muestra qué tramos están seguidos; un clic en ella lleva a
+   ese instante.
+
+**Contenido de la zona**: pixelar, desenfocar, color sólido, imagen o video de
+la biblioteca (con **Llenar**, **Encajar** o **Estirar**, inicio y qué hacer al
+terminar: repetir, congelar u ocultar). Para la censura se puede **aplicar a
+todo menos la zona**. Margen, borde suave y opacidad son comunes a todos. El
+video insertado va **sin sonido** y a la misma velocidad que el clip.
+
+**Títulos y gráficos anclados**: en el inspector de un título o gráfico,
+**Seguir una zona** los mueve con la zona elegida; opcionalmente también crecen
+y giran con ella. **Centrar en la zona** los pone sobre ella. La barra de
+progreso no se puede anclar.
+
+Cómo funciona:
+
+- El motor es propio, en Rust y por CPU (`crates/vc-core/src/tracking/`), sin
+  OpenCV ni modelos: esquinas Shi-Tomasi, flujo óptico Lucas-Kanade piramidal
+  con comprobación ida y vuelta, RANSAC (similitud u homografía) y una
+  corrección contra la apariencia de referencia que evita la deriva. Analiza a
+  960 px de lado mayor (1920 si la zona es pequeña) sin cargar el clip en
+  memoria.
+- La zona pertenece al clip y se guarda en coordenadas y tiempos del archivo
+  original: dividir, recortar, mover, cambiar velocidad, espejo, giro, PiP o
+  zoom no obligan a volver a analizar.
+- Al exportar se dibujan capas temporales sin pérdida (FFV1) que FFmpeg compone
+  sobre la fuente del clip antes de estabilización, velocidad y encuadre. Se
+  borran al terminar, fallar o cancelar.
+- `vc track` hace lo mismo desde la terminal (ver [CLI](#cli)). Pruebas y
+  medidas en [`lab/tracking/README.md`](lab/tracking/README.md).
+
 ### Editor
 
 La pestaña **Editor** es un editor multipista no destructivo. Los resultados de
@@ -673,7 +722,8 @@ sirve para validar HDR.
   paneo transforman el encuadre ya ajustado al lienzo.
 - **Retiming**: las rampas de velocidad usan segmentos de 24 pasos (la duración
   se calcula con esos mismos pasos) y la vista previa las aproxima con la
-  velocidad instantánea; la exportación es la referencia exacta. El freeze frame
+  velocidad instantánea; la exportación los aplica con una sola expresión de
+  tiempo, sin acumular redondeos entre segmentos. El freeze frame
   guarda el PNG en la caché de la app. Las rampas solo se aplican a clips de
   video (el audio externo admite velocidad constante).
 - **Transformaciones animadas**: en clips PiP con keyframes se omite el fondo
@@ -722,6 +772,13 @@ sirve para validar HDR.
   y ángulo de los presets evitan zoom excesivo en escenas de agua o movimiento
   caótico; en clips con temblor extremo conviene subirlos o probar varios
   presets.
+- **Seguimiento**: zonas lisas, desenfoque de movimiento fuerte, giros
+  completos y oclusiones largas hacen parar el análisis y piden corrección. Un
+  desenfoque o pixelado suave puede dejar reconocible una cara o una placa: para
+  ocultar, usa intensidad alta o color sólido. Los títulos y gráficos anclados
+  no conocen la corrección de la estabilización: el inspector lo avisa y no
+  permite elegir zonas de clips estabilizados. El video insertado comparte la
+  velocidad del clip y no tiene sonido.
 - **Subida**: la app no publica en las redes; exporta el archivo.
 - **Licencias**: durante el MVP se usa el FFmpeg del sistema. Antes de distribuir
   la app cerrada hay que decidir entre FFmpeg LGPL + solo hardware, una licencia
@@ -732,7 +789,7 @@ sirve para validar HDR.
 ```
 apps/desktop/        Tauri 2 + React
 apps/desktop/src/stitch.css  tema visual basado en el diseño de Stitch
-crates/vc-core/      probe, presets, planner, hardware, encoder, estabilización, progress
+crates/vc-core/      probe, presets, planner, hardware, encoder, estabilización, seguimiento, progress
 crates/vc-cli/       CLI de laboratorio
 presets/             presets JSON embebidos en el binario
 lab/                 VMAF, HDR, corpus y procedimiento de validación
@@ -750,6 +807,9 @@ cargo run -p vc-cli -- encode /ruta/hdr.mp4 --preset youtube-1080p --out hdr.mp4
 cargo run -p vc-cli -- voice-analyze /ruta/video.mp4
 cargo run -p vc-cli -- encode /ruta/video.mp4 --preset youtube-1080p \
   --voice-level balanced --out salida-nivelada.mp4
+# Seguir una zona x,y,ancho,alto (0–1) entre dos instantes
+cargo run -p vc-cli --release -- track /ruta/video.mp4 \
+  --zone=0.3,0.4,0.2,0.2 --from 2 --to 8 [--surface] [--json]
 ```
 
 El CLI usa el mismo core que la app; sirve para validar presets y para el
