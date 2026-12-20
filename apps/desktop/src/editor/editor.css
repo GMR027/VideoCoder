@@ -5030,3 +5030,7 @@
   flex: 1;
   min-width: 0;
 }
+
+.field-note.is-warning {
+  color: var(--warning);
+}

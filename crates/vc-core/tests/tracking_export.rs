@@ -153,6 +153,7 @@ impl Setup {
             &HashMap::new(),
             &TrackingLayers {
                 clips: HashMap::from([("c".to_string(), layers)]),
+                ..Default::default()
             },
             &output,
         )

@@ -3598,6 +3598,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         ) : selectedTitle ? (
           <EditorTitleInspector
             title={selectedTitle}
+            project={project}
+            currentTime={currentTime}
             onChange={(patch) => updateTitle(selectedTitle.id, patch)}
             onRemove={removeSelectedTitle}
             onPlay={playSelectedTitle}

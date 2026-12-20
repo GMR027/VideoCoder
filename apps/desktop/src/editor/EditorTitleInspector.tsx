@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { EditorTitleClip } from "./types";
+import type { EditorProject, EditorTitleClip } from "./types";
+import { AnchorControls } from "./AnchorControls";
 import {
   MIN_TITLE_SEC,
   TITLE_TRACK_ID,
@@ -19,6 +20,8 @@ import {
 
 type Props = {
   title: EditorTitleClip;
+  project: EditorProject;
+  currentTime: number;
   onChange: (patch: Partial<EditorTitleClip>) => void;
   onRemove: () => void;
   onPlay: () => void;
@@ -60,6 +63,8 @@ type TitleTab = "content" | "style";
 
 export function EditorTitleInspector({
   title,
+  project,
+  currentTime,
   onChange,
   onRemove,
   onPlay,
@@ -221,6 +226,17 @@ export function EditorTitleInspector({
                 El título permanece visible durante la duración indicada.
               </div>
             </div>
+
+            <AnchorControls
+              project={project}
+              currentTime={currentTime}
+              startSec={title.startSec}
+              endSec={title.endSec}
+              x={title.x}
+              y={title.y}
+              anchor={title.anchor}
+              onChange={(anchor, x, y) => onChange({ anchor, x, y })}
+            />
 
             <div className="inspector-section">
               <div className="inspector-section-title">Posición</div>

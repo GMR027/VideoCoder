@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { EditorGraphic, EditorGraphicShape, EditorProject } from "./types";
 import { audioClipEnd, graphicDisplayName } from "./project";
+import { AnchorControls } from "./AnchorControls";
 import { InspectorTabs } from "./InspectorTabs";
 import { formatTimecode } from "../lib/format";
 import { IconPlay, IconTrash } from "../components/Icons";
@@ -129,6 +130,25 @@ export function EditorGraphicInspector({
                 </span>
               </label>
             </div>
+
+            {graphic.kind !== "progress" && (
+              <AnchorControls
+                project={project}
+                currentTime={currentTime}
+                startSec={graphic.startSec}
+                endSec={graphic.endSec}
+                x={graphic.x + graphic.width / 2}
+                y={graphic.y + graphic.height / 2}
+                anchor={graphic.anchor}
+                onChange={(anchor, x, y) =>
+                  onChange({
+                    anchor,
+                    x: x - graphic.width / 2,
+                    y: y - graphic.height / 2,
+                  })
+                }
+              />
+            )}
 
             <div className="inspector-section">
               <div className="inspector-section-title">Posición y tamaño</div>

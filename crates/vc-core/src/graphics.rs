@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use crate::tracking::AnchorFrame;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -64,6 +65,9 @@ pub struct EditorGraphic {
     pub fade_in_sec: f64,
     #[serde(default)]
     pub fade_out_sec: f64,
+    /// Recorrido calculado por el editor si va anclado a una zona.
+    #[serde(default)]
+    pub anchor_path: Vec<AnchorFrame>,
 }
 
 impl EditorGraphic {
@@ -407,6 +411,7 @@ mod tests {
             bold: true,
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
+            anchor_path: Vec::new(),
         }
     }
 

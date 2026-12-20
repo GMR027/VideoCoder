@@ -16,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use vc_core::tracking::{
-    LayerSource, TrackOutcome, TrackRequest, render_clip_layers, simplify_samples, track_video,
+    LayerSource, TrackOutcome, TrackRequest, render_anchored_graphic, render_clip_layers, simplify_samples, track_video,
 };
 use vc_core::{
+    EditorGraphicKind, graphic_svg,
     TrackingLayers,
     AudioFileInfo, AudioFx, AudioLoudness, AutoColorSuggestion, EditorAssetKind,
     EditorAudioExportOptions,
@@ -1044,6 +1045,50 @@ fn prepare_editor_tracking_layers(
         }
         let rendered = rendered.map_err(|error| JobError::Failed(error.to_string()))?;
         layers.clips.insert(clip.id.clone(), rendered);
+    }
+    for (index, graphic) in project.graphics.iter().enumerate() {
+        if graphic.anchor_path.is_empty() || graphic.kind == EditorGraphicKind::Progress {
+            continue;
+        }
+        let stem = format!(
+            "vc-anchor-{}-{}-{index}",
+            std::process::id(),
+            sanitize_file_stem(job_id)
+        );
+        let layer_path = std::env::temp_dir().join(format!("{stem}.mkv"));
+        let svg_path = std::env::temp_dir().join(format!("{stem}.svg"));
+        temporary.0.extend([layer_path.clone(), svg_path.clone()]);
+        let failed = |error: vc_core::Error| JobError::Failed(error.to_string());
+        let raster =
+            match graphic_svg(graphic, project.canvas.width, project.canvas.height)
+                .map_err(failed)?
+            {
+                Some(svg) => {
+                    fs::write(&svg_path, svg)
+                        .map_err(|error| JobError::Failed(error.to_string()))?;
+                    svg_path
+                }
+                None => match graphic.asset_path.as_deref().map(str::trim) {
+                    Some(path) if !path.is_empty() => PathBuf::from(path),
+                    _ => continue,
+                },
+            };
+        let rendered = render_anchored_graphic(
+            ffmpeg,
+            graphic,
+            &raster,
+            &project.canvas,
+            editor_duration(project),
+            layer_path,
+            &|| cancelled.load(Ordering::SeqCst),
+            &mut |_| {},
+        );
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(JobError::Cancelled);
+        }
+        if let Some(layer) = rendered.map_err(failed)? {
+            layers.graphics.insert(graphic.id.clone(), layer);
+        }
     }
     Ok(layers)
 }

@@ -2,11 +2,11 @@
 //! archivos temporales sin pérdida que FFmpeg compone sobre el clip.
 
 use super::decode::{exact_fps, fps_ratio};
-use super::geometry::{Homography, Point, Quad, UNIT_QUAD, quad_points};
-use super::layers::{ContentEnd, ContentFit, ContentKind, EditorTracker, upright_quad};
-use crate::editor::{EditorAsset, EditorAssetKind, EditorClip};
+use super::geometry::{Homography, Point, Quad, UNIT_QUAD, quad_from_points, quad_points};
+use super::layers::{ContentEnd, ContentFit, ContentKind, EditorTracker, anchor_at, upright_quad};
+use crate::editor::{EditorAsset, EditorAssetKind, EditorCanvas, EditorClip};
 use crate::error::{Error, Result};
-use crate::graphics::color_to_ffmpeg;
+use crate::graphics::{EditorGraphic, color_to_ffmpeg, graphic_pixel_box};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -247,6 +247,150 @@ pub fn render_clip_layers(
         });
     }
     Ok(layers)
+}
+
+/// Gráfico anclado a una zona, dibujado sobre un lienzo transparente.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnchoredGraphicLayer {
+    pub path: PathBuf,
+    /// Instante de la timeline del primer fotograma, medio fotograma antes de
+    /// tiempo para que el redondeo nunca muestre el anterior.
+    pub start_sec: f64,
+}
+
+/// Dibuja un gráfico siguiendo su recorrido. `raster` es el SVG o la imagen.
+#[allow(clippy::too_many_arguments)]
+pub fn render_anchored_graphic(
+    ffmpeg: &str,
+    graphic: &EditorGraphic,
+    raster: &Path,
+    canvas: &EditorCanvas,
+    total_sec: f64,
+    path: PathBuf,
+    cancelled: &dyn Fn() -> bool,
+    on_progress: &mut dyn FnMut(f64),
+) -> Result<Option<AnchoredGraphicLayer>> {
+    let Some((start, end)) = graphic.clamp_times(total_sec) else {
+        return Ok(None);
+    };
+    let fps = exact_fps(canvas.fps.clamp(1.0, 240.0));
+    let (width, height) = (canvas.width as usize, canvas.height as usize);
+    let (_, _, box_w, box_h) = graphic_pixel_box(graphic, canvas.width, canvas.height);
+    let largest = graphic
+        .anchor_path
+        .iter()
+        .map(|frame| frame[3])
+        .fold(0.05, f64::max)
+        .min(4.0)
+        .min(4096.0 / box_w.max(box_h) as f64);
+    let size = [box_w, box_h].map(|side| ((side as f64 * largest).ceil() as usize).max(2));
+    let extension = raster
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let animated = matches!(extension.as_str(), "gif" | "apng" | "webp");
+
+    let mut command = Command::new(ffmpeg);
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if animated {
+        command.args(["-stream_loop", "-1"]);
+    } else if extension == "svg" {
+        // Un vector se dibuja ya al tamaño final, sin perder nitidez.
+        command.args(["-width", &size[0].to_string(), "-height", &size[1].to_string()]);
+    }
+    command.arg("-i").arg(raster).args(["-an", "-map", "0:v:0"]);
+    let mut filter = format!(
+        "format=rgba,scale={0}:{1}:force_original_aspect_ratio=decrease,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2:color=black@0",
+        size[0], size[1]
+    );
+    if animated {
+        filter.push_str(&format!(",fps={}", fps_ratio(fps)));
+    } else {
+        command.args(["-frames:v", "1"]);
+    }
+    let child = command
+        .args(["-vf", &filter, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|source| Error::Process {
+            tool: "ffmpeg".to_string(),
+            source,
+        })?;
+    let mut source = RasterStream(child);
+    let mut pixels = vec![0u8; size[0] * size[1] * 4];
+    if !source.read(&mut pixels) {
+        return Err(Error::Other(
+            "No se pudo leer un gráfico anclado a una zona.".to_string(),
+        ));
+    }
+
+    let first = (start * fps).floor();
+    let frames = ((end - start) * fps).ceil() as usize + 2;
+    let mut sink = LayerSink::open(ffmpeg, &path, "rgba", width, height, fps)?;
+    let mut frame = vec![0u8; width * height * 4];
+    let mut mask = MaskPainter::new(width, height);
+    let mut next = vec![0u8; if animated { pixels.len() } else { 0 }];
+    for n in 0..frames {
+        if cancelled() {
+            return Err(Error::Other("Exportación cancelada.".to_string()));
+        }
+        frame.fill(0);
+        let time = (first + n as f64) / fps;
+        if let Some([_, x, y, scale, angle]) = anchor_at(&graphic.anchor_path, time) {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let (half_w, half_h) = (box_w as f64 * scale / 2.0, box_h as f64 * scale / 2.0);
+            let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(u, v)| {
+                let (dx, dy) = (u * half_w, v * half_h);
+                [
+                    x * width as f64 + dx * cos - dy * sin,
+                    y * height as f64 + dx * sin + dy * cos,
+                ]
+            });
+            mask.fill(&corners, 0.0);
+            warp_into(
+                &mut frame,
+                width,
+                height,
+                &pixels,
+                (size[0], size[1]),
+                &quad_from_points(corners),
+                (1.0, 1.0),
+                &mask,
+                1.0,
+            );
+        }
+        sink.write(&frame)?;
+        if animated && source.read(&mut next) {
+            std::mem::swap(&mut pixels, &mut next);
+        }
+        on_progress(n as f64 / frames as f64);
+    }
+    sink.finish()?;
+    Ok(Some(AnchoredGraphicLayer {
+        path,
+        start_sec: (first - 0.5) / fps,
+    }))
+}
+
+struct RasterStream(Child);
+
+impl RasterStream {
+    fn read(&mut self, pixels: &mut [u8]) -> bool {
+        self.0
+            .stdout
+            .as_mut()
+            .is_some_and(|stdout| stdout.read_exact(pixels).is_ok())
+    }
+}
+
+impl Drop for RasterStream {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn fit_side(source: LayerSource, long_side: f64) -> (usize, usize) {

@@ -66,6 +66,7 @@ import {
   type Drawable,
   type TrackerScratch,
 } from "./trackingPreview";
+import { graphicPose, titlePose, unanchorDelta } from "./anchor";
 import { isTrackerActive } from "./tracking";
 import { TrackingOverlay } from "./TrackingOverlay";
 import type { TrackingStage } from "./useTracking";
@@ -1765,6 +1766,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       event.preventDefault();
       event.stopPropagation();
       onSelectTitle(title.id);
+      const pose = titlePose(project, title, currentTime);
       titleDragRef.current = {
         id: title.id,
         startX: event.clientX,
@@ -1793,12 +1795,13 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             onTitleSnapshot();
           }
         }
-        const x =
-          drag.originalX +
-          (moveEvent.clientX - drag.startX) / stage.width;
-        const y =
-          drag.originalY +
-          (moveEvent.clientY - drag.startY) / stage.height;
+        const [dx, dy] = unanchorDelta(
+          pose,
+          moveEvent.clientX - drag.startX,
+          moveEvent.clientY - drag.startY,
+        );
+        const x = drag.originalX + dx / stage.width;
+        const y = drag.originalY + dy / stage.height;
         onTitleChange(drag.id, {
           x: Math.max(0, Math.min(1, x)),
           y: Math.max(0, Math.min(1, y)),
@@ -1825,6 +1828,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       event.preventDefault();
       event.stopPropagation();
       onSelectGraphicRef.current(graphic.id);
+      const pose = graphicPose(project, graphic, currentTime);
       graphicDragRef.current = {
         id: graphic.id,
         startX: event.clientX,
@@ -1853,8 +1857,13 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             onGraphicSnapshotRef.current();
           }
         }
-        const x = drag.originalX + (moveEvent.clientX - drag.startX) / stage.width;
-        const y = drag.originalY + (moveEvent.clientY - drag.startY) / stage.height;
+        const [dx, dy] = unanchorDelta(
+          pose,
+          moveEvent.clientX - drag.startX,
+          moveEvent.clientY - drag.startY,
+        );
+        const x = drag.originalX + dx / stage.width;
+        const y = drag.originalY + dy / stage.height;
         onGraphicChangeRef.current(drag.id, {
           x: Math.max(-1, Math.min(2, x)),
           y: Math.max(-1, Math.min(2, y)),
@@ -2008,6 +2017,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               const selected = title.id === selectedTitleId;
               const opacity = titleOpacity(title, currentTime);
               const titleScale = stage.height / project.canvas.height;
+              const pose = titlePose(project, title, currentTime);
               return (
                 <div
                   className={`editor-title-preview ${
@@ -2015,8 +2025,11 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                   }`}
                   key={title.id}
                   style={{
-                    left: `${title.x * 100}%`,
-                    top: `${title.y * 100}%`,
+                    left: `${(pose?.x ?? title.x) * 100}%`,
+                    top: `${(pose?.y ?? title.y) * 100}%`,
+                    transform: pose
+                      ? `translate(-50%, -50%) rotate(${pose.angle}deg) scale(${pose.scale})`
+                      : undefined,
                     fontSize: `${Math.max(10, title.fontSize * titleScale)}px`,
                     padding: `${Math.max(
                       2,
@@ -2058,6 +2071,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 0,
                 Math.min(1, graphic.opacity * graphicFadeFactor(graphic, currentTime)),
               );
+              const pose = graphicPose(project, graphic, currentTime);
               const fontPx = Math.max(8, graphic.fontSize * (stage.height / 1080));
               const accentWidth = Math.min(
                 18,
@@ -2070,8 +2084,11 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                     selected ? "is-selected" : ""
                   }`}
                   style={{
-                    left: `${graphic.x * 100}%`,
-                    top: `${graphic.y * 100}%`,
+                    left: `${(pose ? pose.x - graphic.width / 2 : graphic.x) * 100}%`,
+                    top: `${(pose ? pose.y - graphic.height / 2 : graphic.y) * 100}%`,
+                    transform: pose
+                      ? `rotate(${pose.angle}deg) scale(${pose.scale})`
+                      : undefined,
                     width: `${graphic.width * 100}%`,
                     height: `${graphic.height * 100}%`,
                     opacity,

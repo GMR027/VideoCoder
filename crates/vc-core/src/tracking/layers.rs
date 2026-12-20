@@ -7,6 +7,21 @@ use super::geometry::{
 use super::model::TrackMode;
 use serde::Deserialize;
 
+/// Dónde va un título o gráfico anclado: instante de la timeline, centro en el
+/// lienzo (0–1), escala y giro en grados, en el sentido del reloj.
+pub type AnchorFrame = [f64; 5];
+
+/// Posición en un instante, interpolada entre los puntos del recorrido.
+pub fn anchor_at(path: &[AnchorFrame], time_sec: f64) -> Option<AnchorFrame> {
+    let next = path.partition_point(|frame| frame[0] < time_sec);
+    if next == 0 || next == path.len() {
+        return path.get(next.min(path.len().saturating_sub(1))).copied();
+    }
+    let (a, b) = (path[next - 1], path[next]);
+    let mix = (time_sec - a[0]) / (b[0] - a[0]).max(1e-9);
+    Some([0, 1, 2, 3, 4].map(|k| a[k] + (b[k] - a[k]) * mix))
+}
+
 const FOREVER: f64 = 1e9;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]

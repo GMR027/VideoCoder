@@ -1,3 +1,4 @@
+import { withAnchorPaths } from "./anchor";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -176,7 +177,7 @@ export function useEditorExportQueue({
       try {
         await invoke<string>("start_editor_export", {
           jobId,
-          project: item.project,
+          project: withAnchorPaths(item.project),
           quality: item.quality,
           presetId: item.targetId === "master" ? null : item.targetId,
           fill: item.fill,

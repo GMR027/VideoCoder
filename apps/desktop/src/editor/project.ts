@@ -1,3 +1,4 @@
+import { parseAnchor } from "./anchor";
 import type { MediaInfo } from "../types";
 import { fileName, newJobId } from "../lib/format";
 import {
@@ -572,6 +573,7 @@ export function normalizeGraphic(
     bold: source.bold !== false,
     fadeInSec: clamp(numberOr(source.fadeInSec, fallback.fadeInSec), 0, end - start),
     fadeOutSec: clamp(numberOr(source.fadeOutSec, fallback.fadeOutSec), 0, end - start),
+    anchor: parseAnchor(source.anchor),
   };
 }
 
@@ -3180,6 +3182,7 @@ function parseTitles(value: unknown): EditorTitleClip[] {
       underline: Boolean(source.underline),
       fadeInSec: clamp(numberOr(source.fadeInSec, 0.2), 0, duration),
       fadeOutSec: clamp(numberOr(source.fadeOutSec, 0.2), 0, duration),
+      anchor: parseAnchor(source.anchor),
     });
   }
   return titles;

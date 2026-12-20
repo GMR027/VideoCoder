@@ -1,4 +1,6 @@
-use crate::tracking::{ContentKind, EditorTracker, TrackerLayer, layers_graph};
+use crate::tracking::{
+    AnchorFrame, AnchoredGraphicLayer, ContentKind, EditorTracker, TrackerLayer, layers_graph,
+};
 use crate::audio::{
     AudioFx, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP, loudness_normalization_filters,
 };
@@ -426,6 +428,9 @@ pub struct EditorTitle {
     pub fade_in_sec: f64,
     #[serde(default)]
     pub fade_out_sec: f64,
+    /// Recorrido calculado por el editor si el título va anclado a una zona.
+    #[serde(default)]
+    pub anchor_path: Vec<AnchorFrame>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1247,6 +1252,8 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
 #[derive(Debug, Clone, Default)]
 pub struct TrackingLayers {
     pub clips: HashMap<String, Vec<TrackerLayer>>,
+    /// Gráficos anclados, ya dibujados a tamaño de lienzo.
+    pub graphics: HashMap<String, AnchoredGraphicLayer>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1356,6 +1363,7 @@ pub fn build_editor_args_with_tracking(
         width,
         height,
         duration,
+        tracking,
     )?;
     let watermark_input = if let Some(overlay) = watermark.as_ref() {
         args.push("-loop".into());
@@ -2187,6 +2195,8 @@ struct PreparedGraphic<'a> {
     background_input: usize,
     fill_input: Option<usize>,
     start: f64,
+    /// Dónde empieza su archivo en la timeline.
+    layer_start: f64,
     duration: f64,
     box_x: i32,
     box_y: i32,
@@ -2213,6 +2223,7 @@ fn prepare_graphics_inputs<'a>(
     canvas_width: u32,
     canvas_height: u32,
     duration_total: f64,
+    tracking: &TrackingLayers,
 ) -> Result<(Vec<PreparedGraphic<'a>>, usize)> {
     let mut prepared = Vec::new();
     let mut next_input = base_input_index;
@@ -2222,6 +2233,24 @@ fn prepare_graphics_inputs<'a>(
             continue;
         };
         let duration = (end - start).max(0.05);
+        if let Some(layer) = tracking.graphics.get(&graphic.id) {
+            args.push("-i".into());
+            args.push(layer.path.to_string_lossy().to_string());
+            prepared.push(PreparedGraphic {
+                graphic,
+                background_input: next_input,
+                fill_input: None,
+                start,
+                layer_start: layer.start_sec,
+                duration,
+                box_x: 0,
+                box_y: 0,
+                box_w: canvas_width,
+                box_h: canvas_height,
+            });
+            next_input += 1;
+            continue;
+        }
         let (box_x, box_y, box_w, box_h) = graphic_pixel_box(graphic, canvas_width, canvas_height);
         if graphic.kind == EditorGraphicKind::Sticker {
             let Some(path) = graphic
@@ -2257,6 +2286,7 @@ fn prepare_graphics_inputs<'a>(
                 background_input: next_input,
                 fill_input: None,
                 start,
+                layer_start: start,
                 duration,
                 box_x,
                 box_y,
@@ -2305,6 +2335,7 @@ fn prepare_graphics_inputs<'a>(
             background_input,
             fill_input,
             start,
+            layer_start: start,
             duration,
             box_x,
             box_y,
@@ -2688,7 +2719,7 @@ fn build_video_graph(
         }
         chain.push_str(&format!(
             ",colorchannelmixer=aa={opacity:.3},setpts=PTS+{:.3}/TB[{background_label}]",
-            prepared.start
+            prepared.layer_start
         ));
         graph.push_str(&format!(";{chain}"));
         let x_expr = format!("{}+({}-w)/2", prepared.box_x, prepared.box_w);
@@ -3362,6 +3393,10 @@ fn editor_titles_script(project: &EditorProject) -> String {
         }
         let fade_in = title.fade_in_sec.clamp(0.0, duration).max(0.0);
         let fade_out = title.fade_out_sec.clamp(0.0, duration).max(0.0);
+        if !title.anchor_path.is_empty() {
+            push_anchored_title(&mut script, title, width as f64, height as f64);
+            continue;
+        }
         let mut tags = String::new();
         tags.push_str(&format!(
             "\\an5\\pos({:.0},{:.0})",
@@ -3411,6 +3446,74 @@ fn editor_titles_script(project: &EditorProject) -> String {
         ));
     }
     script
+}
+
+/// Un evento por fotograma. El fundido se expresa en tiempos del título
+/// completo, que respecto a cada evento pueden ser negativos.
+fn push_anchored_title(script: &mut String, title: &EditorTitle, width: f64, height: f64) {
+    let text = escape_ass_text(&title.text);
+    if text.trim().is_empty() {
+        return;
+    }
+    let duration = title.end_sec - title.start_sec;
+    let fade_in = title.fade_in_sec.clamp(0.0, duration);
+    let fade_out = title.fade_out_sec.clamp(0.0, duration);
+    let mut style = format!("\\fn{}", title.font_family.replace(['{', '}', '\\'], ""));
+    style.push_str(if title.bold { "\\b1" } else { "\\b0" });
+    style.push_str(if title.italic { "\\i1" } else { "\\i0" });
+    style.push_str(if title.underline { "\\u1" } else { "\\u0" });
+    style.push_str(&format!("\\c{}", ass_color(&title.color)));
+    if let Some(background) = &title.background {
+        style.push_str(&format!(
+            "\\3c{}\\3a{}",
+            ass_color(background),
+            ass_alpha(1.0 - title.background_opacity.clamp(0.0, 1.0))
+        ));
+    }
+    let frames = &title.anchor_path;
+    for (index, &[time, x, y, scale, angle]) in frames.iter().enumerate() {
+        // Los cortes caen entre fotogramas: ASS solo guarda centésimas.
+        let start = match index.checked_sub(1) {
+            Some(before) => (frames[before][0] + time) / 2.0,
+            None => title.start_sec,
+        }
+        .max(title.start_sec);
+        let end = match frames.get(index + 1) {
+            Some(next) => (time + next[0]) / 2.0,
+            None => title.end_sec,
+        }
+        .min(title.end_sec);
+        let (from, to) = (ass_time(start), ass_time(end));
+        if ![time, x, y, scale, angle].iter().all(|v| v.is_finite()) || end <= start || from == to
+        {
+            continue;
+        }
+        let size = (title.font_size * scale).clamp(1.0, 4000.0);
+        let border = if title.background.is_some() {
+            (size * 0.14).max(1.0)
+        } else {
+            0.0
+        };
+        let mut tags = format!(
+            "\\an5\\pos({:.2},{:.2})\\fs{size:.2}\\bord{border:.2}\\shad0\\frz{:.3}",
+            x * width,
+            y * height,
+            -angle
+        );
+        if fade_in > 0.0 || fade_out > 0.0 {
+            let at = |sec: f64| ((title.start_sec + sec - start) * 1000.0).round() as i64;
+            tags.push_str(&format!(
+                "\\fade(255,0,255,{},{},{},{})",
+                at(0.0),
+                at(fade_in),
+                at(duration - fade_out),
+                at(duration)
+            ));
+        }
+        script.push_str(&format!(
+            "Dialogue: 0,{from},{to},VC,,0,0,0,,{{{tags}{style}}}{text}\n"
+        ));
+    }
 }
 
 fn ass_color(hex: &str) -> String {
@@ -4081,6 +4184,7 @@ mod tests {
             underline: false,
             fade_in_sec: 0.2,
             fade_out_sec: 0.3,
+            anchor_path: Vec::new(),
         });
 
         let output = PathBuf::from("/tmp/vc titles test.mp4");
@@ -5138,6 +5242,7 @@ mod tests {
                 bold: true,
                 fade_in_sec: 0.1,
                 fade_out_sec: 0.1,
+                anchor_path: Vec::new(),
             },
             EditorGraphic {
                 id: "g2".into(),
@@ -5162,6 +5267,7 @@ mod tests {
                 bold: true,
                 fade_in_sec: 0.0,
                 fade_out_sec: 0.0,
+                anchor_path: Vec::new(),
             },
         ];
         let watermark = crate::watermark::WatermarkSettings {

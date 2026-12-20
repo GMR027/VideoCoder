@@ -178,6 +178,9 @@ export interface EditorGraphic {
   bold: boolean;
   fadeInSec: number;
   fadeOutSec: number;
+  anchor?: EditorAnchor | null;
+  /** Solo en la copia que se exporta. */
+  anchorPath?: number[][];
 }
 
 export interface BuiltinSticker {
@@ -376,6 +379,18 @@ export interface EditorAudioClip {
   speed: number;
 }
 
+/** Une un título o gráfico a una zona con seguimiento. */
+export interface EditorAnchor {
+  trackerId: string;
+  followScale: boolean;
+  followRotation: boolean;
+  /** Zona en el lienzo al anclar: centro, tamaño y giro. */
+  refX: number;
+  refY: number;
+  refSize: number;
+  refAngle: number;
+}
+
 export interface EditorTitleClip {
   id: string;
   trackId: string;
@@ -395,6 +410,9 @@ export interface EditorTitleClip {
   underline: boolean;
   fadeInSec: number;
   fadeOutSec: number;
+  anchor?: EditorAnchor | null;
+  /** Solo en la copia que se exporta. */
+  anchorPath?: number[][];
 }
 
 export interface EditorProject {
