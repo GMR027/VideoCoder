@@ -69,9 +69,7 @@ impl Reference {
             frame.contains(patch_to_frame.apply(point))
         });
         let inside = (0..width * height)
-            .map(|index| {
-                point_in_polygon(&local, (index % width) as f64, (index / width) as f64)
-            })
+            .map(|index| point_in_polygon(&local, (index % width) as f64, (index / width) as f64))
             .collect();
         Some(Self {
             pyramid: Pyramid::new(patch, 3),
@@ -213,8 +211,7 @@ impl Tracker {
             // El aspecto cambió de forma pareja (giro, luz, distancia): se toma
             // una referencia nueva. Si solo fallan unas celdas es que algo las
             // tapa, y entonces no conviene memorizarlo.
-            let scale =
-                scale_of(&motion, &self.outline) / self.reference.captured_scale.max(1e-6);
+            let scale = scale_of(&motion, &self.outline) / self.reference.captured_scale.max(1e-6);
             let changed = found.score < 0.86 || !(0.6..1.7).contains(&scale);
             if changed
                 && found.matched > 0.85
@@ -448,13 +445,18 @@ pub fn track_video(
         || !request.from_sec.is_finite()
         || !request.to_sec.is_finite()
     {
-        return Err(Error::Other("La zona de seguimiento no es válida.".to_string()));
+        return Err(Error::Other(
+            "La zona de seguimiento no es válida.".to_string(),
+        ));
     }
     let info = crate::probe::probe_media(&request.path)?;
     let ffmpeg = crate::util::ffmpeg_bin().ok_or(Error::FfmpegNotFound)?;
-    let fps = exact_fps(if info.video.fps > 0.0 { info.video.fps } else { 30.0 });
-    let (width, height) =
-        analysis_size(info.display_width, info.display_height, &request.outline);
+    let fps = exact_fps(if info.video.fps > 0.0 {
+        info.video.fps
+    } else {
+        30.0
+    });
+    let (width, height) = analysis_size(info.display_width, info.display_height, &request.outline);
     let first = (request.from_sec.max(0.0) * fps).round() as i64;
     let last = (request.to_sec.max(0.0) * fps).round() as i64;
     let backward = last < first;
@@ -474,18 +476,14 @@ pub fn track_video(
     let to_unit = to_pixels
         .inverse()
         .ok_or_else(|| Error::Other("Tamaño de video inválido.".to_string()))?;
-    let outline: Vec<Point> = request.outline.iter().map(|p| to_pixels.apply(*p)).collect();
+    let outline: Vec<Point> = request
+        .outline
+        .iter()
+        .map(|p| to_pixels.apply(*p))
+        .collect();
     let start_quad = to_pixels.map_quad(&request.quad);
 
-    let mut source = FrameSource::new(
-        &ffmpeg,
-        &request.path,
-        fps,
-        width,
-        height,
-        first,
-        backward,
-    );
+    let mut source = FrameSource::new(&ffmpeg, &request.path, fps, width, height, first, backward);
     let Some((index, frame)) = source.next_frame()? else {
         return Err(Error::Other(
             "No se pudo leer el fotograma inicial del seguimiento.".to_string(),
@@ -661,18 +659,16 @@ mod tests {
                 160.0 + 12.0 * k,
                 160.0 - 6.0 * k,
             ];
-            Homography::quad_to_quad(
-                &super::super::geometry::quad_from_points(ZONE),
-                &to,
-            )
-            .unwrap()
+            Homography::quad_to_quad(&super::super::geometry::quad_from_points(ZONE), &to).unwrap()
         });
         assert!(error < 1.0, "error {error}");
     }
 
     #[test]
     fn follows_fast_motion() {
-        let error = worst_error(TrackMode::Object, 12, |t| similarity(0.0, 1.0, t * 14.0, 0.0));
+        let error = worst_error(TrackMode::Object, 12, |t| {
+            similarity(0.0, 1.0, t * 14.0, 0.0)
+        });
         assert!(error < 1.0, "error {error}");
     }
 
@@ -695,7 +691,10 @@ mod tests {
                 lost += 1;
             }
         }
-        assert!(last_reliable > 180.0, "se perdió muy pronto: {last_reliable}");
+        assert!(
+            last_reliable > 180.0,
+            "se perdió muy pronto: {last_reliable}"
+        );
         assert!(lost > GRACE_FRAMES, "no detectó la oclusión");
     }
 

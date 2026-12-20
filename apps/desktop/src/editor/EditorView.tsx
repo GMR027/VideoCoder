@@ -708,6 +708,11 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     const counts: Record<string, number> = {};
     for (const clip of project.clips) {
       counts[clip.assetId] = (counts[clip.assetId] ?? 0) + 1;
+      for (const { content } of clip.trackers) {
+        if (content.assetId) {
+          counts[content.assetId] = (counts[content.assetId] ?? 0) + 1;
+        }
+      }
     }
     for (const clip of project.audioClips) {
       counts[clip.assetId] = (counts[clip.assetId] ?? 0) + 1;
@@ -2279,7 +2284,20 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       update((state) => ({
         ...state,
         assets: state.assets.filter((item) => item.id !== assetId),
-        clips: state.clips.filter((clip) => clip.assetId !== assetId),
+        clips: state.clips
+          .filter((clip) => clip.assetId !== assetId)
+          .map((clip) =>
+            clip.trackers.some((item) => item.content.assetId === assetId)
+              ? {
+                  ...clip,
+                  trackers: clip.trackers.map((item) =>
+                    item.content.assetId === assetId
+                      ? { ...item, content: { ...item.content, assetId: null } }
+                      : item,
+                  ),
+                }
+              : clip,
+          ),
         audioClips: state.audioClips.filter(
           (clip) => clip.assetId !== assetId,
         ),
@@ -3517,6 +3535,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     seekTo,
     pausePlayback,
     onToast,
+    onPickFile: (kind) => pickFiles(kind),
   });
   // El clip elegido o, si no hay, el video visible más alto bajo el cabezal.
   const trackingClip =

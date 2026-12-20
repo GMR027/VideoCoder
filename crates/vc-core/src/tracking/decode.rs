@@ -127,9 +127,7 @@ impl FrameSource {
         } else {
             self.next_forward()?
         };
-        Ok(found.map(|(index, bytes)| {
-            (index, Gray::from_bytes(self.width, self.height, &bytes))
-        }))
+        Ok(found.map(|(index, bytes)| (index, Gray::from_bytes(self.width, self.height, &bytes))))
     }
 
     fn next_forward(&mut self) -> Result<Option<(i64, Vec<u8>)>> {

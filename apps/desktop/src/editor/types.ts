@@ -272,6 +272,8 @@ export interface TrackerContent {
   assetId: string | null;
   fit: "stretch" | "cover" | "contain";
   contentStartSec: number;
+  /** Instante del archivo del clip en el que arranca el contenido. */
+  anchorSec: number;
   onEnd: "loop" | "freeze" | "hide";
 }
 

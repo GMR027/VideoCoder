@@ -243,8 +243,7 @@ fn track_point(from: &Pyramid, to: &Pyramid, point: Point, guess: Point) -> Opti
         let mut grads = [(0f32, 0f32); LK_SIZE];
         let (mut xx, mut xy, mut yy) = (0f32, 0f32, 0f32);
         for index in 0..LK_SIZE {
-            let center =
-                (index / LK_SIDE + 1) * LK_OUTER + index % LK_SIDE + 1;
+            let center = (index / LK_SIDE + 1) * LK_OUTER + index % LK_SIDE + 1;
             let gx = (window[center + 1] - window[center - 1]) * 0.5;
             let gy = (window[center + LK_OUTER] - window[center - LK_OUTER]) * 0.5;
             values[index] = window[center];
@@ -292,8 +291,7 @@ fn track_point(from: &Pyramid, to: &Pyramid, point: Point, guess: Point) -> Opti
         }
     }
     let result = [point[0] + dx as f64, point[1] + dy as f64];
-    (result[0].is_finite() && result[1].is_finite() && to.base().contains(result))
-        .then_some(result)
+    (result[0].is_finite() && result[1].is_finite() && to.base().contains(result)).then_some(result)
 }
 
 /// Parejas fiables: solo las que al volver caen donde empezaron.

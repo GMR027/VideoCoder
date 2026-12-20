@@ -1583,6 +1583,7 @@ export function EditorInspector({
           {effectiveTab === "tracking" && (
             <TrackingPanel
               clip={clip}
+              assets={project.assets}
               sourceTime={clipLocalTime(clip, currentTime)}
               playheadInside={isClipActive(clip, currentTime)}
               controls={tracking}

@@ -237,6 +237,31 @@ export function trackerOutlineAt(
   return shapeOutline(tracker.shape).map((point) => apply(motion, point));
 }
 
+/** Escala respecto al centro de la caja: `percent` crece por cada lado. */
+export function expandPoints(points: Point[], percent: number): Point[] {
+  if (points.length === 0 || Math.abs(percent) < 0.01) {
+    return points;
+  }
+  const scale = Math.max(0.02, 1 + percent / 50);
+  const box = boundsQuad(points);
+  const x = (box[0] + box[4]) / 2;
+  const y = (box[1] + box[5]) / 2;
+  return points.map((point) => [
+    x + (point[0] - x) * scale,
+    y + (point[1] - y) * scale,
+  ]);
+}
+
+/** Caja de referencia donde encaja la imagen o el video. */
+export function trackerContentQuad(tracker: EditorTracker): TrackerQuad {
+  const { kind } = tracker.shape;
+  const quad =
+    kind === "rect" || kind === "ellipse"
+      ? tracker.refQuad
+      : boundsQuad(shapeOutline(tracker.shape));
+  return expandPoints(quadPoints(quad), tracker.expand).flat();
+}
+
 export function isTrackerActive(
   tracker: EditorTracker,
   timeSec: number,
@@ -261,6 +286,7 @@ export function defaultTrackerContent(): TrackerContent {
     assetId: null,
     fit: "cover",
     contentStartSec: 0,
+    anchorSec: 0,
     onEnd: "loop",
   };
 }
@@ -505,6 +531,7 @@ export function normalizeTrackers(value: unknown): EditorTracker[] {
             fallback.fit,
           ),
           contentStartSec: num(content.contentStartSec, 0, 0, FOREVER),
+          anchorSec: num(content.anchorSec, 0, 0, FOREVER),
           onEnd: oneOf(
             content.onEnd,
             ["loop", "freeze", "hide"] as const,

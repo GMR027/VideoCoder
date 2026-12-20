@@ -347,8 +347,7 @@ impl TrackShape {
                     for step in 1..CURVE_STEPS {
                         let t = step as f64 / CURVE_STEPS as f64;
                         let s = 1.0 - t;
-                        let weights =
-                            [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+                        let weights = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
                         out.push([
                             (0..4).map(|k| weights[k] * controls[k][0]).sum(),
                             (0..4).map(|k| weights[k] * controls[k][1]).sum(),

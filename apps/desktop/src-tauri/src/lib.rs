@@ -15,8 +15,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
-use vc_core::tracking::{TrackOutcome, TrackRequest, simplify_samples, track_video};
+use vc_core::tracking::{
+    LayerSource, TrackOutcome, TrackRequest, render_clip_layers, simplify_samples, track_video,
+};
 use vc_core::{
+    TrackingLayers,
     AudioFileInfo, AudioFx, AudioLoudness, AutoColorSuggestion, EditorAssetKind,
     EditorAudioExportOptions,
     EditorExportAudioCodec, EditorExportContainer, EditorExportFill, EditorExportQuality,
@@ -30,7 +33,7 @@ use vc_core::{
     analyze_auto_color as analyze_auto_color_core,
     analyze_reframe as analyze_reframe_core, analyze_trf_bytes,
     analyze_voice_level as analyze_voice_level_core, build_audio_preview_args,
-    build_deshake_filter, build_editor_args_with_encoder_format_and_stabilization,
+    build_deshake_filter, build_editor_args_with_tracking,
     build_editor_audio_premix_args, build_ffmpeg_args, build_level_audio_args,
     build_mastering_filter, build_preview_proxy_args, build_studio_export_args,
     build_studio_premix_args, build_studio_preview_args, build_studio_track_preview_args,
@@ -949,6 +952,100 @@ fn prepare_editor_stabilization_filters(
         }
     }
     Ok(filters)
+}
+
+/// Borra los archivos temporales al salir, también si falla o se cancela.
+#[derive(Default)]
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Dibuja las capas de seguimiento de cada clip visible antes de exportar.
+fn prepare_editor_tracking_layers(
+    app: &AppHandle,
+    job_id: &str,
+    project: &EditorProject,
+    ffmpeg: &str,
+    temporary: &mut TempFiles,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<TrackingLayers, JobError> {
+    let mut layers = TrackingLayers::default();
+    for (clip_index, clip) in project.clips.iter().enumerate() {
+        let hidden = project
+            .video_tracks
+            .iter()
+            .any(|track| track.id == clip.track_id && track.hidden);
+        if hidden
+            || !clip
+                .trackers
+                .iter()
+                .any(|tracker| tracker.draws_between(clip.trim_start_sec, clip.trim_end_sec))
+        {
+            continue;
+        }
+        let Some(asset) = project
+            .assets
+            .iter()
+            .find(|asset| asset.id == clip.asset_id && asset.kind == EditorAssetKind::Video)
+        else {
+            continue;
+        };
+        let info =
+            probe_media_core(&asset.path).map_err(|error| JobError::Failed(error.to_string()))?;
+        let stem = format!(
+            "vc-track-{}-{}-{clip_index}",
+            std::process::id(),
+            sanitize_file_stem(job_id)
+        );
+        let path_for = |layer: usize| std::env::temp_dir().join(format!("{stem}-{layer}.mkv"));
+        temporary
+            .0
+            .extend((0..clip.trackers.len()).map(path_for));
+        let asset_name = Path::new(&asset.path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("clip");
+        let mut last_percent = -1;
+        let rendered = render_clip_layers(
+            ffmpeg,
+            clip,
+            &project.assets,
+            LayerSource {
+                width: info.display_width,
+                height: info.display_height,
+                fps: info.video.fps,
+            },
+            &path_for,
+            &|| cancelled.load(Ordering::SeqCst),
+            &mut |done| {
+                let percent = (done * 20.0) as i32 * 5;
+                if percent != last_percent {
+                    last_percent = percent;
+                    let _ = app.emit(
+                        "editor-note",
+                        serde_json::json!({
+                            "jobId": job_id,
+                            "message": format!(
+                                "Preparando seguimiento de {asset_name}… {percent} %"
+                            ),
+                        }),
+                    );
+                }
+            },
+        );
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(JobError::Cancelled);
+        }
+        let rendered = rendered.map_err(|error| JobError::Failed(error.to_string()))?;
+        layers.clips.insert(clip.id.clone(), rendered);
+    }
+    Ok(layers)
 }
 
 #[tauri::command]
@@ -3815,6 +3912,19 @@ fn start_editor_export(
                 cleanup_editor_title_files(&titles_path);
                 error
             })?;
+            let mut temporary = TempFiles::default();
+            let tracking_layers = prepare_editor_tracking_layers(
+                app,
+                job_id,
+                &project_for_worker,
+                &ffmpeg_path,
+                &mut temporary,
+                cancelled,
+            )
+            .map_err(|error| {
+                cleanup_editor_title_files(&titles_path);
+                error
+            })?;
             let primary_args = prepare_editor_export_args(
                 &project_for_worker,
                 quality,
@@ -3828,6 +3938,7 @@ fn start_editor_export(
                 &encoder_name,
                 output_format,
                 &stabilization_filters,
+                &tracking_layers,
                 cancelled,
             )
             .map_err(|error| {
@@ -3886,6 +3997,7 @@ fn start_editor_export(
                 &fallback_encoder,
                 output_format,
                 &stabilization_filters,
+                &tracking_layers,
                 cancelled,
             ) {
                 Ok(args) => args,
@@ -3942,6 +4054,7 @@ fn prepare_editor_export_args(
     encoder_name: &str,
     output_format: EditorOutputFormat,
     stabilization_filters: &HashMap<String, ClipStabilization>,
+    tracking_layers: &TrackingLayers,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Vec<String>, JobError> {
     if audio_options.normalize_loudness {
@@ -3986,7 +4099,7 @@ fn prepare_editor_export_args(
             audio_options.normalize_loudness = false;
         }
     }
-    build_editor_args_with_encoder_format_and_stabilization(
+    build_editor_args_with_tracking(
         project,
         quality,
         target,
@@ -3996,6 +4109,7 @@ fn prepare_editor_export_args(
         encoder_name,
         output_format,
         stabilization_filters,
+        tracking_layers,
         partial,
     )
     .map_err(|error| JobError::Failed(error.to_string()))

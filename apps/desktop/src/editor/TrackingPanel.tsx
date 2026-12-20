@@ -7,8 +7,10 @@ import {
   IconWarning,
 } from "../components/Icons";
 import { formatTimecode } from "../lib/format";
+import { TrackerContentControls } from "./TrackerContentControls";
 import type { TrackerEditMode } from "./TrackingOverlay";
 import type {
+  EditorAsset,
   EditorClip,
   EditorTracker,
   TrackerShapeKind,
@@ -48,10 +50,12 @@ export type TrackingControls = {
   onFinishHere: () => void;
   onDismissIssue: () => void;
   onSeekSource: (sourceSec: number) => void;
+  onPickFile: (kind: "image" | "video") => Promise<void>;
 };
 
 type Props = {
   clip: EditorClip;
+  assets: EditorAsset[];
   sourceTime: number;
   playheadInside: boolean;
   controls: TrackingControls;
@@ -81,6 +85,7 @@ const ISSUE_TEXT: Partial<Record<TrackStop, string>> = {
 
 export function TrackingPanel({
   clip,
+  assets,
   sourceTime,
   playheadInside,
   controls,
@@ -378,6 +383,17 @@ export function TrackingPanel({
             </button>
           )}
         </div>
+      )}
+
+      {tracker && (
+        <TrackerContentControls
+          tracker={tracker}
+          assets={assets}
+          anchorSec={Math.max(tracker.startSec, clip.trimStartSec)}
+          onChange={controls.onChange}
+          onSnapshot={controls.onSnapshot}
+          onPickFile={controls.onPickFile}
+        />
       )}
     </div>
   );

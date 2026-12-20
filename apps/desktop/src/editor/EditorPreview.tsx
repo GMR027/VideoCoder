@@ -20,6 +20,7 @@ import type {
   EditorGraphic,
   EditorProject,
   EditorTitleClip,
+  EditorTracker,
   EditorTransform,
   PreviewAcceleration,
   WaveformData,
@@ -54,6 +55,18 @@ import {
 import { formatTimecode } from "../lib/format";
 import { registerCustomFont } from "../lib/customFonts";
 import { multiply, sourceToCanvas } from "./tracking";
+import {
+  contentTimeAt,
+  drawTrackers,
+  isContentFrozen,
+  makeTrackerScratch,
+  shownSourceTime,
+  trackerMediaKey,
+  trackerVideos,
+  type Drawable,
+  type TrackerScratch,
+} from "./trackingPreview";
+import { isTrackerActive } from "./tracking";
 import { TrackingOverlay } from "./TrackingOverlay";
 import type { TrackingStage } from "./useTracking";
 import { applyLutToPixels, loadLut, loadedLut, type CubeLut } from "./lut";
@@ -146,6 +159,7 @@ type PreviewScratch = {
   prep: Map<string, HTMLCanvasElement>;
   layer: Map<string, HTMLCanvasElement>;
   blur: HTMLCanvasElement | null;
+  trackers: Map<string, TrackerScratch>;
 };
 
 type SyncStats = {
@@ -233,6 +247,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       prep: new Map(),
       layer: new Map(),
       blur: null,
+      trackers: new Map(),
     });
     const statsRef = useRef({
       windowStart: 0,
@@ -504,12 +519,49 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           scratchRef.current.prep.delete(key);
         }
       }
+      for (const key of scratchRef.current.trackers.keys()) {
+        if (!clipIds.has(key)) {
+          scratchRef.current.trackers.delete(key);
+        }
+      }
       for (const key of scratchRef.current.layer.keys()) {
         if (!clipIds.has(key)) {
           scratchRef.current.layer.delete(key);
         }
       }
     }, [project.clips]);
+
+    const trackerMedia = (
+      clip: EditorClip,
+      tracker: EditorTracker,
+    ): Drawable | null => {
+      const asset = findAsset(
+        projectRef.current,
+        tracker.content.assetId ?? "",
+      );
+      const inserted = videoRefs.current.get(
+        trackerMediaKey(clip.id, tracker.id),
+      );
+      if (tracker.content.kind === "video") {
+        return inserted && inserted.readyState >= 2 && inserted.videoWidth > 0
+          ? inserted.dataset.hidden === "true"
+            ? null
+            : {
+                source: inserted,
+                width: inserted.videoWidth,
+                height: inserted.videoHeight,
+              }
+          : null;
+      }
+      const image = asset ? imageCache.current.get(asset.id) : undefined;
+      return image && image.complete && image.naturalWidth > 0
+        ? {
+            source: image,
+            width: image.naturalWidth,
+            height: image.naturalHeight,
+          }
+        : null;
+    };
 
     const drawClip = (
       context: CanvasRenderingContext2D,
@@ -566,11 +618,35 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         Math.abs(transform.height - 1) > 0.0005 ||
         Math.abs(transform.opacity - 1) > 0.0005;
       const colorMaxDimension = trackIndex === 0 ? 960 : 640;
+      let tracked: Drawable = {
+        source,
+        width: sourceWidth,
+        height: sourceHeight,
+      };
+      if (clip.trackers.length > 0 && asset.kind === "video") {
+        let trackerScratch = scratchRef.current.trackers.get(clip.id);
+        if (!trackerScratch) {
+          trackerScratch = makeTrackerScratch();
+          scratchRef.current.trackers.set(clip.id, trackerScratch);
+        }
+        tracked = drawTrackers(
+          clip,
+          tracked,
+          shownSourceTime(
+            clip,
+            elapsed,
+            source === video ? video : undefined,
+            Boolean(proxyUrlsRef.current[clip.id]),
+          ),
+          trackerScratch,
+          (tracker) => trackerMedia(clip, tracker),
+        );
+      }
       const prepared = prepareClipSource(
         clip,
-        source,
-        sourceWidth,
-        sourceHeight,
+        tracked.source,
+        tracked.width,
+        tracked.height,
         colorMaxDimension,
         scratchRef.current,
         clip.id,
@@ -1114,6 +1190,65 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 }
               }
             }
+          }
+        }
+
+        for (const { key, clip, tracker, asset } of trackerVideos(
+          currentProject.clips,
+          currentProject.assets,
+        )) {
+          const video = videoRefs.current.get(key);
+          if (!video) {
+            continue;
+          }
+          const track = currentProject.videoTracks.find(
+            (item) => item.id === clip.trackId,
+          );
+          const elapsed = time - clip.startSec;
+          const sourceTime =
+            clip.trimStartSec +
+            sourceOffsetForClipElapsed(clip, Math.max(0, elapsed));
+          const active =
+            Boolean(track && !track.hidden) &&
+            elapsed >= 0 &&
+            time < clipEnd(clip) &&
+            isTrackerActive(tracker, sourceTime);
+          const target = active
+            ? contentTimeAt(tracker, sourceTime, asset.durationSec)
+            : null;
+          video.dataset.hidden = String(target === null);
+          if (target === null) {
+            if (!video.paused) {
+              video.pause();
+            }
+            continue;
+          }
+          const drift = Math.abs(target - video.currentTime);
+          const moving =
+            isPlaying && !isContentFrozen(tracker, sourceTime, asset.durationSec);
+          if (
+            !video.seeking &&
+            drift > (moving ? (hardSeek ? 0.03 : 0.2) : 0.04)
+          ) {
+            try {
+              video.currentTime = target;
+            } catch {
+              // Sin metadata todavía.
+            }
+          }
+          const rate = Math.max(
+            0.25,
+            Math.min(4.5, clipInstantSpeedAtElapsed(clip, elapsed)),
+          );
+          if (Math.abs(video.playbackRate - rate) > 0.004) {
+            video.playbackRate = rate;
+          }
+          if (moving && video.paused) {
+            void video.play().catch(() => {
+              // Se reintenta en el siguiente fotograma.
+            });
+          } else if (!moving && !video.paused) {
+            video.pause();
           }
         }
 
@@ -2370,6 +2505,46 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               />
             );
           })}
+          {trackerVideos(previewClips, project.assets)
+            .filter(({ asset }) => !missing.has(asset.id))
+            .map(({ key, clip, asset }) => (
+              <video
+                key={`${key}-${proxyUrls[key] ?? "source"}`}
+                ref={(element) => {
+                  if (element) {
+                    videoRefs.current.set(key, element);
+                  } else {
+                    videoRefs.current.delete(key);
+                  }
+                }}
+                className="editor-pool-video"
+                src={proxyUrls[key] ?? mediaUrl(asset.path)}
+                crossOrigin="anonymous"
+                preload="auto"
+                playsInline
+                muted
+                onLoadedMetadata={handleMediaReady}
+                onCanPlay={handleMediaReady}
+                onSeeked={handleMediaReady}
+                onError={() => {
+                  if (proxyUrlsRef.current[key]) {
+                    onErrorRef.current(
+                      `No se pudo reproducir el proxy de ${asset.name}.`,
+                    );
+                    return;
+                  }
+                  void ensurePreviewProxy(
+                    {
+                      ...clip,
+                      id: key,
+                      trimStartSec: 0,
+                      trimEndSec: asset.durationSec,
+                    },
+                    asset,
+                  );
+                }}
+              />
+            ))}
           {project.audioClips.map((clip) => {
             const asset = findAsset(project, clip.assetId);
             if (!asset || missing.has(clip.assetId)) {

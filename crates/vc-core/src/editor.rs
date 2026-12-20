@@ -1,3 +1,4 @@
+use crate::tracking::{ContentKind, EditorTracker, TrackerLayer, layers_graph};
 use crate::audio::{
     AudioFx, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP, loudness_normalization_filters,
 };
@@ -20,7 +21,7 @@ pub const MIN_CLIP_SPEED: f64 = 0.25;
 pub const MAX_CLIP_SPEED: f64 = 4.0;
 pub const SPEED_RAMP_STEPS: usize = 24;
 
-const TONEMAP_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+pub(crate) const TONEMAP_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -302,6 +303,12 @@ pub struct EditorAsset {
     pub is_hdr: bool,
     #[serde(default)]
     pub animated: bool,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub duration_sec: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -669,6 +676,9 @@ pub struct EditorClip {
     pub speed_keyframes: Vec<EditorSpeedKeyframe>,
     #[serde(default)]
     pub stabilization: StabilizationSettings,
+    /// Zonas con seguimiento, en coordenadas del archivo original.
+    #[serde(default)]
+    pub trackers: Vec<EditorTracker>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -831,6 +841,19 @@ pub fn validate_editor_files(project: &EditorProject) -> Result<()> {
             && !Path::new(lut_path).is_file()
         {
             return Err(Error::FileNotFound(lut_path.into()));
+        }
+        for tracker in &clip.trackers {
+            if tracker.draws_between(clip.trim_start_sec, clip.trim_end_sec)
+                && let Some(asset) = tracker
+                    .content
+                    .asset_id
+                    .as_deref()
+                    .filter(|_| matches!(tracker.content.kind, ContentKind::Image | ContentKind::Video))
+                    .and_then(|id| assets.get(id))
+                && !Path::new(&asset.path).is_file()
+            {
+                return Err(Error::FileNotFound(asset.path.clone().into()));
+            }
         }
     }
     for clip in &project.audio_clips {
@@ -1205,6 +1228,41 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
     stabilization_filters: &HashMap<String, ClipStabilization>,
     output: &Path,
 ) -> Result<Vec<String>> {
+    build_editor_args_with_tracking(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        watermark,
+        encoder_name,
+        output_format,
+        stabilization_filters,
+        &TrackingLayers::default(),
+        output,
+    )
+}
+
+/// Capas de seguimiento ya escritas en disco, por clip.
+#[derive(Debug, Clone, Default)]
+pub struct TrackingLayers {
+    pub clips: HashMap<String, Vec<TrackerLayer>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_tracking(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    encoder_name: &str,
+    output_format: EditorOutputFormat,
+    stabilization_filters: &HashMap<String, ClipStabilization>,
+    tracking: &TrackingLayers,
+    output: &Path,
+) -> Result<Vec<String>> {
     validate_editor_project(project)?;
     let output_format = output_format.normalized()?;
     let encoder_codec = if encoder_name.contains("265") || encoder_name.contains("hevc") {
@@ -1315,6 +1373,21 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
     };
     let audio_input_base = next_input_index + usize::from(watermark_input.is_some());
 
+    // Las capas de seguimiento van detrás de todas las demás entradas: así no
+    // cambian los índices de gráficos, marca de agua ni audio.
+    let audible_clips = project
+        .audio_clips
+        .iter()
+        .filter(|clip| {
+            clip.volume > 0.001
+                && audio_tracks
+                    .get(clip.track_id.as_str())
+                    .is_some_and(|track| !track.muted)
+                && assets.contains_key(clip.asset_id.as_str())
+        })
+        .count();
+    let tracking_input_base = audio_input_base + audible_clips;
+
     let mut graph = build_video_graph(
         project,
         &render_clips,
@@ -1333,6 +1406,8 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
         watermark_input,
         hardware_upload,
         stabilization_filters,
+        tracking,
+        tracking_input_base,
         output,
     )?;
 
@@ -1386,6 +1461,14 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
                 track,
             },
         });
+    }
+
+    debug_assert_eq!(audible_clips, extra_audio_inputs);
+    for entry in &render_clips {
+        for layer in tracking.clips.get(&entry.clip.id).into_iter().flatten() {
+            args.push("-i".into());
+            args.push(layer.path.to_string_lossy().to_string());
+        }
     }
 
     let audio_label = append_audio_graph(&audio_sources, duration, audio_options, &mut graph);
@@ -2251,12 +2334,15 @@ fn build_video_graph(
     watermark: Option<(&WatermarkOverlay, usize)>,
     hardware_upload: bool,
     stabilization_filters: &HashMap<String, ClipStabilization>,
+    tracking: &TrackingLayers,
+    tracking_input_base: usize,
     output: &Path,
 ) -> Result<String> {
     let mut graph =
         format!("color=c=black:s={width}x{height}:r={fps_arg}:d={duration:.3},format=rgba[bg]");
     let mut last_label = "bg".to_string();
     let tonemap_filter = tonemap.filter_string();
+    let mut next_tracking_input = tracking_input_base;
 
     for (index, entry) in render_clips.iter().enumerate() {
         let clip = entry.clip;
@@ -2371,8 +2457,27 @@ fn build_video_graph(
                 .get(&clip.id)
                 .filter(|stabilization| !stabilization.filter.trim().is_empty())
         };
-        let tonemap_before_stabilization = stabilization_filter.is_some() && entry.asset.is_hdr;
         let mut source_prefix = format!("[{index}:v]");
+        // El seguimiento se compone sobre la fuente: estabilización, velocidad
+        // y encuadre lo arrastran igual que al propio video.
+        let tracker_layers = tracking.clips.get(&clip.id).map_or(&[][..], Vec::as_slice);
+        if !tracker_layers.is_empty() {
+            let inputs: Vec<usize> =
+                (next_tracking_input..next_tracking_input + tracker_layers.len()).collect();
+            next_tracking_input += tracker_layers.len();
+            let label = format!("trk{index}");
+            graph.push(';');
+            graph.push_str(&layers_graph(
+                &source_prefix,
+                &label,
+                tracker_layers,
+                &inputs,
+                entry.asset.is_hdr.then_some(tonemap_filter.as_str()),
+            ));
+            source_prefix = format!("[{label}]");
+        }
+        let needs_tonemap = entry.asset.is_hdr && tracker_layers.is_empty();
+        let tonemap_before_stabilization = stabilization_filter.is_some() && needs_tonemap;
         if let Some(stabilization) = stabilization_filter {
             if let Some(filter) = &stabilization.source_filter {
                 source_prefix.push_str(filter);
@@ -2418,7 +2523,7 @@ fn build_video_graph(
         } else {
             format!("{source_prefix}setpts=PTS-STARTPTS")
         };
-        if entry.asset.is_hdr && !tonemap_before_stabilization {
+        if needs_tonemap && !tonemap_before_stabilization {
             chain.push(',');
             chain.push_str(&tonemap_filter);
         }
@@ -3548,6 +3653,7 @@ mod tests {
                     lut_path: None,
                     lut_intensity: 100.0,
                     stabilization: StabilizationSettings::default(),
+                    trackers: Vec::new(),
                 },
                 EditorClip {
                     id: "c2".into(),
@@ -3585,6 +3691,7 @@ mod tests {
                     lut_path: None,
                     lut_intensity: 100.0,
                     stabilization: StabilizationSettings::default(),
+                    trackers: Vec::new(),
                 },
             ],
             audio_tracks: vec![],
@@ -3599,6 +3706,9 @@ mod tests {
                     has_audio: true,
                     is_hdr: false,
                     animated: false,
+                    width: 1920,
+                    height: 1080,
+                    duration_sec: 10.0,
                 },
                 EditorAsset {
                     id: "a2".into(),
@@ -3607,6 +3717,9 @@ mod tests {
                     has_audio: true,
                     is_hdr: false,
                     animated: false,
+                    width: 1920,
+                    height: 1080,
+                    duration_sec: 10.0,
                 },
             ],
         }

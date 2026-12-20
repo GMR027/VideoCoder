@@ -48,6 +48,7 @@ type Options = {
   seekTo: (time: number) => void;
   pausePlayback: () => void;
   onToast: (message: string) => void;
+  onPickFile: (kind: "image" | "video") => Promise<void>;
 };
 
 /** Lo que la vista previa necesita para dibujar y editar zonas. */
@@ -79,6 +80,7 @@ export function useTracking({
   seekTo,
   pausePlayback,
   onToast,
+  onPickFile,
 }: Options) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [drawing, setDrawing] = useState<TrackerShapeKind | null>(null);
@@ -379,6 +381,7 @@ export function useTracking({
       setIssue(null);
     },
     onDismissIssue: () => setIssue(null),
+    onPickFile,
     onSeekSource: (sourceSec) => {
       if (clipId) {
         seekSource(sourceSec, clipId);

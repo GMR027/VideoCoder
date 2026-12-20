@@ -5015,3 +5015,18 @@
 .tracking-strip .tracking-strip-off {
   background: rgba(14, 15, 17, 0.75);
 }
+
+.tracking-shapes.is-three {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.tracking-file {
+  display: flex;
+  gap: 5px;
+  min-width: 0;
+}
+
+.tracking-file select {
+  flex: 1;
+  min-width: 0;
+}

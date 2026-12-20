@@ -38,6 +38,7 @@ pub use editor::{
     ClipStabilization, clip_stabilization_geometry,
     build_editor_args_with_encoder_format_and_stabilization,
     build_editor_args_with_render_options, build_editor_args_with_target,
+    TrackingLayers, build_editor_args_with_tracking,
     build_editor_audio_premix_args, editor_duration, editor_titles_fonts_dir, editor_titles_path,
     validate_editor_files, validate_editor_project,
 };
