@@ -84,6 +84,7 @@ const BUILTIN_PRESETS: &[&str] = &[
     include_str!("../../../presets/tiktok.json"),
     include_str!("../../../presets/facebook-reels.json"),
     include_str!("../../../presets/whatsapp-status.json"),
+    include_str!("../../../presets/archive-av1.json"),
     include_str!("../../../presets/archive-hevc.json"),
 ];
 

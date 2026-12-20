@@ -1,9 +1,10 @@
 use crate::error::{Error, Result};
-use crate::util::{ffmpeg_bin, tool_version};
+use crate::util::{ffmpeg_bin, ffprobe_bin, tool_version};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
@@ -106,8 +107,13 @@ pub fn detect_encoders() -> Result<EncoderCatalog> {
         ("hevc_amf", "hevc", EncoderKind::Amf),
         ("h264_vaapi", "h264", EncoderKind::Vaapi),
         ("hevc_vaapi", "hevc", EncoderKind::Vaapi),
+        ("av1_nvenc", "av1", EncoderKind::Nvenc),
+        ("av1_qsv", "av1", EncoderKind::Qsv),
+        ("av1_amf", "av1", EncoderKind::Amf),
+        ("av1_vaapi", "av1", EncoderKind::Vaapi),
         ("libx264", "h264", EncoderKind::Software),
         ("libx265", "hevc", EncoderKind::Software),
+        ("libsvtav1", "av1", EncoderKind::Software),
     ];
 
     let mut encoders = Vec::with_capacity(candidates.len());
@@ -158,6 +164,59 @@ pub fn vaapi_device() -> Option<String> {
         }
     }
     None
+}
+
+/// Filtro de bitstream que recorta el relleno que algunas GPU (AMD) dejan dentro
+/// de la imagen al codificar HEVC: 1080p sale como 1088 filas visibles.
+///
+/// El relleno depende del driver, así que se mide codificando un fotograma.
+pub fn hevc_vaapi_crop_filter(width: u32, height: u32) -> Option<String> {
+    static CACHE: Mutex<Option<HashMap<(u32, u32), Option<String>>>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    cache
+        .get_or_insert_with(HashMap::new)
+        .entry((width, height))
+        .or_insert_with(|| {
+            let (decoded_width, decoded_height) = hevc_vaapi_decoded_size(width, height)?;
+            hevc_crop_filter((width, height), (decoded_width, decoded_height))
+        })
+        .clone()
+}
+
+fn hevc_crop_filter(wanted: (u32, u32), decoded: (u32, u32)) -> Option<String> {
+    let right = decoded.0.checked_sub(wanted.0)?;
+    let bottom = decoded.1.checked_sub(wanted.1)?;
+    (right > 0 || bottom > 0)
+        .then(|| format!("hevc_metadata=crop_right={right}:crop_bottom={bottom}"))
+}
+
+fn hevc_vaapi_decoded_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    let device = vaapi_device()?;
+    let mut encoder = Command::new(ffmpeg_bin()?)
+        .args(["-v", "error", "-vaapi_device", &device, "-f", "lavfi", "-i"])
+        .arg(format!("color=c=black:s={width}x{height}:r=30"))
+        .args(["-frames:v", "1", "-vf", "format=nv12,hwupload"])
+        .args(["-c:v", "hevc_vaapi", "-f", "hevc", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stream = encoder.stdout.take()?;
+    let probe = Command::new(ffprobe_bin()?)
+        .args(["-v", "error", "-f", "hevc", "-show_entries"])
+        .args(["frame=width,height", "-of", "csv=p=0", "-i", "-"])
+        .stdin(stream)
+        .stderr(Stdio::null())
+        .output();
+    let _ = encoder.wait();
+    let probe = probe.ok()?;
+    let text = String::from_utf8_lossy(&probe.stdout);
+    let mut values = text.lines().next()?.split(',');
+    Some((
+        values.next()?.trim().parse().ok()?,
+        values.next()?.trim().parse().ok()?,
+    ))
 }
 
 fn list_encoder_names(ffmpeg: &Path) -> Result<HashSet<String>> {
@@ -270,6 +329,8 @@ fn test_encoder(ffmpeg: &Path, name: &str) -> bool {
         command.args(["-preset", "veryfast", "-crf", "23"]);
     } else if name == "libx265" {
         command.args(["-preset", "veryfast", "-crf", "28"]);
+    } else if name == "libsvtav1" {
+        command.args(["-preset", "10", "-crf", "40"]);
     }
 
     command.args(["-f", "null", "-"]);
@@ -287,5 +348,24 @@ fn test_encoder(ffmpeg: &Path, name: &str) -> bool {
             false
         }
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorte_hevc_solo_cuando_sobra_imagen() {
+        assert_eq!(hevc_crop_filter((3840, 2160), (3840, 2160)), None);
+        assert_eq!(
+            hevc_crop_filter((1920, 1080), (1920, 1088)).as_deref(),
+            Some("hevc_metadata=crop_right=0:crop_bottom=8")
+        );
+        assert_eq!(
+            hevc_crop_filter((720, 1280), (768, 1280)).as_deref(),
+            Some("hevc_metadata=crop_right=48:crop_bottom=0")
+        );
+        assert_eq!(hevc_crop_filter((1920, 1080), (1280, 720)), None);
     }
 }

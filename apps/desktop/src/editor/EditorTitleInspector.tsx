@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { EditorTitleClip } from "./types";
 import {
@@ -9,6 +9,8 @@ import {
 import { InspectorTabs } from "./InspectorTabs";
 import { fileName, formatTimecode } from "../lib/format";
 import { fetchCustomFont, registerCustomFont } from "../lib/customFonts";
+import { isInsideLibrary } from "../library/library";
+import { useLibrary } from "../library/useLibrary";
 import {
   IconPlay,
   IconTrash,
@@ -20,6 +22,8 @@ type Props = {
   onChange: (patch: Partial<EditorTitleClip>) => void;
   onRemove: () => void;
   onPlay: () => void;
+  libraryRoot?: string | null;
+  onSavePathToLibrary?: (path: string) => Promise<string | null>;
 };
 
 const FONT_OPTIONS = [
@@ -49,6 +53,9 @@ const FONT_OPTIONS = [
   "Impact",
 ];
 
+/** Prefijo de los valores del selector que son archivos de la biblioteca. */
+const LIBRARY_FONT = "library:";
+
 type TitleTab = "content" | "style";
 
 export function EditorTitleInspector({
@@ -56,7 +63,14 @@ export function EditorTitleInspector({
   onChange,
   onRemove,
   onPlay,
+  libraryRoot = null,
+  onSavePathToLibrary,
 }: Props) {
+  const { items: libraryItems } = useLibrary(true);
+  const libraryFonts = libraryItems.filter((item) => item.kind === "font");
+  const fontInLibrary = isInsideLibrary(title.fontPath, libraryRoot);
+  const titleIdRef = useRef(title.id);
+  titleIdRef.current = title.id;
   const [activeTab, setActiveTab] = useState<TitleTab>("content");
   const [fontLoading, setFontLoading] = useState(false);
   const [fontError, setFontError] = useState<string | null>(null);
@@ -66,6 +80,42 @@ export function EditorTitleInspector({
     setActiveTab("content");
     setFontError(null);
   }, [title.id]);
+
+  const applyFontFile = async (path: string) => {
+    const titleId = title.id;
+    setFontError(null);
+    setFontLoading(true);
+    try {
+      const info = await fetchCustomFont(path);
+      if (!(await registerCustomFont(path, info.family, info.dataUrl))) {
+        throw new Error("No se pudo cargar la fuente.");
+      }
+      if (titleIdRef.current === titleId) {
+        onChange({ fontFamily: info.family, fontPath: path });
+      }
+    } catch (error) {
+      setFontError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setFontLoading(false);
+    }
+  };
+
+  const saveFontToLibrary = async () => {
+    const path = title.fontPath;
+    const titleId = title.id;
+    if (!path || !onSavePathToLibrary) {
+      return;
+    }
+    setFontLoading(true);
+    try {
+      const saved = await onSavePathToLibrary(path);
+      if (saved && titleIdRef.current === titleId) {
+        onChange({ fontPath: saved });
+      }
+    } finally {
+      setFontLoading(false);
+    }
+  };
 
   const pickCustomFont = async () => {
     setFontError(null);
@@ -79,14 +129,9 @@ export function EditorTitleInspector({
       if (typeof path !== "string" || !path) {
         return;
       }
-      setFontLoading(true);
-      const info = await fetchCustomFont(path);
-      await registerCustomFont(path, info.family, info.dataUrl);
-      onChange({ fontFamily: info.family, fontPath: path });
+      await applyFontFile(path);
     } catch (error) {
       setFontError(String(error));
-    } finally {
-      setFontLoading(false);
     }
   };
 
@@ -239,15 +284,38 @@ export function EditorTitleInspector({
               <label className="field-row">
                 <span>Fuente</span>
                 <select
-                  value={title.fontPath ? "__custom__" : title.fontFamily}
+                  value={
+                    title.fontPath
+                      ? libraryFonts.some((item) => item.path === title.fontPath)
+                        ? `${LIBRARY_FONT}${title.fontPath}`
+                        : "__custom__"
+                      : title.fontFamily
+                  }
+                  disabled={fontLoading}
                   onChange={(event) => {
                     const value = event.target.value;
                     if (value === "__custom__") {
                       return;
                     }
+                    if (value.startsWith(LIBRARY_FONT)) {
+                      void applyFontFile(value.slice(LIBRARY_FONT.length));
+                      return;
+                    }
                     onChange({ fontFamily: value, fontPath: null });
                   }}
                 >
+                  {libraryFonts.length > 0 && (
+                    <optgroup label="Biblioteca">
+                      {libraryFonts.map((item) => (
+                        <option
+                          key={item.path}
+                          value={`${LIBRARY_FONT}${item.path}`}
+                        >
+                          {item.name.replace(/\.(ttf|otf)$/i, "")}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                   {title.fontPath && (
                     <option value="__custom__">
                       {title.fontFamily} (personalizada)
@@ -270,6 +338,16 @@ export function EditorTitleInspector({
                   <IconUpload size={13} />{" "}
                   {fontLoading ? "Cargando…" : "Cargar fuente…"}
                 </button>
+                {title.fontPath && !fontInLibrary && onSavePathToLibrary && (
+                  <button
+                    type="button"
+                    className="secondary-button compact"
+                    onClick={() => void saveFontToLibrary()}
+                    disabled={fontLoading}
+                  >
+                    Guardar en biblioteca
+                  </button>
+                )}
                 {title.fontPath && (
                   <button
                     type="button"

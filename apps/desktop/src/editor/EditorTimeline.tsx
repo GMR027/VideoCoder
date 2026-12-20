@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -9,29 +10,37 @@ import {
 import type {
   EditorAudioClip,
   EditorClip,
+  EditorGraphic,
   EditorProject,
+  EditorTitleClip,
   WaveformData,
 } from "./types";
 import { AudioWaveform } from "./AudioWaveform";
 import {
-  assetMaxClipDuration,
   audioClipDuration,
   audioClipEnd,
+  clampFadePair,
   clampSpeed,
   clipDuration,
   clipEffectiveSpeed,
   clipEnd,
   findAsset,
   graphicDisplayName,
-  MIN_CLIP_SEC,
+  MIN_TITLE_SEC,
   projectDuration,
   snapTime,
   timelineWidthSec,
   trackIndex,
   transitionDuration,
   transitionLabel,
-  titleDuration,
 } from "./project";
+import {
+  moveVideoClip,
+  resizeAudioClip,
+  resizeVideoClip,
+  snapRange,
+  type ClipEdge,
+} from "./timelineEdit";
 import { formatTimecode } from "../lib/format";
 import {
   IconEye,
@@ -69,22 +78,15 @@ type Props = {
   onSelectTrack: (trackId: string) => void;
   onSelectAudioTrack: (trackId: string) => void;
   onSeek: (time: number) => void;
-  onMoveClip: (
-    clipId: string,
-    patch: { startSec?: number; trackId?: string },
-  ) => void;
+  /** Sustituye los clips de video durante un arrastre. */
+  onArrangeClips: (clips: EditorClip[]) => void;
   onMoveAudioClip: (
     clipId: string,
     patch: { startSec?: number; trackId?: string },
   ) => void;
-  onTrimClip: (
-    clipId: string,
-    patch: {
-      startSec?: number;
-      trimStartSec?: number;
-      trimEndSec?: number;
-    },
-  ) => void;
+  onResizeAudioClip: (clip: EditorAudioClip) => void;
+  onChangeTitle: (titleId: string, patch: OverlayPatch) => void;
+  onChangeGraphic: (graphicId: string, patch: OverlayPatch) => void;
   onSnapshot: () => void;
   onToggleTrackHidden: (trackId: string) => void;
   onToggleTrackLocked: (trackId: string) => void;
@@ -115,25 +117,22 @@ type Props = {
   onZoomChange: (value: number) => void;
 };
 
+export type OverlayPatch = {
+  startSec?: number;
+  endSec?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+};
+
+type OverlayKind = "title" | "graphic";
+
 type DragState = {
   clipId: string;
   startX: number;
   originalStart: number;
   originalTrack: string;
   duration: number;
-  moved: boolean;
-  snapshotDone: boolean;
-};
-
-type TrimDragState = {
-  clipId: string;
-  side: "start" | "end";
-  startX: number;
-  originalStart: number;
-  originalTrimStart: number;
-  originalTrimEnd: number;
-  assetDuration: number;
-  effectiveSpeed: number;
+  base: EditorProject;
   moved: boolean;
   snapshotDone: boolean;
 };
@@ -149,7 +148,7 @@ type AudioDragState = {
 
 type FadeDragState = {
   clipId: string;
-  scope: "video" | "clip-audio" | "audio";
+  scope: "video" | "clip-audio" | "audio" | OverlayKind;
   side: "start" | "end";
   startX: number;
   originalIn: number;
@@ -159,8 +158,13 @@ type FadeDragState = {
   snapshotDone: boolean;
 };
 
+const EPSILON_SEC = 0.001;
+const RESIZE_HINT =
+  "Encoge para recortar o estira para ralentizar. Con Mayús, estirar recupera lo recortado.";
 const RULER_HEIGHT = 30;
 const TRACK_HEIGHT = 48;
+// Más alta: los controles del clip van entre los tiradores de imagen y audio.
+const VIDEO_TRACK_HEIGHT = 62;
 
 export function EditorTimeline({
   project,
@@ -184,9 +188,11 @@ export function EditorTimeline({
   onSelectTrack,
   onSelectAudioTrack,
   onSeek,
-  onMoveClip,
+  onArrangeClips,
   onMoveAudioClip,
-  onTrimClip,
+  onResizeAudioClip,
+  onChangeTitle,
+  onChangeGraphic,
   onSnapshot,
   onToggleTrackHidden,
   onToggleTrackLocked,
@@ -222,7 +228,6 @@ export function EditorTimeline({
   } | null>(null);
   const [panning, setPanning] = useState(false);
   const dragRef = useRef<DragState | null>(null);
-  const trimDragRef = useRef<TrimDragState | null>(null);
   const audioDragRef = useRef<AudioDragState | null>(null);
   const fadeDragRef = useRef<FadeDragState | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -380,6 +385,7 @@ export function EditorTimeline({
       originalStart: clip.startSec,
       originalTrack: clip.trackId,
       duration: clipDuration(clip),
+      base: projectRef.current,
       moved: false,
       snapshotDone: false,
     };
@@ -403,15 +409,14 @@ export function EditorTimeline({
       }
 
       let nextStart = Math.max(0, drag.originalStart + delta);
-      const current = projectRef.current;
       const candidates = [0, currentTimeRef.current];
-      for (const item of current.clips) {
+      for (const item of drag.base.clips) {
         if (item.id === drag.clipId) {
           continue;
         }
         candidates.push(item.startSec, clipEnd(item));
       }
-      nextStart = snapTime(nextStart, candidates, pxPerSec);
+      nextStart = snapRange(nextStart, drag.duration, candidates, pxPerSec);
 
       const element = document.elementFromPoint(
         moveEvent.clientX,
@@ -420,10 +425,9 @@ export function EditorTimeline({
       const trackElement = element?.closest<HTMLElement>("[data-video-track]");
       const trackId = trackElement?.dataset.videoTrack ?? drag.originalTrack;
 
-      onMoveClip(drag.clipId, {
-        startSec: nextStart,
-        trackId,
-      });
+      onArrangeClips(
+        moveVideoClip(drag.base, drag.clipId, trackId, nextStart),
+      );
     };
 
     const up = () => {
@@ -513,126 +517,169 @@ export function EditorTimeline({
     window.addEventListener("pointerup", up);
   };
 
-  const beginClipTrim = (
+  /** Arrastre horizontal: avisa del desplazamiento en segundos. */
+  const beginTimeDrag = (
+    event: ReactPointerEvent<HTMLElement>,
+    id: string,
+    setActive: (id: string | null) => void,
+    onDelta: (deltaSec: number, event: PointerEvent) => void,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    let moved = false;
+    const move = (moveEvent: PointerEvent) => {
+      if (!moved) {
+        if (Math.abs(moveEvent.clientX - startX) < 2) {
+          return;
+        }
+        moved = true;
+        onSnapshot();
+        setActive(id);
+      }
+      onDelta((moveEvent.clientX - startX) / pxPerSec, moveEvent);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      setActive(null);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
+
+  /** Bordes a los que se imanta un arrastre, sin contar el propio elemento. */
+  const snapCandidates = (base: EditorProject, ownId: string): number[] => {
+    const candidates = [0, currentTimeRef.current];
+    for (const item of base.clips) {
+      if (item.id !== ownId) {
+        candidates.push(item.startSec, clipEnd(item));
+      }
+    }
+    for (const item of base.audioClips) {
+      if (item.id !== ownId) {
+        candidates.push(item.startSec, audioClipEnd(item));
+      }
+    }
+    for (const item of [...base.titles, ...(base.graphics ?? [])]) {
+      if (item.id !== ownId) {
+        candidates.push(item.startSec, item.endSec);
+      }
+    }
+    return candidates;
+  };
+
+  const beginClipResize = (
     event: ReactPointerEvent<HTMLSpanElement>,
     clip: EditorClip,
-    side: "start" | "end",
+    side: ClipEdge,
+  ) => {
+    const base = projectRef.current;
+    const track = base.videoTracks.find((item) => item.id === clip.trackId);
+    if (event.button !== 0 || track?.locked) {
+      return;
+    }
+    onSelectClip(clip.id);
+    const origin = side === "start" ? clip.startSec : clipEnd(clip);
+    const candidates = snapCandidates(base, clip.id);
+    beginTimeDrag(event, clip.id, setTrimmingId, (delta, moveEvent) => {
+      const edge = snapTime(
+        roundToFrame(origin + delta, fps),
+        candidates,
+        pxPerSec,
+      );
+      onArrangeClips(
+        resizeVideoClip(base, clip.id, side, edge, moveEvent.shiftKey),
+      );
+    });
+  };
+
+  const beginAudioResize = (
+    event: ReactPointerEvent<HTMLSpanElement>,
+    clip: EditorAudioClip,
+    side: ClipEdge,
   ) => {
     if (event.button !== 0) {
       return;
     }
-    const track = projectRef.current.videoTracks.find(
-      (item) => item.id === clip.trackId,
-    );
-    if (track?.locked) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    onSelectClip(clip.id);
-
-    const asset = findAsset(projectRef.current, clip.assetId);
-    if (!asset) {
-      return;
-    }
-
-    trimDragRef.current = {
-      clipId: clip.id,
-      side,
-      startX: event.clientX,
-      originalStart: clip.startSec,
-      originalTrimStart: clip.trimStartSec,
-      originalTrimEnd: clip.trimEndSec,
-      assetDuration: assetMaxClipDuration(asset),
-      effectiveSpeed: Math.max(0.001, clipEffectiveSpeed(clip)),
-      moved: false,
-      snapshotDone: false,
-    };
-
-    const move = (moveEvent: PointerEvent) => {
-      const drag = trimDragRef.current;
-      if (!drag) {
-        return;
+    const base = projectRef.current;
+    onSelectAudioClip(clip.id);
+    const origin = side === "start" ? clip.startSec : audioClipEnd(clip);
+    const candidates = snapCandidates(base, clip.id);
+    beginTimeDrag(event, clip.id, setTrimmingId, (delta, moveEvent) => {
+      const edge = snapTime(origin + delta, candidates, pxPerSec);
+      const resized = resizeAudioClip(
+        base,
+        clip.id,
+        side,
+        edge,
+        moveEvent.shiftKey,
+      );
+      if (resized) {
+        onResizeAudioClip(resized);
       }
-      if (!drag.moved) {
-        if (Math.abs(moveEvent.clientX - drag.startX) < 2) {
+    });
+  };
+
+  const selectOverlay = (kind: OverlayKind, id: string) =>
+    kind === "title" ? onSelectTitle(id) : onSelectGraphic(id);
+
+  const changeOverlay = (
+    kind: OverlayKind,
+    id: string,
+    patch: OverlayPatch,
+  ) =>
+    kind === "title" ? onChangeTitle(id, patch) : onChangeGraphic(id, patch);
+
+  const beginOverlayDrag = (
+    event: ReactPointerEvent<HTMLElement>,
+    kind: OverlayKind,
+    item: EditorTitleClip | EditorGraphic,
+    part: ClipEdge | "body",
+  ) => {
+    if (event.button !== 0) {
+      return;
+    }
+    selectOverlay(kind, item.id);
+    const { startSec, endSec, fadeInSec, fadeOutSec } = item;
+    const length = endSec - startSec;
+    const candidates = snapCandidates(projectRef.current, item.id);
+    beginTimeDrag(
+      event,
+      item.id,
+      part === "body" ? setDraggingId : setTrimmingId,
+      (delta) => {
+        if (part === "body") {
+          const start = snapRange(
+            Math.max(0, startSec + delta),
+            length,
+            candidates,
+            pxPerSec,
+          );
+          changeOverlay(kind, item.id, {
+            startSec: start,
+            endSec: start + length,
+          });
           return;
         }
-        drag.moved = true;
-        if (!drag.snapshotDone) {
-          drag.snapshotDone = true;
-          onSnapshot();
-        }
-        setTrimmingId(drag.clipId);
-      }
-
-      const delta = (moveEvent.clientX - drag.startX) / pxPerSec;
-      const current = projectRef.current;
-      const candidates = [0, currentTimeRef.current];
-      for (const item of current.clips) {
-        if (item.id === drag.clipId) {
-          continue;
-        }
-        candidates.push(item.startSec, clipEnd(item));
-      }
-
-      const effectiveSpeed = drag.effectiveSpeed;
-      if (drag.side === "start") {
-        const rawStart = roundToFrame(drag.originalStart + delta, fps);
-        const snappedStart = snapTime(rawStart, candidates, pxPerSec);
-        let appliedDelta = snappedStart - drag.originalStart;
-        const minDelta = Math.max(
-          -drag.originalStart,
-          -drag.originalTrimStart / effectiveSpeed,
-        );
-        const maxDelta =
-          (drag.originalTrimEnd - drag.originalTrimStart) / effectiveSpeed -
-          MIN_CLIP_SEC;
-        appliedDelta = Math.max(
-          minDelta,
-          Math.min(appliedDelta, maxDelta),
-        );
-        onTrimClip(drag.clipId, {
-          startSec: Math.max(0, drag.originalStart + appliedDelta),
-          trimStartSec: Math.max(
-            0,
-            Math.min(
-              drag.originalTrimEnd - MIN_CLIP_SEC * effectiveSpeed,
-              drag.originalTrimStart + appliedDelta * effectiveSpeed,
-            ),
-          ),
-        });
-      } else {
-        const rawEnd =
-          drag.originalStart +
-          (drag.originalTrimEnd - drag.originalTrimStart) / effectiveSpeed +
-          delta;
-        const snappedEnd = snapTime(
-          roundToFrame(rawEnd, fps),
+        const edge = snapTime(
+          (part === "start" ? startSec : endSec) + delta,
           candidates,
           pxPerSec,
         );
-        const trimEnd = Math.max(
-          drag.originalTrimStart + MIN_CLIP_SEC * effectiveSpeed,
-          Math.min(
-            drag.originalTrimStart +
-              (snappedEnd - drag.originalStart) * effectiveSpeed,
-            drag.assetDuration,
-          ),
-        );
-        onTrimClip(drag.clipId, { trimEndSec: trimEnd });
-      }
-    };
-
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      trimDragRef.current = null;
-      setTrimmingId(null);
-    };
-
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+        const nextStart =
+          part === "start" ? Math.min(edge, endSec - MIN_TITLE_SEC) : startSec;
+        const nextEnd =
+          part === "end" ? Math.max(edge, startSec + MIN_TITLE_SEC) : endSec;
+        changeOverlay(kind, item.id, {
+          startSec: Math.max(0, nextStart),
+          endSec: nextEnd,
+          ...clampFadePair(fadeInSec, fadeOutSec, nextEnd - nextStart),
+        });
+      },
+    );
   };
 
   const beginFadeDrag = (
@@ -647,7 +694,7 @@ export function EditorTimeline({
     if (event.button !== 0) {
       return;
     }
-    if (scope !== "audio") {
+    if (scope === "video" || scope === "clip-audio") {
       const clip = projectRef.current.clips.find((item) => item.id === clipId);
       const track = clip
         ? projectRef.current.videoTracks.find(
@@ -660,7 +707,9 @@ export function EditorTimeline({
     }
     event.preventDefault();
     event.stopPropagation();
-    if (scope === "audio") {
+    if (scope === "title" || scope === "graphic") {
+      selectOverlay(scope, clipId);
+    } else if (scope === "audio") {
       onSelectAudioClip(clipId);
     } else {
       onSelectClip(clipId);
@@ -706,7 +755,15 @@ export function EditorTimeline({
           Math.max(0, Math.min(Math.max(0, drag.duration - other), raw)) * 100,
         ) / 100;
 
-      if (drag.scope === "audio") {
+      if (drag.scope === "title" || drag.scope === "graphic") {
+        changeOverlay(
+          drag.scope,
+          drag.clipId,
+          drag.side === "start"
+            ? { fadeInSec: next }
+            : { fadeOutSec: next },
+        );
+      } else if (drag.scope === "audio") {
         onAudioFade(
           drag.clipId,
           drag.side === "start"
@@ -786,6 +843,92 @@ export function EditorTimeline({
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", up);
+  };
+
+  const renderOverlay = (
+    kind: OverlayKind,
+    item: EditorTitleClip | EditorGraphic,
+    name: string,
+  ) => {
+    const length = Math.max(0, item.endSec - item.startSec);
+    const width = Math.max(18, length * pxPerSec);
+    const fades = clampFadePair(item.fadeInSec, item.fadeOutSec, length);
+    const selected =
+      item.id === (kind === "title" ? selectedTitleId : selectedGraphicId);
+    return (
+      <div
+        className={`timeline-title-clip ${
+          kind === "graphic" ? "timeline-graphic-clip" : ""
+        } ${selected ? "is-selected" : ""} ${
+          draggingId === item.id ? "is-dragging" : ""
+        } ${trimmingId === item.id ? "is-trimming" : ""} ${
+          fadingId === item.id ? "is-fading" : ""
+        }`}
+        key={item.id}
+        style={{ left: item.startSec * pxPerSec, width }}
+        role="button"
+        tabIndex={0}
+        aria-label={`${kind === "title" ? "Título" : "Gráfico"} ${name}`}
+        title={`${name} · ${formatTimecode(
+          item.startSec,
+          1,
+        )} – ${formatTimecode(item.endSec, 1)}`}
+        onPointerDown={(event) => beginOverlayDrag(event, kind, item, "body")}
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            selectOverlay(kind, item.id);
+          }
+        }}
+      >
+        <span className="timeline-title-name">{name}</span>
+        <span className="timeline-title-meta">{formatTimecode(length, 1)}</span>
+        {(["start", "end"] as const).map((side) => {
+          const isStart = side === "start";
+          const value = isStart ? fades.fadeInSec : fades.fadeOutSec;
+          const offset = `${Math.min(
+            width - 7,
+            Math.max(7, value * pxPerSec),
+          )}px`;
+          return (
+            <Fragment key={side}>
+              {value > EPSILON_SEC && (
+                <span
+                  className={`timeline-fade-wedge is-title ${
+                    isStart ? "is-in" : "is-out"
+                  }`}
+                  style={{ width: value * pxPerSec }}
+                />
+              )}
+              <span
+                className={`timeline-fade-handle is-title is-${side}`}
+                style={isStart ? { left: offset } : { right: offset }}
+                title={`${
+                  isStart ? "Entrada" : "Salida"
+                } gradual: ${formatTimecode(value, 2)}`}
+                onPointerDown={(event) =>
+                  beginFadeDrag(
+                    event,
+                    item.id,
+                    kind,
+                    side,
+                    fades.fadeInSec,
+                    fades.fadeOutSec,
+                    length,
+                  )
+                }
+              />
+            </Fragment>
+          );
+        })}
+        <ResizeHandles
+          width={width}
+          hint="Arrastra para cambiar la duración"
+          onBegin={(event, side) => beginOverlayDrag(event, kind, item, side)}
+        />
+      </div>
+    );
   };
 
   const interval = tickInterval(pxPerSec);
@@ -905,7 +1048,7 @@ export function EditorTimeline({
                 activeTrackId === track.id ? "is-active" : ""
               } ${track.locked ? "is-locked" : ""}`}
               key={track.id}
-              style={{ height: TRACK_HEIGHT }}
+              style={{ height: VIDEO_TRACK_HEIGHT }}
               onClick={() => onSelectTrack(track.id)}
               title="Seleccionar esta capa para añadir clips"
             >
@@ -1063,7 +1206,7 @@ export function EditorTimeline({
                     }`}
                     key={track.id}
                     data-video-track={track.id}
-                    style={{ height: TRACK_HEIGHT }}
+                    style={{ height: VIDEO_TRACK_HEIGHT }}
                     onPointerDown={(event) => {
                       if (event.target === event.currentTarget) {
                         onSelectTrack(track.id);
@@ -1078,10 +1221,22 @@ export function EditorTimeline({
                           : "Arrastra un video o imagen aquí o usa “+”"}
                       </span>
                     )}
-                    {clips.map((clip) => {
+                    {clips.map((clip, clipIndex) => {
                       const asset = findAsset(project, clip.assetId);
                       const clipLength = clipDuration(clip);
                       const width = Math.max(14, clipLength * pxPerSec);
+                      // La insignia de transición tapa el inicio del clip.
+                      const overlapPx =
+                        clipIndex > 0 && clip.transitionIn
+                          ? Math.min(
+                              90,
+                              Math.max(
+                                0,
+                                clipEnd(clips[clipIndex - 1]) - clip.startSec,
+                              ) * pxPerSec,
+                            )
+                          : 0;
+                      const controlsWidth = width - overlapPx - 32;
                       const index = trackIndex(project, clip.trackId);
                       const selected = clip.id === selectedClipId;
                       const videoFadeIn = Math.min(
@@ -1143,12 +1298,15 @@ export function EditorTimeline({
                             />
                           )}
                           <div className="timeline-clip-shade" />
-                          <div className="timeline-clip-content">
-                            <span className="timeline-clip-title-row">
-                              <span className="timeline-clip-name">
-                                {asset?.name ?? "Archivo no encontrado"}
-                              </span>
-                              {asset?.hasAudio && (
+                          <div
+                            className="timeline-clip-content"
+                            style={{ paddingLeft: 16 + overlapPx }}
+                          >
+                            <span className="timeline-clip-name">
+                              {asset?.name ?? "Archivo no encontrado"}
+                            </span>
+                            <span className="timeline-clip-controls">
+                              {asset?.hasAudio && controlsWidth >= 20 && (
                                 <button
                                   type="button"
                                   className={`timeline-clip-mute ${
@@ -1159,14 +1317,14 @@ export function EditorTimeline({
                                   aria-label={
                                     clip.muted
                                       ? "Activar audio del clip"
-                                      : "Silenciar clip"
+                                      : "Quitar audio del clip"
                                   }
                                   title={
                                     track.locked
                                       ? "Capa bloqueada"
                                       : clip.muted
                                         ? "Activar audio del clip"
-                                        : "Silenciar clip"
+                                        : "Quitar audio del clip"
                                   }
                                   onPointerDown={(event) => {
                                     event.preventDefault();
@@ -1179,33 +1337,40 @@ export function EditorTimeline({
                                   onKeyDown={(event) => event.stopPropagation()}
                                 >
                                   {clip.muted ? (
-                                    <IconVolumeOff size={11} />
+                                    <IconVolumeOff size={14} />
                                   ) : (
-                                    <IconVolume size={11} />
+                                    <IconVolume size={14} />
+                                  )}
+                                  {clip.muted && controlsWidth >= 120 && (
+                                    <span>Sin audio</span>
                                   )}
                                 </button>
                               )}
-                            </span>
-                            <span className="timeline-clip-meta">
-                              {formatTimecode(clipDuration(clip), 0)}
+                              {controlsWidth >= 60 && (
+                                <span className="timeline-clip-meta">
+                                  {formatTimecode(clipDuration(clip), 0)}
+                                </span>
+                              )}
+                              {controlsWidth >= 100 &&
+                                asset?.kind !== "image" &&
+                                (clip.speedKeyframes.length > 0 ||
+                                  Math.abs(clampSpeed(clip.speed) - 1) >
+                                    0.001) && (
+                                  <span
+                                    className="timeline-speed-badge"
+                                    title={
+                                      clip.speedKeyframes.length > 0
+                                        ? `Rampa de velocidad · media ${clipEffectiveSpeed(clip).toFixed(2)}×`
+                                        : `Velocidad ${clampSpeed(clip.speed).toFixed(2)}×`
+                                    }
+                                  >
+                                    {clip.speedKeyframes.length > 0
+                                      ? "RAMP"
+                                      : `${clampSpeed(clip.speed).toFixed(2)}×`}
+                                  </span>
+                                )}
                             </span>
                           </div>
-                          {asset?.kind !== "image" &&
-                            (clip.speedKeyframes.length > 0 ||
-                              Math.abs(clampSpeed(clip.speed) - 1) > 0.001) && (
-                              <span
-                                className="timeline-speed-badge"
-                                title={
-                                  clip.speedKeyframes.length > 0
-                                    ? `Rampa de velocidad · media ${clipEffectiveSpeed(clip).toFixed(2)}×`
-                                    : `Velocidad ${clampSpeed(clip.speed).toFixed(2)}×`
-                                }
-                              >
-                                {clip.speedKeyframes.length > 0
-                                  ? "RAMP"
-                                  : `${clampSpeed(clip.speed).toFixed(2)}×`}
-                              </span>
-                            )}
                           {missing.has(clip.assetId) && (
                             <IconWarning
                               size={12}
@@ -1359,25 +1524,16 @@ export function EditorTimeline({
                               )}% · ${formatTimecode(point.timeSec, 2)}`}
                             />
                             ))}
-                          {!track.locked && asset?.kind !== "image" && (
-                            <span
-                              className="timeline-trim-handle is-start"
-                              title="Recortar inicio"
-                              onPointerDown={(event) =>
-                                beginClipTrim(event, clip, "start")
-                              }
-                            />
-                          )}
                           {!track.locked && (
-                            <span
-                              className="timeline-trim-handle is-end"
-                              title={
+                            <ResizeHandles
+                              width={width}
+                              hint={
                                 asset?.kind === "image"
-                                  ? "Ajustar duración"
-                                  : "Recortar final"
+                                  ? "Arrastra para cambiar la duración"
+                                  : RESIZE_HINT
                               }
-                              onPointerDown={(event) =>
-                                beginClipTrim(event, clip, "end")
+                              onBegin={(event, side) =>
+                                beginClipResize(event, clip, side)
                               }
                             />
                           )}
@@ -1496,7 +1652,7 @@ export function EditorTimeline({
                             selected ? "is-selected" : ""
                           } ${
                             draggingAudioId === clip.id ? "is-dragging" : ""
-                          } ${fadingId === clip.id ? "is-fading" : ""}`}
+                          } ${trimmingId === clip.id ? "is-trimming" : ""} ${fadingId === clip.id ? "is-fading" : ""}`}
                           key={clip.id}
                           style={{
                             left: clip.startSec * pxPerSec,
@@ -1616,6 +1772,13 @@ export function EditorTimeline({
                               )}% · ${formatTimecode(point.timeSec, 2)}`}
                             />
                           ))}
+                          <ResizeHandles
+                            width={clipWidth}
+                            hint={RESIZE_HINT}
+                            onBegin={(event, side) =>
+                              beginAudioResize(event, clip, side)
+                            }
+                          />
                         </div>
                       );
                     })}
@@ -1638,52 +1801,9 @@ export function EditorTimeline({
                     Pulsa el + de T1 para añadir un título
                   </span>
                 )}
-                {project.titles.map((title) => {
-                  const selected = title.id === selectedTitleId;
-                  const width = Math.max(
-                    18,
-                    titleDuration(title) * pxPerSec,
-                  );
-                  return (
-                    <div
-                      className={`timeline-title-clip ${
-                        selected ? "is-selected" : ""
-                      }`}
-                      key={title.id}
-                      style={{
-                        left: title.startSec * pxPerSec,
-                        width,
-                      }}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`Título ${title.text || "sin texto"}`}
-                      title={title.text}
-                      onPointerDown={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onSelectTitle(title.id);
-                      }}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onSelectTitle(title.id);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          onSelectTitle(title.id);
-                        }
-                      }}
-                    >
-                      <span className="timeline-title-name">
-                        {title.text || "Título"}
-                      </span>
-                      <span className="timeline-title-meta">
-                        {formatTimecode(titleDuration(title), 0)}
-                      </span>
-                    </div>
-                  );
-                })}
+                {project.titles.map((title) =>
+                  renderOverlay("title", title, title.text || "Título"),
+                )}
               </div>
 
               <div
@@ -1701,55 +1821,13 @@ export function EditorTimeline({
                     Añade stickers, formas o plantillas desde Gráficos
                   </span>
                 )}
-                {(project.graphics ?? []).map((graphic) => {
-                  const selected = graphic.id === selectedGraphicId;
-                  const width = Math.max(
-                    18,
-                    (graphic.endSec - graphic.startSec) * pxPerSec,
-                  );
-                  return (
-                    <div
-                      className={`timeline-title-clip timeline-graphic-clip ${
-                        selected ? "is-selected" : ""
-                      }`}
-                      key={graphic.id}
-                      style={{
-                        left: graphic.startSec * pxPerSec,
-                        width,
-                      }}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`Gráfico ${graphicDisplayName(graphic)}`}
-                      title={`${graphicDisplayName(graphic)} · ${formatTimecode(
-                        graphic.startSec,
-                        1,
-                      )} – ${formatTimecode(graphic.endSec, 1)}`}
-                      onPointerDown={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onSelectGraphic(graphic.id);
-                      }}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onSelectGraphic(graphic.id);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          onSelectGraphic(graphic.id);
-                        }
-                      }}
-                    >
-                      <span className="timeline-title-name">
-                        {graphicDisplayName(graphic)}
-                      </span>
-                      <span className="timeline-title-meta">
-                        {formatTimecode(graphic.endSec - graphic.startSec, 0)}
-                      </span>
-                    </div>
-                  );
-                })}
+                {(project.graphics ?? []).map((graphic) =>
+                  renderOverlay(
+                    "graphic",
+                    graphic,
+                    graphicDisplayName(graphic),
+                  ),
+                )}
               </div>
 
               <div
@@ -1793,6 +1871,32 @@ export function EditorTimeline({
         </div>
       </div>
     </section>
+  );
+}
+
+function ResizeHandles({
+  width,
+  hint,
+  onBegin,
+}: {
+  width: number;
+  hint: string;
+  onBegin: (event: ReactPointerEvent<HTMLSpanElement>, side: ClipEdge) => void;
+}) {
+  // En clips muy cortos queda sitio en el centro para moverlos.
+  const size = Math.min(14, width / 3);
+  return (
+    <>
+      {(["start", "end"] as const).map((side) => (
+        <span
+          key={side}
+          className={`timeline-trim-handle is-${side}`}
+          style={{ width: size }}
+          title={hint}
+          onPointerDown={(event) => onBegin(event, side)}
+        />
+      ))}
+    </>
   );
 }
 

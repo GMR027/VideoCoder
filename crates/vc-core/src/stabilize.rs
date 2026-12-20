@@ -3,11 +3,136 @@ use crate::util::filter_path;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const STABILIZATION_CACHE_VERSION: &str = "stabilize-v1";
+pub const STABILIZATION_CACHE_VERSION: &str = "stabilize-v2";
 pub const VIDSTAB_DETECT_SHAKINESS: u8 = 6;
 pub const VIDSTAB_DETECT_ACCURACY: u8 = 12;
 pub const VIDSTAB_DETECT_STEPSIZE: u8 = 6;
 pub const VIDSTAB_DETECT_MINCONTRAST: f64 = 0.25;
+
+/// Lado corto máximo del análisis. A 540p la vibración residual empeora; por
+/// encima de 1080p solo aumenta el tiempo.
+pub const STABILIZATION_ANALYSIS_SHORT_SIDE: u32 = 1080;
+
+/// Tamaños y frame rate con los que se analiza y se transforma un video.
+///
+/// El análisis depende solo de la fuente y del frame rate, así que se reutiliza
+/// entre destinos; la transformación se hace al tamaño que necesita la salida.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StabilizationGeometry {
+    pub source: (u32, u32),
+    pub analysis: (u32, u32),
+    pub transform: (u32, u32),
+    /// Frame rate al que se reduce la fuente; `None` conserva el original.
+    pub fps_arg: Option<String>,
+    /// La fuente es SDR de rango completo y hay que pasarla a rango limitado.
+    pub full_range: bool,
+}
+
+impl StabilizationGeometry {
+    /// `required_scale` es la proporción salida/fuente que necesita el destino
+    /// (1.0 conserva la resolución). `fps_limit` es el frame rate útil máximo.
+    pub fn new(
+        source_width: u32,
+        source_height: u32,
+        source_fps: f64,
+        required_scale: f64,
+        fps_limit: Option<(f64, &str)>,
+    ) -> Self {
+        let source = (source_width.max(2), source_height.max(2));
+        let short_side = source.0.min(source.1) as f64;
+        let analysis_scale = (STABILIZATION_ANALYSIS_SHORT_SIDE as f64 / short_side).min(1.0);
+        let required = if required_scale.is_finite() && required_scale > 0.0 {
+            required_scale.min(1.0)
+        } else {
+            1.0
+        };
+        // Casi a tamaño completo no compensa un reescalado adicional.
+        let transform_scale = if required > 0.9 {
+            1.0
+        } else {
+            required.max(analysis_scale)
+        };
+        let fps_arg = fps_limit
+            .filter(|(limit, _)| {
+                limit.is_finite() && *limit > 0.0 && source_fps > limit * 1.01
+            })
+            .map(|(_, arg)| arg.to_string());
+        Self {
+            source,
+            analysis: scaled_size(source, analysis_scale),
+            transform: scaled_size(source, transform_scale),
+            fps_arg,
+            full_range: false,
+        }
+    }
+
+    pub fn with_full_range(mut self, full_range: bool) -> Self {
+        self.full_range = full_range;
+        self
+    }
+
+    /// Identifica el análisis dentro de la caché.
+    pub fn analysis_key(&self) -> String {
+        format!(
+            "{}x{}@{}",
+            self.analysis.0,
+            self.analysis.1,
+            self.fps_arg.as_deref().unwrap_or("src")
+        )
+    }
+
+    /// Proporción que lleva el movimiento medido al tamaño de transformación.
+    pub fn trf_scale(&self) -> f64 {
+        self.transform.0 as f64 / self.analysis.0 as f64
+    }
+
+    /// Filtro que debe ir el primero de la cadena, antes de estabilizar.
+    pub fn source_filter(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(fps) = &self.fps_arg {
+            parts.push(format!("fps={fps}"));
+        }
+        let resized = self.transform != self.source;
+        if resized || self.full_range {
+            let mut options = Vec::new();
+            if resized {
+                options.push(format!(
+                    "{}:{}:flags=lanczos",
+                    self.transform.0, self.transform.1
+                ));
+            }
+            if self.full_range {
+                options.push("out_range=tv".to_string());
+            }
+            parts.push(format!("scale={}", options.join(":")));
+            if self.full_range {
+                parts.push("format=yuv420p".to_string());
+            }
+            if resized {
+                parts.push("setsar=1".to_string());
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(","))
+    }
+
+    /// Ajustes con `max_shift` convertido de píxeles de la fuente a píxeles del
+    /// tamaño de transformación.
+    fn transform_max_shift(&self, max_shift: i32) -> i32 {
+        if max_shift <= 0 {
+            return max_shift;
+        }
+        let ratio = self.transform.0 as f64 / self.source.0 as f64;
+        ((max_shift as f64 * ratio).round() as i32).max(1)
+    }
+}
+
+fn scaled_size(source: (u32, u32), scale: f64) -> (u32, u32) {
+    if scale >= 1.0 {
+        return source;
+    }
+    let side = |value: u32| ((value as f64 * scale / 2.0).round() as u32 * 2).max(2);
+    (side(source.0), side(source.1))
+}
 
 /// Motor disponible para estabilizar la imagen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,8 +343,9 @@ pub fn resolve_stabilization_engine(
 
 /// Filtro de la pasada 1 (`vidstabdetect`). Se usan siempre los mismos
 /// parámetros de detección para poder reutilizar el `.trf` entre presets.
-/// No se indica `fileformat=ascii` porque FFmpeg 6.x (Ubuntu) no soporta esa
-/// opción; se usa el formato binario TRF1, común a todas las versiones.
+/// No se indica `fileformat` porque FFmpeg 6.x (Ubuntu) no soporta esa opción.
+/// Según la versión de libvidstab el resultado es ASCII (`VID.STAB 1`) o binario
+/// (`TRF1`); se leen y reescalan ambos.
 pub fn vidstab_detect_filter(result: &Path) -> String {
     format!(
         "vidstabdetect=shakiness={VIDSTAB_DETECT_SHAKINESS}:accuracy={VIDSTAB_DETECT_ACCURACY}:stepsize={VIDSTAB_DETECT_STEPSIZE}:mincontrast={VIDSTAB_DETECT_MINCONTRAST:.3}:result={}",
@@ -228,8 +354,12 @@ pub fn vidstab_detect_filter(result: &Path) -> String {
 }
 
 /// Argumentos FFmpeg de la pasada de análisis (`vidstabdetect` → `.trf`).
+/// Con `vaapi_device` la GPU decodifica y reduce; puede fallar según el códec,
+/// así que quien llama debe reintentar sin dispositivo.
 pub fn build_vidstab_detect_args(
     input: &str,
+    geometry: &StabilizationGeometry,
+    vaapi_device: Option<&str>,
     start_sec: f64,
     duration_sec: f64,
     result: &Path,
@@ -241,6 +371,16 @@ pub fn build_vidstab_detect_args(
         "-nostats".into(),
         "-y".into(),
     ];
+    if let Some(device) = vaapi_device {
+        args.extend([
+            "-hwaccel".into(),
+            "vaapi".into(),
+            "-hwaccel_device".into(),
+            device.to_string(),
+            "-hwaccel_output_format".into(),
+            "vaapi".into(),
+        ]);
+    }
     if start_sec.is_finite() && start_sec > 0.0 {
         args.extend(["-ss".into(), format!("{start_sec:.3}")]);
     }
@@ -248,10 +388,23 @@ pub fn build_vidstab_detect_args(
     if duration_sec.is_finite() && duration_sec > 0.0 {
         args.extend(["-t".into(), format!("{duration_sec:.3}")]);
     }
+    let mut filters = Vec::new();
+    if let Some(fps) = &geometry.fps_arg {
+        filters.push(format!("fps={fps}"));
+    }
+    let (width, height) = geometry.analysis;
+    if vaapi_device.is_some() {
+        filters.push(format!(
+            "scale_vaapi=w={width}:h={height}:format=nv12,hwdownload,format=nv12,format=yuv420p"
+        ));
+    } else if geometry.analysis != geometry.source {
+        filters.push(format!("scale={width}:{height}:flags=area"));
+    }
+    filters.push(vidstab_detect_filter(result));
     args.extend([
         "-an".into(),
         "-vf".into(),
-        vidstab_detect_filter(result),
+        filters.join(","),
         "-progress".into(),
         "pipe:1".into(),
         "-f".into(),
@@ -263,13 +416,17 @@ pub fn build_vidstab_detect_args(
 
 /// Filtro de la pasada 2 (`vidstabtransform`), listo para ir al inicio de la
 /// cadena de filtros del video.
-pub fn build_vidstab_transform_filter(trf_path: &Path, settings: &StabilizationSettings) -> String {
+pub fn build_vidstab_transform_filter(
+    trf_path: &Path,
+    settings: &StabilizationSettings,
+    geometry: &StabilizationGeometry,
+) -> String {
     let params = settings.resolved();
     format!(
         "vidstabtransform=input={}:smoothing={}:optalgo=opt:maxshift={}:maxangle={:.3}:crop={}:relative={}:zoom={:.2}:optzoom=1:zoomspeed=0.25:interpol={}:tripod={}",
         filter_path(trf_path),
         params.effective_smoothing(),
-        params.max_shift,
+        geometry.transform_max_shift(params.max_shift),
         params.max_angle,
         params.crop.filter_value(),
         params.relative(),
@@ -277,6 +434,67 @@ pub fn build_vidstab_transform_filter(trf_path: &Path, settings: &StabilizationS
         params.interpolation.filter_value(),
         u8::from(params.tripod)
     )
+}
+
+/// Reescala los movimientos de un `.trf` (ASCII o TRF1) para usar en otra
+/// resolución un análisis ya hecho. Devuelve `None` si no reconoce el formato.
+pub fn scale_trf(raw: &[u8], scale: f64) -> Option<Vec<u8>> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if raw.starts_with(b"TRF1") {
+        return scale_binary_trf(raw, scale);
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    if !text.starts_with("VID.STAB") {
+        return None;
+    }
+    let mut output = String::with_capacity(text.len() + text.len() / 8);
+    let mut rest = text;
+    while let Some(position) = rest.find("(LM ") {
+        let start = position + 4;
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(')')?;
+        // dx dy x y size contrast match: solo los cinco primeros son píxeles.
+        for (index, value) in rest[..end].split(' ').enumerate() {
+            if index > 0 {
+                output.push(' ');
+            }
+            if index < 5 {
+                let value: f64 = value.parse().ok()?;
+                output.push_str(&format!("{}", (value * scale).round() as i64));
+            } else {
+                output.push_str(value);
+            }
+        }
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    Some(output.into_bytes())
+}
+
+fn scale_binary_trf(raw: &[u8], scale: f64) -> Option<Vec<u8>> {
+    let mut output = raw.to_vec();
+    let mut offset = 24usize;
+    while offset + 8 <= raw.len() {
+        let count = i32::from_le_bytes(raw[offset + 4..offset + 8].try_into().ok()?);
+        let count = usize::try_from(count).ok()?;
+        offset += 8;
+        if offset.checked_add(count.checked_mul(26)?)? > raw.len() {
+            return None;
+        }
+        for _ in 0..count {
+            for field in 0..5 {
+                let at = offset + field * 2;
+                let value = i16::from_le_bytes([raw[at], raw[at + 1]]) as f64 * scale;
+                // La conversión de f64 a i16 satura, no desborda.
+                output[at..at + 2].copy_from_slice(&(value.round() as i16).to_le_bytes());
+            }
+            offset += 26;
+        }
+    }
+    Some(output)
 }
 
 /// Filtro `deshake` de una pasada usado como respaldo cuando no hay `vidstab`.
@@ -519,6 +737,105 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn full_hd() -> StabilizationGeometry {
+        StabilizationGeometry::new(1920, 1080, 30.0, 1.0, None)
+    }
+
+    #[test]
+    fn geometria_reduce_analisis_y_transformacion() {
+        // 4K a 1080p: todo a 1080p.
+        let hd = StabilizationGeometry::new(3840, 2160, 29.97, 0.5, Some((60.0, "60")));
+        assert_eq!(hd.analysis, (1920, 1080));
+        assert_eq!(hd.transform, (1920, 1080));
+        assert_eq!(hd.fps_arg, None);
+        assert_eq!(hd.trf_scale(), 1.0);
+        assert_eq!(
+            hd.source_filter().unwrap(),
+            "scale=1920:1080:flags=lanczos,setsar=1"
+        );
+
+        // 4K a 4K: se reutiliza el mismo análisis escalado.
+        let uhd = StabilizationGeometry::new(3840, 2160, 29.97, 1.0, Some((60.0, "60")));
+        assert_eq!(uhd.analysis_key(), hd.analysis_key());
+        assert_eq!(uhd.transform, (3840, 2160));
+        assert_eq!(uhd.trf_scale(), 2.0);
+        assert_eq!(uhd.source_filter(), None);
+
+        // Horizontal 4K recortado a 1080x1920 necesita más altura.
+        let vertical = StabilizationGeometry::new(3840, 2160, 119.88, 0.88, Some((30.0, "30")));
+        assert_eq!(vertical.transform, (3380, 1900));
+        assert_eq!(vertical.fps_arg.as_deref(), Some("30"));
+        assert!(vertical.source_filter().unwrap().starts_with("fps=30,scale="));
+
+        // Nunca se amplía, ni se baja de 1080p aunque la salida sea pequeña.
+        let small = StabilizationGeometry::new(1280, 720, 30.0, 3.0, None);
+        assert_eq!((small.analysis, small.transform), ((1280, 720), (1280, 720)));
+        let pip = StabilizationGeometry::new(2160, 3840, 30.0, 0.1, None);
+        assert_eq!(pip.transform, (1080, 1920));
+
+        // La diferencia 30 / 29.97 no es una reducción de fps.
+        let ntsc = StabilizationGeometry::new(1920, 1080, 30.0, 1.0, Some((29.97, "30000/1001")));
+        assert_eq!(ntsc.fps_arg, None);
+    }
+
+    #[test]
+    fn max_shift_sigue_la_resolucion_de_transformacion() {
+        let settings = StabilizationSettings {
+            preset: StabilizationPreset::Balanced,
+            ..Default::default()
+        };
+        let half = StabilizationGeometry::new(3840, 2160, 30.0, 0.5, None);
+        let trf = PathBuf::from("/tmp/a.trf");
+        assert!(build_vidstab_transform_filter(&trf, &settings, &half).contains("maxshift=40:"));
+        let unlimited = StabilizationSettings {
+            max_shift: Some(-1),
+            ..settings
+        };
+        assert!(build_vidstab_transform_filter(&trf, &unlimited, &half).contains("maxshift=-1:"));
+    }
+
+    #[test]
+    fn analisis_por_gpu_reduce_antes_de_descargar() {
+        let geometry = StabilizationGeometry::new(3840, 2160, 120.0, 0.5, Some((30.0, "30")));
+        let trf = PathBuf::from("/tmp/a.trf");
+        let args =
+            build_vidstab_detect_args("in.mp4", &geometry, Some("/dev/dri/renderD128"), 0.0, 2.0, &trf);
+        let hwaccel = args.iter().position(|arg| arg == "-hwaccel").unwrap();
+        assert!(hwaccel < args.iter().position(|arg| arg == "-i").unwrap());
+        assert!(args.iter().any(|arg| arg.starts_with(
+            "fps=30,scale_vaapi=w=1920:h=1080:format=nv12,hwdownload,format=nv12,format=yuv420p,vidstabdetect="
+        )));
+    }
+
+    #[test]
+    fn scale_trf_reescala_ascii_y_binario() {
+        let ascii = b"VID.STAB 1\n# accuracy = 12\nFrame 1 (List 0 [])\nFrame 2 (List 2 [(LM 13 -1 1084 378 112 0.447396 10.161751),(LM 1 2 3 4 5 0.5 1.0)])\n";
+        let scaled = String::from_utf8(scale_trf(ascii, 2.0).unwrap()).unwrap();
+        assert_eq!(
+            scaled,
+            "VID.STAB 1\n# accuracy = 12\nFrame 1 (List 0 [])\nFrame 2 (List 2 [(LM 26 -2 2168 756 224 0.447396 10.161751),(LM 2 4 6 8 10 0.5 1.0)])\n"
+        );
+
+        let mut binary = b"TRF1".to_vec();
+        binary.extend_from_slice(&[0u8; 20]);
+        binary.extend_from_slice(&1i32.to_le_bytes());
+        binary.extend_from_slice(&1i32.to_le_bytes());
+        for value in [13i16, -1, 20000, 378, 112] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        binary.extend_from_slice(&0.5f64.to_le_bytes());
+        binary.extend_from_slice(&1.5f64.to_le_bytes());
+        let scaled = scale_trf(&binary, 2.0).unwrap();
+        assert_eq!(scaled.len(), binary.len());
+        let values: Vec<i16> = scaled[32..42]
+            .chunks(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(values, [26, -2, i16::MAX, 756, 224]);
+        assert_eq!(scaled[42..], binary[42..]);
+        assert!(scale_trf(b"otra cosa", 2.0).is_none());
+    }
+
     #[test]
     fn off_is_inactive_and_engine_none() {
         let settings = StabilizationSettings::default();
@@ -599,7 +916,7 @@ mod tests {
     #[test]
     fn builds_detect_args_for_trimmed_range() {
         let result = PathBuf::from("/tmp/vc cache/test.trf");
-        let args = build_vidstab_detect_args("in.mp4", 1.5, 4.0, &result);
+        let args = build_vidstab_detect_args("in.mp4", &full_hd(), None, 1.5, 4.0, &result);
         assert!(args.windows(2).any(|pair| pair == ["-ss", "1.500"]));
         assert!(args.windows(2).any(|pair| pair == ["-t", "4.000"]));
         let filter = args.iter().find(|arg| arg.starts_with("vidstabdetect=")).unwrap();
@@ -618,7 +935,7 @@ mod tests {
             zoom: Some(2.0),
             ..Default::default()
         };
-        let filter = build_vidstab_transform_filter(&trf, &settings);
+        let filter = build_vidstab_transform_filter(&trf, &settings, &full_hd());
         assert!(filter.starts_with("vidstabtransform=input='/tmp/transforms.trf':"));
         assert!(filter.contains("smoothing=8"));
         assert!(filter.contains("zoom=2.00"));
@@ -632,7 +949,7 @@ mod tests {
             preset: StabilizationPreset::Tripod,
             ..Default::default()
         };
-        let tripod_filter = build_vidstab_transform_filter(&trf, &tripod);
+        let tripod_filter = build_vidstab_transform_filter(&trf, &tripod, &full_hd());
         assert!(tripod_filter.contains("smoothing=0"));
         assert!(tripod_filter.contains("relative=0"));
         assert!(tripod_filter.contains("tripod=1"));
@@ -735,9 +1052,12 @@ Frame 4 (List 2 [(LM -6 0 70 38 32 0.8 1.0),(LM -6 0 38 38 32 0.7 0.5)])";
             .unwrap();
         assert!(status.success());
 
+        let small = StabilizationGeometry::new(140, 76, 15.0, 1.0, None);
         let trf = dir.join("test.trf");
         let detect_args = build_vidstab_detect_args(
             input.to_string_lossy().as_ref(),
+            &small,
+            None,
             0.0,
             0.7,
             &trf,
@@ -757,7 +1077,7 @@ Frame 4 (List 2 [(LM -6 0 70 38 32 0.8 1.0),(LM -6 0 38 38 32 0.7 0.5)])";
             preset: StabilizationPreset::Balanced,
             ..Default::default()
         };
-        let filter = build_vidstab_transform_filter(&trf, &settings);
+        let filter = build_vidstab_transform_filter(&trf, &settings, &small);
         let transform = Command::new(&ffmpeg)
             .args([
                 "-hide_banner",

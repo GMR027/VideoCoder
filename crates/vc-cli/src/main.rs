@@ -8,6 +8,8 @@ use std::thread;
 use std::time::Instant;
 use vc_core::util::{format_bytes, format_duration};
 use vc_core::{
+    StabilizationPreset, StabilizationSettings, build_vidstab_detect_args,
+    build_vidstab_transform_filter, plan_stabilization_geometry, scale_trf,
     EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, FillMode, MediaInfo, Orientation,
     PlanOptions, Preset, PresetKind, QualityMode, TrimRange, VoiceLevelPreset, analyze_voice_level,
     build_ffmpeg_args, build_level_audio_args, build_mastering_filter, detect_encoders,
@@ -87,6 +89,9 @@ enum Commands {
         encoder: Option<String>,
         #[arg(long, value_enum, default_value = "off")]
         voice_level: VoiceLevelArg,
+        /// Estabiliza la imagen antes de codificar.
+        #[arg(long, value_enum)]
+        stabilize: Option<StabilizeArg>,
     },
     /// Analiza la variación de voz de un archivo.
     VoiceAnalyze {
@@ -98,6 +103,27 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum StabilizeArg {
+    Soft,
+    Balanced,
+    Strong,
+    Action,
+    Tripod,
+}
+
+impl From<StabilizeArg> for StabilizationPreset {
+    fn from(value: StabilizeArg) -> Self {
+        match value {
+            StabilizeArg::Soft => Self::Soft,
+            StabilizeArg::Balanced => Self::Balanced,
+            StabilizeArg::Strong => Self::Strong,
+            StabilizeArg::Action => Self::Action,
+            StabilizeArg::Tripod => Self::Tripod,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -234,6 +260,7 @@ fn main() -> Result<()> {
             trim_end,
             encoder,
             voice_level,
+            stabilize,
         } => cmd_encode(
             input,
             preset,
@@ -245,6 +272,7 @@ fn main() -> Result<()> {
             trim_end,
             encoder,
             voice_level,
+            stabilize,
         ),
         Commands::VoiceAnalyze {
             input,
@@ -493,6 +521,7 @@ fn cmd_encode(
     trim_end: Option<f64>,
     encoder: Option<String>,
     voice_level: VoiceLevelArg,
+    stabilize: Option<StabilizeArg>,
 ) -> Result<()> {
     let info = probe_media(&input)?;
     let preset = vc_core::preset_by_id(&preset_id)?;
@@ -508,6 +537,11 @@ fn cmd_encode(
     };
     let mut plan = plan_encode(&info, &preset, &options, &catalog)?;
     let prepared = prepare_voice_cli(&mut plan, &preset, voice_level.into(), &catalog)?;
+
+    let trf = match stabilize {
+        Some(preset) => prepare_stabilization_cli(&mut plan, &info, &options, preset, &catalog)?,
+        None => None,
+    };
 
     println!(
         "{}: {}×{} @ {:.2} fps, {}, CRF {}, maxrate {} kbps",
@@ -528,29 +562,105 @@ fn cmd_encode(
         eprintln!("aviso: {warning}");
     }
 
-    let success = run_plan(&plan, &catalog)?;
-    if success {
-        cleanup_prepared(prepared.as_deref());
-        println!("Listo: {}", out.display());
+    let started = Instant::now();
+    let result = encode_with_fallback(&plan, &info, &preset, &options, &catalog);
+    cleanup_prepared(prepared.as_deref());
+    cleanup_prepared(trf.as_deref());
+    result?;
+    println!(
+        "Listo: {} (codificación {:.1} s)",
+        out.display(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn encode_with_fallback(
+    plan: &EncodePlan,
+    info: &MediaInfo,
+    preset: &Preset,
+    options: &PlanOptions,
+    catalog: &EncoderCatalog,
+) -> Result<()> {
+    if run_plan(plan, catalog)? {
         return Ok(());
     }
-
     if plan.encoder_kind == EncoderKind::Software {
-        cleanup_prepared(prepared.as_deref());
         bail!("FFmpeg falló con el encoder de software");
     }
-
     eprintln!("El encoder por hardware falló; reintentando con software...");
-    let mut fallback = fallback_plan(&info, &preset, &options, &catalog, &plan)?;
+    let mut fallback = fallback_plan(info, preset, options, catalog, plan)?;
     fallback.audio_input = plan.audio_input.clone();
     fallback.audio_filter = plan.audio_filter.clone();
-    let fallback_ok = run_plan(&fallback, &catalog)?;
-    cleanup_prepared(prepared.as_deref());
-    if !fallback_ok {
+    fallback.source_filter = plan.source_filter.clone();
+    fallback.pre_filter = plan.pre_filter.clone();
+    if !run_plan(&fallback, catalog)? {
         bail!("FFmpeg falló también con el encoder de software");
     }
-    println!("Listo: {}", out.display());
     Ok(())
+}
+
+/// Analiza la vibración y deja el plan listo para estabilizar. Devuelve el
+/// `.trf` temporal.
+fn prepare_stabilization_cli(
+    plan: &mut EncodePlan,
+    info: &MediaInfo,
+    options: &PlanOptions,
+    preset: StabilizeArg,
+    catalog: &EncoderCatalog,
+) -> Result<Option<PathBuf>> {
+    if plan.hdr {
+        bail!("la estabilización no está disponible para exportaciones HDR");
+    }
+    if !catalog.has_vidstab {
+        bail!("este FFmpeg no incluye vidstab");
+    }
+    let settings = StabilizationSettings {
+        preset: preset.into(),
+        ..Default::default()
+    };
+    let geometry = plan_stabilization_geometry(info, plan, options);
+    let trf = std::env::temp_dir().join(format!("vc-cli-{}.trf", std::process::id()));
+    let started = Instant::now();
+    let detect = |device: Option<&str>| -> Result<bool> {
+        let args = build_vidstab_detect_args(
+            &plan.input,
+            &geometry,
+            device,
+            plan.trim_start_sec.unwrap_or(0.0),
+            plan.duration_sec,
+            &trf,
+        );
+        Ok(Command::new(&catalog.ffmpeg_path)
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success())
+    };
+    let device = vc_core::hardware::vaapi_device();
+    let analyzed = (device.is_some() && detect(device.as_deref())?) || detect(None)?;
+    if !analyzed {
+        cleanup_prepared(Some(&trf));
+        bail!("FFmpeg no pudo analizar la vibración");
+    }
+    if geometry.transform != geometry.analysis {
+        let scaled = scale_trf(&std::fs::read(&trf)?, geometry.trf_scale())
+            .context("el análisis de estabilización tiene un formato desconocido")?;
+        std::fs::write(&trf, scaled)?;
+    }
+    println!(
+        "Estabilización: análisis {}×{} en {:.1} s · transformación {}×{} · fps {}",
+        geometry.analysis.0,
+        geometry.analysis.1,
+        started.elapsed().as_secs_f64(),
+        geometry.transform.0,
+        geometry.transform.1,
+        geometry.fps_arg.as_deref().unwrap_or("originales")
+    );
+    plan.source_filter = geometry.source_filter();
+    plan.pre_filter = Some(build_vidstab_transform_filter(&trf, &settings, &geometry));
+    Ok(Some(trf))
 }
 
 fn cmd_voice_analyze(

@@ -97,9 +97,25 @@ fn catalog(hardware: bool, software: bool) -> EncoderCatalog {
             tested: true,
             note: "listo".to_string(),
         });
+        encoders.push(EncoderInfo {
+            name: "hevc_vaapi".to_string(),
+            kind: EncoderKind::Vaapi,
+            codec: "hevc".to_string(),
+            available: true,
+            tested: true,
+            note: "listo".to_string(),
+        });
     }
 
     if software {
+        encoders.push(EncoderInfo {
+            name: "libsvtav1".to_string(),
+            kind: EncoderKind::Software,
+            codec: "av1".to_string(),
+            available: true,
+            tested: true,
+            note: "listo".to_string(),
+        });
         encoders.push(EncoderInfo {
             name: "libx264".to_string(),
             kind: EncoderKind::Software,
@@ -542,6 +558,62 @@ fn archivo_usa_hevc_y_resolucion_original() {
             .iter()
             .any(|filter| filter.contains("format=yuv420p"))
     );
+}
+
+#[test]
+fn archivo_prefiere_software_salvo_que_se_pida_hardware() {
+    let input = media(3840, 2160, 30.0, 30.0, false, true);
+    let hevc = preset_by_id("archive-hevc").unwrap();
+    let mut options = options(FillMode::Fit);
+    options.encoder_preference = EncoderPreference::Auto;
+    let plan = plan_encode(&input, &hevc, &options, &catalog(true, true)).unwrap();
+    assert_eq!(plan.encoder, "libx265");
+    assert_eq!(plan.pix_fmt, "yuv420p10le");
+    assert!(plan.scene_cut);
+
+    options.encoder_preference = EncoderPreference::Hardware;
+    let plan = plan_encode(&input, &hevc, &options, &catalog(true, true)).unwrap();
+    assert_eq!(plan.encoder, "hevc_vaapi");
+    assert_eq!(plan.maxrate_kbps, None);
+
+    // Los másters para redes siguen usando la GPU en automático.
+    options.encoder_preference = EncoderPreference::Auto;
+    let social = preset_by_id("youtube-1080p").unwrap();
+    let plan = plan_encode(&input, &social, &options, &catalog(true, true)).unwrap();
+    assert_eq!(plan.encoder, "h264_vaapi");
+    assert!(plan.maxrate_kbps.is_some());
+    assert!(!plan.scene_cut);
+
+    let av1 = preset_by_id("archive-av1").unwrap();
+    let plan = plan_encode(&input, &av1, &options, &catalog(true, true)).unwrap();
+    assert_eq!(plan.encoder, "libsvtav1");
+    assert_eq!((plan.width, plan.height), (3840, 2160));
+}
+
+#[test]
+fn rango_completo_se_convierte_a_limitado() {
+    let mut input = media(3840, 2160, 30.0, 30.0, false, true);
+    input.video.pix_fmt = "yuvj420p".to_string();
+    input.video.color_range = Some("pc".to_string());
+    let preset = preset_by_id("youtube-1080p").unwrap();
+    let plan = plan_encode(
+        &input,
+        &preset,
+        &options(FillMode::Fit),
+        &catalog(false, true),
+    )
+    .unwrap();
+    assert!(plan.filters.iter().any(|filter| filter.contains("out_range=tv")));
+
+    let vertical = preset_by_id("tiktok").unwrap();
+    let plan = plan_encode(
+        &input,
+        &vertical,
+        &options(FillMode::Blur),
+        &catalog(false, true),
+    )
+    .unwrap();
+    assert!(plan.filter_complex.unwrap().starts_with("[0:v]scale=out_range=tv"));
 }
 
 #[test]

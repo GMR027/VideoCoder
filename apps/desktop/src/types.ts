@@ -1,6 +1,7 @@
 export type EncoderPreference = "auto" | "hardware" | "software";
 export type QualityMode = "ultra" | "max" | "balanced";
 export type QualityChoice = QualityMode | "archive";
+export type ArchiveCodec = "av1" | "hevc";
 export type FillMode = "auto" | "fit" | "fill" | "blur";
 export type Orientation = "horizontal" | "vertical";
 

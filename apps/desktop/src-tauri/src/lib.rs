@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use serde::de::DeserializeOwned;
@@ -22,7 +22,8 @@ use vc_core::{
     EditorExportTarget, EditorExportVideoCodec, EditorOutputFormat, EditorProject, EditorTonemap,
     EditorTonemapAlgorithm, EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, FillMode,
     MediaInfo, Orientation, PlanOptions, PreviewAcceleration, PreviewBackend, PreviewPipelineKind,
-    PreviewProxySpec, QualityMode, ReframeAnalysis, StabilizationAnalysis, StabilizationEngine,
+    PreviewProxySpec, QualityMode, ReframeAnalysis, StabilizationAnalysis, StabilizationEngine, StabilizationGeometry, ClipStabilization,
+    clip_stabilization_geometry, plan_stabilization_geometry, EncodeProgress,
     StabilizationSettings, StudioExportFormat, StudioExportOptions, StudioProject, TrimRange,
     VoiceLevelAnalysis, VoiceLevelPreset, WatermarkOverlay, WatermarkSettings, WaveformData,
     analyze_auto_color as analyze_auto_color_core,
@@ -509,19 +510,94 @@ fn artifact_key(path: &str, extra: &str) -> Result<String, String> {
 
 fn stabilization_trf_cache_path(
     app: &AppHandle,
-    path: &str,
-    start_sec: f64,
-    duration_sec: f64,
+    request: &StabilizationRequest,
 ) -> Result<PathBuf, String> {
     let directory = cache_dir(app, "stabilize")?;
     let key = artifact_key(
-        path,
+        &request.input,
         &format!(
-            "{}:{start_sec:.3}:{duration_sec:.3}",
-            vc_core::STABILIZATION_CACHE_VERSION
+            "{}:{:.3}:{:.3}:{}",
+            vc_core::STABILIZATION_CACHE_VERSION,
+            request.start_sec,
+            request.duration_sec,
+            request.geometry.analysis_key()
         ),
     )?;
     Ok(directory.join(format!("{key}.trf")))
+}
+
+/// Qué se analiza y a qué tamaño.
+#[derive(Clone)]
+struct StabilizationRequest {
+    input: String,
+    start_sec: f64,
+    duration_sec: f64,
+    geometry: StabilizationGeometry,
+}
+
+/// Con qué FFmpeg y qué recursos se puede estabilizar.
+#[derive(Clone)]
+struct StabilizationTools {
+    ffmpeg: String,
+    has_vidstab: bool,
+    has_deshake: bool,
+    /// Dispositivo para decodificar y reducir en la GPU durante el análisis.
+    vaapi_device: Option<String>,
+}
+
+impl StabilizationTools {
+    fn new(catalog: &EncoderCatalog, preference: EncoderPreference) -> Self {
+        let has_vaapi = catalog
+            .encoders
+            .iter()
+            .any(|encoder| encoder.available && encoder.kind == EncoderKind::Vaapi);
+        Self {
+            ffmpeg: catalog.ffmpeg_path.clone(),
+            has_vidstab: catalog.has_vidstab,
+            has_deshake: catalog.has_deshake,
+            vaapi_device: (has_vaapi && preference != EncoderPreference::Software)
+                .then(vc_core::hardware::vaapi_device)
+                .flatten(),
+        }
+    }
+}
+
+const STABILIZATION_CACHE_LIMIT: u64 = 500 * 1024 * 1024;
+/// Margen para no borrar un análisis que otro trabajo puede estar leyendo.
+const STABILIZATION_CACHE_MIN_AGE: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Borra los `.trf` más antiguos hasta volver al límite. Los usados hace poco
+/// se conservan siempre.
+fn prune_stabilization_cache(directory: &Path, limit: u64, min_age: Duration) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|value| value == "trf"))
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            Some((metadata.modified().ok()?, metadata.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|file| file.1).sum();
+    files.sort_by_key(|file| file.0);
+    for (modified, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        let old_enough = modified.elapsed().is_ok_and(|age| age >= min_age);
+        if old_enough && fs::remove_file(&path).is_ok() {
+            total -= size;
+        }
+    }
+}
+
+/// Marca un análisis como recién usado para que la limpieza lo respete.
+fn touch_trf(path: &Path) {
+    if let Ok(file) = fs::File::options().append(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
 }
 
 fn ensure_analysis_range(start_sec: f64, duration_sec: f64) -> Result<(), String> {
@@ -550,87 +626,94 @@ fn stabilization_temp_trf(trf: &Path, suffix: &str) -> PathBuf {
     trf.with_file_name(format!("{name}.{safe}.tmp"))
 }
 
-fn ensure_stabilization_trf_blocking(
+/// Devuelve el `.trf` del rango pedido, desde la caché o analizando el video.
+/// Si la GPU no puede con el análisis, se repite por CPU.
+fn ensure_stabilization_trf(
     app: &AppHandle,
-    input: &str,
-    start_sec: f64,
-    duration_sec: f64,
-    ffmpeg: &str,
-) -> Result<PathBuf, String> {
-    ensure_analysis_range(start_sec, duration_sec)?;
-    let trf = stabilization_trf_cache_path(app, input, start_sec, duration_sec)?;
-    if trf_file_ready(&trf) {
-        return Ok(trf);
-    }
-    let temporary = stabilization_temp_trf(&trf, &std::process::id().to_string());
-    let _ = fs::remove_file(&temporary);
-    let args = build_vidstab_detect_args(input, start_sec, duration_sec, &temporary);
-    let output = Command::new(ffmpeg)
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("No se pudo ejecutar FFmpeg para analizar la vibración: {error}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&temporary);
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if detail.is_empty() {
-            "FFmpeg no pudo analizar la vibración del video.".to_string()
-        } else {
-            detail
-        });
-    }
-    if !trf_file_ready(&temporary) {
-        let _ = fs::remove_file(&temporary);
-        return Err(
-            "FFmpeg no generó el archivo de transformaciones de estabilización.".to_string(),
-        );
-    }
-    let _ = fs::remove_file(&trf);
-    fs::rename(&temporary, &trf).map_err(|error| {
-        format!("No se pudo guardar el análisis de estabilización en caché: {error}")
-    })?;
-    Ok(trf)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ensure_stabilization_trf_job(
-    app: &AppHandle,
-    job_id: &str,
-    input: &str,
-    start_sec: f64,
-    duration_sec: f64,
-    ffmpeg: &str,
+    request: &StabilizationRequest,
+    tools: &StabilizationTools,
+    suffix: &str,
     cancelled: &Arc<AtomicBool>,
     pid_slot: &Arc<Mutex<Option<u32>>>,
-    progress_event: &str,
-    note_event: &str,
-    analyzing_message: &str,
+    on_start: &dyn Fn(),
+    on_progress: &dyn Fn(EncodeProgress),
 ) -> Result<PathBuf, JobError> {
-    ensure_analysis_range(start_sec, duration_sec).map_err(JobError::Failed)?;
-    let trf = stabilization_trf_cache_path(app, input, start_sec, duration_sec)
-        .map_err(JobError::Failed)?;
+    ensure_analysis_range(request.start_sec, request.duration_sec).map_err(JobError::Failed)?;
+    let trf = stabilization_trf_cache_path(app, request).map_err(JobError::Failed)?;
     if trf_file_ready(&trf) {
+        touch_trf(&trf);
         return Ok(trf);
     }
     if cancelled.load(Ordering::SeqCst) {
         return Err(JobError::Cancelled);
     }
-    let temporary = stabilization_temp_trf(&trf, job_id);
-    let _ = fs::remove_file(&temporary);
-    let _ = app.emit(
-        note_event,
-        serde_json::json!({ "jobId": job_id, "message": analyzing_message }),
+    if let Some(directory) = trf.parent() {
+        prune_stabilization_cache(
+            directory,
+            STABILIZATION_CACHE_LIMIT,
+            STABILIZATION_CACHE_MIN_AGE,
+        );
+    }
+    on_start();
+    let temporary = stabilization_temp_trf(&trf, suffix);
+    let run = |device: Option<&str>| {
+        let _ = fs::remove_file(&temporary);
+        let result = run_stabilization_detect(
+            request,
+            device,
+            &temporary,
+            &tools.ffmpeg,
+            cancelled,
+            pid_slot,
+            on_progress,
+        );
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    };
+    match tools.vaapi_device.as_deref() {
+        Some(device) => match run(Some(device)) {
+            Err(JobError::Failed(_)) => run(None),
+            other => other,
+        },
+        None => run(None),
+    }?;
+    fs::rename(&temporary, &trf).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        JobError::Failed(format!(
+            "No se pudo guardar el análisis de estabilización en caché: {error}"
+        ))
+    })?;
+    Ok(trf)
+}
+
+fn run_stabilization_detect(
+    request: &StabilizationRequest,
+    vaapi_device: Option<&str>,
+    temporary: &Path,
+    ffmpeg: &str,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+    on_progress: &dyn Fn(EncodeProgress),
+) -> Result<(), JobError> {
+    let args = build_vidstab_detect_args(
+        &request.input,
+        &request.geometry,
+        vaapi_device,
+        request.start_sec,
+        request.duration_sec,
+        temporary,
     );
-    let args = build_vidstab_detect_args(input, start_sec, duration_sec, &temporary);
     let mut child = Command::new(ffmpeg)
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            JobError::Failed(format!("No se pudo ejecutar FFmpeg para analizar la vibración: {error}"))
+            JobError::Failed(format!(
+                "No se pudo ejecutar FFmpeg para analizar la vibración: {error}"
+            ))
         })?;
     *pid_slot.lock().unwrap() = Some(child.id());
 
@@ -649,7 +732,7 @@ fn ensure_stabilization_trf_job(
         }
     });
 
-    let mut parser = vc_core::ProgressParser::new(duration_sec);
+    let mut parser = vc_core::ProgressParser::new(request.duration_sec);
     let mut last_emit = Instant::now();
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -659,31 +742,24 @@ fn ensure_stabilization_trf_job(
             }
             let progress = parser.feed(&line).clone();
             if line.starts_with("progress=") && last_emit.elapsed().as_millis() >= 250 {
-                let _ = app.emit(
-                    progress_event,
-                    ProgressPayload {
-                        job_id: job_id.to_string(),
-                        progress,
-                    },
-                );
+                on_progress(progress);
                 last_emit = Instant::now();
             }
         }
     }
 
     let status = child.wait().map_err(|error| {
-        let _ = fs::remove_file(&temporary);
-        JobError::Failed(format!("Error esperando el análisis de estabilización: {error}"))
+        JobError::Failed(format!(
+            "Error esperando el análisis de estabilización: {error}"
+        ))
     });
     let _ = stderr_thread.join();
     *pid_slot.lock().unwrap() = None;
     let status = status?;
     if cancelled.load(Ordering::SeqCst) {
-        let _ = fs::remove_file(&temporary);
         return Err(JobError::Cancelled);
     }
     if !status.success() {
-        let _ = fs::remove_file(&temporary);
         let lines = tail.lock().unwrap().clone();
         return Err(JobError::Failed(if lines.is_empty() {
             "FFmpeg no pudo analizar la vibración del video.".to_string()
@@ -691,61 +767,99 @@ fn ensure_stabilization_trf_job(
             lines.join("\n")
         }));
     }
-    if !trf_file_ready(&temporary) {
-        let _ = fs::remove_file(&temporary);
+    if !trf_file_ready(temporary) {
         return Err(JobError::Failed(
             "FFmpeg no generó el archivo de transformaciones de estabilización.".to_string(),
         ));
     }
-    let _ = fs::remove_file(&trf);
-    fs::rename(&temporary, &trf).map_err(|error| {
-        let _ = fs::remove_file(&temporary);
-        JobError::Failed(format!(
-            "No se pudo guardar el análisis de estabilización en caché: {error}"
-        ))
+    Ok(())
+}
+
+/// Adapta el análisis al tamaño de transformación y lo guarda junto al original.
+fn trf_for_transform(
+    trf: &Path,
+    geometry: &StabilizationGeometry,
+    suffix: &str,
+) -> Result<PathBuf, JobError> {
+    if geometry.transform == geometry.analysis {
+        return Ok(trf.to_path_buf());
+    }
+    let stem = trf
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("transforms");
+    let target = trf.with_file_name(format!(
+        "{stem}-{}x{}.trf",
+        geometry.transform.0, geometry.transform.1
+    ));
+    if trf_file_ready(&target) {
+        touch_trf(&target);
+        return Ok(target);
+    }
+    let failed = |error: std::io::Error| {
+        JobError::Failed(format!("No se pudo adaptar el análisis de estabilización: {error}"))
+    };
+    let raw = fs::read(trf).map_err(failed)?;
+    let scaled = vc_core::scale_trf(&raw, geometry.trf_scale()).ok_or_else(|| {
+        JobError::Failed("El análisis de estabilización tiene un formato desconocido.".to_string())
     })?;
-    Ok(trf)
+    let temporary = stabilization_temp_trf(&target, suffix);
+    fs::write(&temporary, scaled)
+        .and_then(|()| fs::rename(&temporary, &target))
+        .map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            failed(error)
+        })?;
+    Ok(target)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_stabilization_filter(
     app: &AppHandle,
     job_id: &str,
-    input: &str,
-    start_sec: f64,
-    duration_sec: f64,
+    request: &StabilizationRequest,
     settings: &StabilizationSettings,
-    has_vidstab: bool,
-    has_deshake: bool,
-    ffmpeg: &str,
+    tools: &StabilizationTools,
     cancelled: &Arc<AtomicBool>,
     pid_slot: &Arc<Mutex<Option<u32>>>,
     progress_event: &str,
     note_event: &str,
     analyzing_message: &str,
-) -> Result<Option<String>, JobError> {
-    let Some(engine) = resolve_stabilization_engine(settings, has_vidstab, has_deshake)
-        .map_err(|error| JobError::Failed(error.to_string()))?
+) -> Result<Option<ClipStabilization>, JobError> {
+    let Some(engine) =
+        resolve_stabilization_engine(settings, tools.has_vidstab, tools.has_deshake)
+            .map_err(|error| JobError::Failed(error.to_string()))?
     else {
         return Ok(None);
     };
     let filter = match engine {
         StabilizationEngine::Deshake => build_deshake_filter(settings),
         StabilizationEngine::Vidstab => {
-            let trf = ensure_stabilization_trf_job(
+            let trf = ensure_stabilization_trf(
                 app,
+                request,
+                tools,
                 job_id,
-                input,
-                start_sec,
-                duration_sec,
-                ffmpeg,
                 cancelled,
                 pid_slot,
-                progress_event,
-                note_event,
-                analyzing_message,
+                &|| {
+                    let _ = app.emit(
+                        note_event,
+                        serde_json::json!({ "jobId": job_id, "message": analyzing_message }),
+                    );
+                },
+                &|progress| {
+                    let _ = app.emit(
+                        progress_event,
+                        ProgressPayload {
+                            job_id: job_id.to_string(),
+                            progress,
+                        },
+                    );
+                },
             )?;
-            build_vidstab_transform_filter(&trf, settings)
+            let trf = trf_for_transform(&trf, &request.geometry, job_id)?;
+            build_vidstab_transform_filter(&trf, settings, &request.geometry)
         }
     };
     let _ = app.emit(
@@ -759,19 +873,21 @@ fn prepare_stabilization_filter(
             )
         }),
     );
-    Ok(Some(filter))
+    Ok(Some(ClipStabilization {
+        source_filter: request.geometry.source_filter(),
+        filter,
+    }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_editor_stabilization_filters(
     app: &AppHandle,
     job_id: &str,
     project: &EditorProject,
-    has_vidstab: bool,
-    has_deshake: bool,
-    ffmpeg: &str,
+    tools: &StabilizationTools,
     cancelled: &Arc<AtomicBool>,
     pid_slot: &Arc<Mutex<Option<u32>>>,
-) -> Result<HashMap<String, String>, JobError> {
+) -> Result<HashMap<String, ClipStabilization>, JobError> {
     let mut filters = HashMap::new();
     for clip in &project.clips {
         if !clip.stabilization.is_active() {
@@ -795,8 +911,21 @@ fn prepare_editor_stabilization_filters(
         if asset.kind != EditorAssetKind::Video {
             continue;
         }
-        let start_sec = clip.trim_start_sec;
-        let duration_sec = (clip.trim_end_sec - clip.trim_start_sec).max(0.01);
+        let info =
+            probe_media_core(&asset.path).map_err(|error| JobError::Failed(error.to_string()))?;
+        let request = StabilizationRequest {
+            input: asset.path.clone(),
+            start_sec: clip.trim_start_sec,
+            duration_sec: (clip.trim_end_sec - clip.trim_start_sec).max(0.01),
+            geometry: clip_stabilization_geometry(
+                project,
+                clip,
+                info.display_width,
+                info.display_height,
+                info.video.fps,
+            )
+            .with_full_range(info.is_full_range_sdr()),
+        };
         let asset_name = Path::new(&asset.path)
             .file_name()
             .and_then(|value| value.to_str())
@@ -805,13 +934,9 @@ fn prepare_editor_stabilization_filters(
         let filter = prepare_stabilization_filter(
             app,
             job_id,
-            &asset.path,
-            start_sec,
-            duration_sec,
+            &request,
             &clip.stabilization,
-            has_vidstab,
-            has_deshake,
-            ffmpeg,
+            tools,
             cancelled,
             pid_slot,
             "editor-progress",
@@ -840,15 +965,43 @@ async fn analyze_stabilization(
                 .to_string(),
         );
     }
-    let ffmpeg = catalog.ffmpeg_path.clone();
+    let tools = StabilizationTools::new(
+        &catalog,
+        state.settings.lock().unwrap().encoder_preference,
+    );
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_analysis_range(start_sec, duration_sec)?;
-        let trf = ensure_stabilization_trf_blocking(&app, &path, start_sec, duration_sec, &ffmpeg)?;
+        let info = probe_media_core(&path).map_err(|error| error.to_string())?;
+        // 60 fps es el máximo de los destinos: así la exportación reutiliza el análisis.
+        let geometry = StabilizationGeometry::new(
+            info.display_width,
+            info.display_height,
+            info.video.fps,
+            1.0,
+            Some((60.0, "60")),
+        );
+        let height = Some(geometry.analysis.1 as f64);
+        let request = StabilizationRequest {
+            input: path,
+            start_sec,
+            duration_sec,
+            geometry,
+        };
+        let trf = ensure_stabilization_trf(
+            &app,
+            &request,
+            &tools,
+            &format!("analysis-{}", std::process::id()),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &|| {},
+            &|_| {},
+        )
+        .map_err(|error| match error {
+            JobError::Failed(message) => message,
+            JobError::Cancelled => "Análisis cancelado.".to_string(),
+        })?;
         let raw = fs::read(&trf)
             .map_err(|error| format!("No se pudo leer el análisis de vibración: {error}"))?;
-        let height = probe_media_core(&path)
-            .ok()
-            .map(|info| info.display_height as f64);
         Ok(analyze_trf_bytes(&raw, duration_sec, height))
     })
     .await
@@ -1272,6 +1425,31 @@ fn load_custom_font(path: String) -> Result<CustomFontInfo, String> {
         family,
         data_url: format!("data:{mime};base64,{encoded}"),
     })
+}
+
+/// Contenido de una LUT `.cube` para aplicarla en la vista previa del Editor.
+#[tauri::command]
+async fn load_lut(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_lut(Path::new(&path)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn read_lut(path: &Path) -> Result<String, String> {
+    let is_cube = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("cube"));
+    if !is_cube {
+        return Err("Solo se admiten LUT .cube.".to_string());
+    }
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("no se encuentra el archivo ({error})"))?;
+    if metadata.len() > 64 * 1024 * 1024 {
+        return Err("La LUT es demasiado grande (máximo 64 MB).".to_string());
+    }
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn cleanup_editor_title_files(titles_path: &Path) {
@@ -1886,11 +2064,13 @@ fn start_encode(
                 .to_string(),
         );
     }
-    let stabilization_start = plan.trim_start_sec.unwrap_or(0.0);
-    let stabilization_duration = plan.duration_sec;
-    let input_for_stabilization = input.clone();
-    let has_vidstab = catalog.has_vidstab;
-    let has_deshake = catalog.has_deshake;
+    let stabilization_request = StabilizationRequest {
+        input: input.clone(),
+        start_sec: plan.trim_start_sec.unwrap_or(0.0),
+        duration_sec: plan.duration_sec,
+        geometry: plan_stabilization_geometry(&info, &plan, &options),
+    };
+    let stabilization_tools = StabilizationTools::new(&catalog, settings.encoder_preference);
 
     let fallback = if plan.encoder_kind != EncoderKind::Software {
         catalog
@@ -1936,24 +2116,22 @@ fn start_encode(
             let stabilization_filter = prepare_stabilization_filter(
                 app,
                 job_id,
-                &input_for_stabilization,
-                stabilization_start,
-                stabilization_duration,
+                &stabilization_request,
                 &requested_stabilization,
-                has_vidstab,
-                has_deshake,
-                &ffmpeg_path,
+                &stabilization_tools,
                 cancelled,
                 pid_slot,
                 "encode-progress",
                 "encode-note",
                 "Analizando estabilización de imagen…",
             )?;
-            if let Some(filter) = stabilization_filter {
-                plan.pre_filter = Some(filter.clone());
+            if let Some(stabilization) = stabilization_filter {
                 if let Some(fallback) = fallback.as_mut() {
-                    fallback.pre_filter = Some(filter);
+                    fallback.source_filter = stabilization.source_filter.clone();
+                    fallback.pre_filter = Some(stabilization.filter.clone());
                 }
+                plan.source_filter = stabilization.source_filter;
+                plan.pre_filter = Some(stabilization.filter);
             }
             let prep = if plan.audio.is_some() {
                 prepare_voice_leveling(
@@ -2071,6 +2249,7 @@ fn choose_editor_encoder(
         EditorExportVideoCodec::H264 => "h264",
         EditorExportVideoCodec::Hevc => "hevc",
         EditorExportVideoCodec::Vp9 => "vp9",
+        EditorExportVideoCodec::Av1 => "av1",
     };
     catalog
         .choose(codec_name, preference)
@@ -2078,6 +2257,7 @@ fn choose_editor_encoder(
         .map(|encoder| encoder.name.clone())
         .unwrap_or_else(|| match codec {
             EditorExportVideoCodec::Hevc => "libx265".to_string(),
+            EditorExportVideoCodec::Av1 => "libsvtav1".to_string(),
             _ => "libx264".to_string(),
         })
 }
@@ -2513,10 +2693,12 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "apng"];
 const LIBRARY_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "apng", "svg"];
 const LUT_EXTENSIONS: &[&str] = &["cube"];
+const FONT_EXTENSIONS: &[&str] = &["ttf", "otf"];
+const LIBRARY_KINDS: [&str; 5] = ["video", "image", "audio", "lut", "font"];
 const LIBRARY_ALL_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts", "mp3", "wav", "m4a", "aac",
     "ogg", "opus", "flac", "aiff", "aif", "alac", "jpg", "jpeg", "png", "webp", "gif", "apng",
-    "svg", "cube",
+    "svg", "cube", "ttf", "otf",
 ];
 
 fn scan_folder_with_extensions(dir: &str, extensions: &[&str]) -> Result<Vec<String>, String> {
@@ -2600,6 +2782,11 @@ fn library_kind_for_extension(extension: &str) -> Option<&'static str> {
         .any(|candidate| candidate.eq_ignore_ascii_case(extension))
     {
         Some("lut")
+    } else if FONT_EXTENSIONS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+    {
+        Some("font")
     } else {
         None
     }
@@ -2617,12 +2804,13 @@ fn library_subdir(kind: &str) -> &'static str {
         "audio" => "audio",
         "image" => "imagenes",
         "lut" => "luts",
+        "font" => "fuentes",
         _ => "otros",
     }
 }
 
 fn library_ensure_dirs(root: &Path) -> Result<(), String> {
-    for kind in ["video", "image", "audio", "lut"] {
+    for kind in LIBRARY_KINDS {
         let directory = root.join(library_subdir(kind));
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     }
@@ -2658,7 +2846,7 @@ fn library_item(path: &Path, kind: &str) -> Option<LibraryItem> {
 
 fn library_scan_at(root: &Path) -> Result<Vec<LibraryItem>, String> {
     let mut items = Vec::new();
-    for kind in ["video", "image", "audio", "lut"] {
+    for kind in LIBRARY_KINDS {
         let directory = root.join(library_subdir(kind));
         if !directory.is_dir() {
             continue;
@@ -2731,7 +2919,7 @@ fn library_import_into(root: &Path, paths: &[String]) -> LibraryImportResult {
         };
         let Some(kind) = library_kind_for_path(&source) else {
             errors.push(format!(
-                "{name}: formato no admitido (video, imagen, audio o LUT .cube)"
+                "{name}: formato no admitido (video, imagen, audio, LUT .cube o fuente .ttf/.otf)"
             ));
             continue;
         };
@@ -3442,6 +3630,7 @@ fn start_editor_export(
     video_codec: Option<EditorExportVideoCodec>,
     audio_codec: Option<EditorExportAudioCodec>,
     audio_bitrate_kbps: Option<u32>,
+    ten_bit: Option<bool>,
 ) -> Result<String, String> {
     validate_editor_project(&project).map_err(|error| error.to_string())?;
     validate_editor_files(&project).map_err(|error| error.to_string())?;
@@ -3450,6 +3639,7 @@ fn start_editor_export(
         video_codec: video_codec.unwrap_or_default(),
         audio_codec: audio_codec.unwrap_or_default(),
         audio_bitrate_kbps,
+        ten_bit: ten_bit.unwrap_or(false),
     }
     .normalized()
     .map_err(|error| error.to_string())?;
@@ -3500,7 +3690,7 @@ fn start_editor_export(
     let duration = editor_duration(&project);
 
     let catalog = catalog_for(state.inner())?;
-    let stabilization_ffmpeg = catalog.ffmpeg_path.clone();
+    let stabilization_tools = StabilizationTools::new(&catalog, settings.encoder_preference);
     let needs_webp_anim = project
         .assets
         .iter()
@@ -3522,13 +3712,19 @@ fn start_editor_export(
     let encoder_name = choose_editor_encoder(
         &catalog,
         output_format.video_codec,
-        settings.encoder_preference,
+        // La composición por GPU sube fotogramas de 8 bits.
+        if output_format.ten_bit {
+            EncoderPreference::Software
+        } else {
+            settings.encoder_preference
+        },
     );
-    let has_vidstab = catalog.has_vidstab;
-    let has_deshake = catalog.has_deshake;
     let fallback_encoder = match output_format.video_codec {
         EditorExportVideoCodec::H264 if encoder_name != "libx264" => Some("libx264".to_string()),
         EditorExportVideoCodec::Hevc if encoder_name != "libx265" => Some("libx265".to_string()),
+        EditorExportVideoCodec::Av1 if encoder_name != "libsvtav1" => {
+            Some("libsvtav1".to_string())
+        }
         _ => None,
     };
 
@@ -3558,9 +3754,7 @@ fn start_editor_export(
                 app,
                 job_id,
                 &project_for_worker,
-                has_vidstab,
-                has_deshake,
-                &stabilization_ffmpeg,
+                &stabilization_tools,
                 cancelled,
                 pid_slot,
             )
@@ -3694,7 +3888,7 @@ fn prepare_editor_export_args(
     ffmpeg: &str,
     encoder_name: &str,
     output_format: EditorOutputFormat,
-    stabilization_filters: &HashMap<String, String>,
+    stabilization_filters: &HashMap<String, ClipStabilization>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Vec<String>, JobError> {
     if audio_options.normalize_loudness {
@@ -3845,6 +4039,7 @@ pub fn run() {
             generate_thumbnail,
             generate_image_thumbnail,
             load_custom_font,
+            load_lut,
             generate_storyboard,
             generate_preview_proxy,
             generate_editor_proxy,
@@ -3956,6 +4151,30 @@ mod tests {
     }
 
     #[test]
+    fn limpieza_de_trf_respeta_limite_y_antiguedad() {
+        let dir = temp_path("trf-prune");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        for (name, age) in [("viejo.trf", 3), ("medio.trf", 2), ("nuevo.trf", 0)] {
+            let path = dir.join(name);
+            fs::write(&path, [0u8; 100]).unwrap();
+            let file = fs::File::options().append(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - day * age).unwrap();
+        }
+        fs::write(dir.join("otro.txt"), [0u8; 1000]).unwrap();
+        prune_stabilization_cache(&dir, 250, day);
+        assert!(!dir.join("viejo.trf").exists());
+        assert!(dir.join("medio.trf").exists());
+        prune_stabilization_cache(&dir, 0, day);
+        assert!(!dir.join("medio.trf").exists());
+        // Lo recién usado no se borra aunque se supere el límite.
+        assert!(dir.join("nuevo.trf").exists());
+        assert!(dir.join("otro.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn library_kind_detection() {
         assert_eq!(library_kind_for_extension("mp4"), Some("video"));
         assert_eq!(library_kind_for_extension("MOV"), Some("video"));
@@ -3964,6 +4183,8 @@ mod tests {
         assert_eq!(library_kind_for_extension("png"), Some("image"));
         assert_eq!(library_kind_for_extension("SVG"), Some("image"));
         assert_eq!(library_kind_for_extension("cube"), Some("lut"));
+        assert_eq!(library_kind_for_extension("TTF"), Some("font"));
+        assert_eq!(library_kind_for_extension("otf"), Some("font"));
         assert_eq!(library_kind_for_extension("txt"), None);
     }
 
@@ -3972,12 +4193,12 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("vc-library-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
-        for name in ["a.mp4", "b.png", "c.svg", "d.cube", "e.flac", "f.txt"] {
+        for name in ["a.mp4", "b.png", "c.svg", "d.cube", "e.flac", "f.txt", "g.ttf"] {
             fs::write(directory.join(name), b"x").unwrap();
         }
 
         let files = scan_library_folder(directory.to_string_lossy().to_string()).unwrap();
-        assert_eq!(files.len(), 5);
+        assert_eq!(files.len(), 6);
 
         let _ = fs::remove_dir_all(directory);
     }
@@ -3992,6 +4213,7 @@ mod tests {
         fs::write(sources.join("clip.mp4"), b"video").unwrap();
         fs::write(sources.join("look.CUBE"), b"lut").unwrap();
         fs::write(sources.join("notas.txt"), b"x").unwrap();
+        fs::write(sources.join("Titulo.otf"), b"fuente").unwrap();
         library_ensure_dirs(&root).unwrap();
 
         let result = library_import_into(
@@ -4000,10 +4222,12 @@ mod tests {
                 sources.join("clip.mp4").to_string_lossy().to_string(),
                 sources.join("look.CUBE").to_string_lossy().to_string(),
                 sources.join("notas.txt").to_string_lossy().to_string(),
+                sources.join("Titulo.otf").to_string_lossy().to_string(),
             ],
         );
-        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items.len(), 3);
         assert_eq!(result.errors.len(), 1);
+        assert!(root.join("fuentes").join("Titulo.otf").is_file());
         assert!(result.items.iter().any(|item| item.kind == "video"));
         assert!(result.items.iter().any(|item| item.kind == "lut"));
         assert!(root.join("videos").join("clip.mp4").is_file());
@@ -4022,13 +4246,13 @@ mod tests {
         assert_eq!(inside.errors.len(), 1);
 
         let items = library_scan_at(&root).unwrap();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
 
         assert!(
             library_delete_in(&root, &sources.join("clip.mp4").to_string_lossy()).is_err()
         );
         library_delete_in(&root, &result.items[0].path).unwrap();
-        assert_eq!(library_scan_at(&root).unwrap().len(), 2);
+        assert_eq!(library_scan_at(&root).unwrap().len(), 3);
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&sources);

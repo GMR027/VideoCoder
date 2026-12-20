@@ -75,7 +75,6 @@ import {
   normalizeAudioClipTiming,
   normalizeClipTiming,
   normalizeGraphic,
-  pipTransform,
   previousClipOnTrack,
   projectDuration,
   rippleDeleteAudioClip,
@@ -98,6 +97,7 @@ import { EditorAudioInspector } from "./EditorAudioInspector";
 import { EditorTitleInspector } from "./EditorTitleInspector";
 import { EditorGraphicInspector } from "./EditorGraphicInspector";
 import { EditorTimeline } from "./EditorTimeline";
+import { moveVideoClip } from "./timelineEdit";
 import { EditorCanvasDialog } from "./EditorCanvasDialog";
 import { EditorExportDialog } from "./EditorExportDialog";
 import { EditorExportQueueDialog } from "./EditorExportQueueDialog";
@@ -392,7 +392,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     if (!catalog) {
       return null;
     }
-    const codec = exportFormat.videoCodec === "hevc" ? "hevc" : "h264";
+    const codec = exportFormat.videoCodec;
     const hardware = catalog.encoders.find(
       (encoder) =>
         encoder.available &&
@@ -405,24 +405,21 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         encoder.codec === codec &&
         encoder.kind === "software",
     );
-    if (encoderPreference === "software") {
+    if (encoderPreference === "software" || exportFormat.tenBit) {
       return software ?? null;
     }
     return hardware ?? software ?? null;
-  }, [catalog, encoderPreference, exportFormat.videoCodec]);
-  const editorEncoderLabel = editorEncoder
-    ? editorEncoder.kind === "software"
-      ? exportFormat.videoCodec === "hevc"
-        ? "H.265 software (x265)"
-        : exportFormat.videoCodec === "vp9"
-          ? "VP9 software (libvpx)"
-          : "H.264 software (x264)"
-      : `${editorEncoder.kind === "vaapi" ? "VA-API" : editorEncoder.kind === "nvenc" ? "NVENC" : editorEncoder.kind === "qsv" ? "QSV" : "AMF"} (${editorEncoder.name})`
-    : exportFormat.videoCodec === "hevc"
-      ? "H.265 software (x265)"
-      : exportFormat.videoCodec === "vp9"
-        ? "VP9 software (libvpx)"
-        : "H.264 software (x264)";
+  }, [catalog, encoderPreference, exportFormat.tenBit, exportFormat.videoCodec]);
+  const softwareEncoderLabel = {
+    h264: "H.264 software (x264)",
+    hevc: "H.265 software (x265)",
+    vp9: "VP9 software (libvpx)",
+    av1: "AV1 software (SVT-AV1)",
+  }[exportFormat.videoCodec];
+  const editorEncoderLabel =
+    editorEncoder && editorEncoder.kind !== "software"
+      ? `${encoderKindLabel(editorEncoder.kind)} (${editorEncoder.name})`
+      : softwareEncoderLabel;
   const [waveforms, setWaveforms] = useState<Record<string, WaveformData>>(
     {},
   );
@@ -890,42 +887,11 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     previewRef.current?.play(clip.startSec);
   }, [togglePlay]);
 
-  const moveClipLive = useCallback(
-    (clipId: string, patch: { startSec?: number; trackId?: string }) => {
-      const current = projectRef.current;
-      const source = findClip(current, clipId);
-      if (!source || trackIsLocked(current, source.trackId)) {
-        return;
-      }
-      if (patch.trackId && trackIsLocked(current, patch.trackId)) {
-        return;
-      }
-      update((state) => ({
-        ...state,
-        clips: state.clips.map((clip) => {
-          if (clip.id !== clipId) {
-            return clip;
-          }
-          const nextTrack = patch.trackId ?? clip.trackId;
-          let transform = clip.transform;
-          if (nextTrack !== clip.trackId && !isBaseTrack(state, nextTrack)) {
-            if (transform.width >= 0.98 && transform.height >= 0.98) {
-              transform = pipTransform();
-            }
-          }
-          return {
-            ...clip,
-            startSec:
-              patch.startSec === undefined
-                ? clip.startSec
-                : Math.max(0, patch.startSec),
-            trackId: nextTrack,
-            transform,
-          };
-        }),
-      }), false);
+  const arrangeClipsLive = useCallback(
+    (clips: EditorClip[]) => {
+      update((state) => ({ ...state, clips }), false);
     },
-    [projectRef, update],
+    [update],
   );
 
   const moveClipToTrack = useCallback(
@@ -943,21 +909,12 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         onToast("La capa de destino está bloqueada.");
         return;
       }
-      update((state) => ({
-        ...state,
-        clips: state.clips.map((item) => {
-          if (item.id !== clipId || item.trackId === trackId) {
-            return item;
-          }
-          let transform = item.transform;
-          if (!isBaseTrack(state, trackId)) {
-            if (transform.width >= 0.98 && transform.height >= 0.98) {
-              transform = pipTransform();
-            }
-          }
-          return { ...item, trackId, transform };
-        }),
-      }));
+      if (clip.trackId !== trackId) {
+        update((state) => ({
+          ...state,
+          clips: moveVideoClip(state, clipId, trackId, clip.startSec),
+        }));
+      }
       setActiveTrackId(trackId);
     },
     [onToast, projectRef, update],
@@ -1207,35 +1164,6 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [onToast, projectRef, update],
   );
 
-  const trimClipLive = useCallback(
-    (
-      clipId: string,
-      patch: {
-        startSec?: number;
-        trimStartSec?: number;
-        trimEndSec?: number;
-      },
-    ) => {
-      const current = projectRef.current;
-      const clip = findClip(current, clipId);
-      if (!clip || trackIsLocked(current, clip.trackId)) {
-        return;
-      }
-      update(
-        (state) => ({
-          ...state,
-          clips: state.clips.map((item) =>
-            item.id === clipId
-              ? normalizeClipTiming({ ...item, ...patch })
-              : item,
-          ),
-        }),
-        false,
-      );
-    },
-    [projectRef, update],
-  );
-
   const changeVideoFade = useCallback(
     (
       clipId: string,
@@ -1315,6 +1243,21 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
                   trackId: patch.trackId ?? clip.trackId,
                 }
               : clip,
+          ),
+        }),
+        false,
+      );
+    },
+    [update],
+  );
+
+  const resizeAudioClipLive = useCallback(
+    (resized: EditorAudioClip) => {
+      update(
+        (current) => ({
+          ...current,
+          audioClips: current.audioClips.map((clip) =>
+            clip.id === resized.id ? resized : clip,
           ),
         }),
         false,
@@ -1450,8 +1393,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [update],
   );
 
-  const moveTitleLive = useCallback(
-    (titleId: string, patch: { x?: number; y?: number }) => {
+  const changeTitleLive = useCallback(
+    (titleId: string, patch: Partial<EditorTitleClip>) => {
       update(
         (current) => ({
           ...current,
@@ -1550,8 +1493,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [update],
   );
 
-  const moveGraphicLive = useCallback(
-    (graphicId: string, patch: { x?: number; y?: number }) => {
+  const changeGraphicLive = useCallback(
+    (graphicId: string, patch: Partial<EditorGraphic>) => {
       update(
         (current) => ({
           ...current,
@@ -3153,6 +3096,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       videoCodec: exportFormat.videoCodec,
       audioCodec: exportFormat.audioCodec,
       audioBitrateKbps: exportFormat.audioBitrateKbps,
+      tenBit: exportFormat.tenBit,
       normalizeAudio: exportNormalizeAudio,
       targetLufs: exportTargetLufs,
       truePeakDbtp: exportTruePeakDbtp,
@@ -3608,6 +3552,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             onChange={(patch) => updateTitle(selectedTitle.id, patch)}
             onRemove={removeSelectedTitle}
             onPlay={playSelectedTitle}
+            libraryRoot={libraryRoot}
+            onSavePathToLibrary={savePathToLibrary}
           />
         ) : selectedAudioClip && selectedAudioAsset && selectedAudioTrack ? (
           <EditorAudioInspector
@@ -3972,7 +3918,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           selectedTitleId={selectedTitleId}
           onSelectTitle={selectTitle}
           onTitleSnapshot={snapshot}
-          onTitleChange={moveTitleLive}
+          onTitleChange={changeTitleLive}
           previewResolution={previewResolution}
           previewHeight={previewHeight}
           encoderPreference={encoderPreference}
@@ -3980,7 +3926,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           selectedGraphicId={selectedGraphicId}
           onSelectGraphic={selectGraphic}
           onGraphicSnapshot={snapshot}
-          onGraphicChange={moveGraphicLive}
+          onGraphicChange={changeGraphicLive}
         />
 
         {!rightSlot && inspectorPanel}
@@ -4010,10 +3956,12 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         onSelectTrack={setActiveTrackId}
         onSelectAudioTrack={setActiveAudioTrackId}
         onSeek={seekTo}
-        onMoveClip={moveClipLive}
+        onArrangeClips={arrangeClipsLive}
         onMoveAudioClip={moveAudioClipLive}
         onSnapshot={snapshot}
-        onTrimClip={trimClipLive}
+        onResizeAudioClip={resizeAudioClipLive}
+        onChangeTitle={changeTitleLive}
+        onChangeGraphic={changeGraphicLive}
         onToggleTrackHidden={toggleTrackHidden}
         onToggleTrackLocked={toggleTrackLocked}
         onToggleAudioTrackMuted={toggleAudioTrackMuted}

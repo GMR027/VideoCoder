@@ -34,6 +34,7 @@ pub use editor::{
     EditorOutputFormat, EditorProject, EditorTonemap, EditorTonemapAlgorithm, build_editor_args,
     build_editor_args_with_all_options, build_editor_args_with_audio_options,
     build_editor_args_with_encoder, build_editor_args_with_encoder_and_format,
+    ClipStabilization, clip_stabilization_geometry,
     build_editor_args_with_encoder_format_and_stabilization,
     build_editor_args_with_render_options, build_editor_args_with_target,
     build_editor_audio_premix_args, editor_duration, editor_titles_fonts_dir, editor_titles_path,
@@ -49,6 +50,7 @@ pub use graphics::{
 pub use hardware::{EncoderCatalog, EncoderInfo, EncoderKind, EncoderPreference, detect_encoders};
 pub use planner::{
     AudioPlan, EncodePlan, FillMode, Orientation, PlanOptions, QualityMode, TrimRange, plan_encode,
+    plan_stabilization_geometry,
 };
 pub use presets::{
     AudioPreset, HdrPreset, Limits, Preset, PresetKind, VideoPreset, load_builtin_presets,
@@ -69,7 +71,7 @@ pub use reframe::{
 };
 pub use stabilize::{
     ResolvedStabilization, STABILIZATION_CACHE_VERSION, StabilizationAnalysis,
-    StabilizationCrop, StabilizationEngine, StabilizationInterpolation, StabilizationPreset,
+    StabilizationCrop, StabilizationEngine, StabilizationGeometry, scale_trf, StabilizationInterpolation, StabilizationPreset,
     StabilizationSettings, analyze_trf_ascii, analyze_trf_bytes, build_deshake_filter,
     build_vidstab_detect_args,
     build_vidstab_transform_filter, resolve_stabilization_engine, suggest_stabilization_preset,

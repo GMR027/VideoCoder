@@ -28,7 +28,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Editor: exportación base con capas, audio y progreso
 - [x] Editor: exportación H.264 por hardware con fallback automático a software
 - [x] Editor: cola de exportaciones persistente con pausa, cancelación y reintentos
-- [x] Editor: formatos MP4/MKV/WebM con H.264, H.265/HEVC y VP9; audio AAC/Opus/FLAC
+- [x] Editor: formatos MP4/MKV/WebM con H.264, H.265/HEVC, AV1 y VP9 (10 bits en HEVC y AV1); audio AAC/Opus/FLAC
 - [x] Editor: recorte con handles y modal
 - [x] Editor: audio multipista con fades, mute y mezcla
 - [x] Editor: transiciones de video con crossfade de audio
@@ -43,7 +43,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Editor: auto-reframe con seguimiento local del sujeto, guías y corrección manual
 - [x] Editor: color y acabado (ajustes por clip, looks, LUT .cube, auto color y tonemapping HDR→SDR configurable)
 - [x] Editor: recursos gráficos (stickers, formas, lower thirds, barra de progreso, GIF/APNG/WebP animado y chroma key)
-- [x] Biblioteca permanente de recursos (video, imagen, audio y LUT) reutilizable entre proyectos
+- [x] Biblioteca permanente de recursos (video, imagen, audio, LUT y fuentes) reutilizable entre proyectos
 - [x] Marca de agua / logo global en el preparador y en el Editor
 - [x] Editor: dividir clips, navegación por frames, marcas I/O y ripple delete
 - [x] Editor: lienzo configurable con resolución, fps y modo automático
@@ -112,8 +112,8 @@ GST_PLUGIN_PATH="$HOME/.cache/tauri/gstreamer-1.0/$(uname -m)" \
 3. Elige el destino: YouTube 1080p, YouTube 4K, Instagram, TikTok, Facebook o
    WhatsApp.
 4. Elige la calidad: **Máxima** (máster), **Nitidez máxima** (más bitrate y
-   CRF más bajo), **Equilibrada** o **Archivo** (HEVC para guardar, no para
-   subir).
+   CRF más bajo), **Equilibrada** o **Archivo** (AV1 o HEVC para guardar, no
+   para subir).
 5. Pulsa **Preparar video** para un solo destino.
 6. Sube el archivo resultante tal cual. La app abre la carpeta de salida.
 
@@ -121,6 +121,20 @@ La miniatura tiene un botón de reproducción para revisar el video antes de
 procesarlo. Si WebKit no puede decodificar el códec, el reproductor ofrece
 **Abrir en el reproductor del sistema**. Al terminar, el botón **Ver** hace lo
 mismo con el archivo de salida.
+
+### Archivo: AV1 o HEVC
+
+El modo **Archivo** guarda el video a su resolución original en 10 bits, con un
+techo de 30 Mbps:
+
+- **AV1**: mucho más rápido de crear. Necesita un reproductor reciente.
+  En escenas con mucho detalle puede superar el techo (37 Mbps medidos en un
+  clip 4K).
+- **HEVC**: se abre en más equipos y conserva algo más de detalle en 4K, pero
+  tarda bastante más.
+
+En **Automático** se codifica por CPU para que el archivo sea pequeño. Si en
+**Ajustes** eliges solo GPU, será más rápido y más grande.
 
 ### Calidad VMAF
 
@@ -180,6 +194,9 @@ en caso contrario; se puede cambiar en **Ajustes**.
 
 ### Lote persistente
 
+La calidad **Archivo** crea AV1 o HEVC de 10 bits en lugar de un máster para
+redes; el códec se guarda con cada video al añadirlo.
+
 La pestaña **Lote** permite añadir varios videos con un solo destino y
 procesarlos uno a uno. El lote se guarda en
 `~/.config/com.vc.desktop/queue.json`; al cerrar la app los trabajos pendientes
@@ -230,8 +247,10 @@ sin superar −1 dBTP.
 La estabilización reduce el temblor de la cámara en los videos. Está
 **desactivada por defecto** y se aplica con **FFmpeg `vidstab` en 2 pasadas**
 (`vidstabdetect` + `vidstabtransform`); si el FFmpeg instalado no trae
-`libvidstab`, usa **`deshake`** en una pasada como respaldo. El análisis y el
-filtro se ejecutan en **CPU**; la codificación de salida sigue usando la
+`libvidstab`, usa **`deshake`** en una pasada como respaldo. Antes de
+estabilizar, la fuente se reduce a la resolución y los fps que necesita la
+salida. El análisis y el filtro se ejecutan en **CPU**, aunque la GPU decodifica
+y reduce cuando hay VA-API; la codificación de salida sigue usando la
 aceleración por GPU (VA-API, NVENC, QSV, AMF) cuando está disponible.
 
 Presets:
@@ -267,8 +286,9 @@ desactivar con `-1` en los ajustes avanzados.
   la propia sección.
 - El análisis `.trf` se guarda en la caché de la app
   (`~/.cache/com.vc.desktop/stabilize`) con clave por archivo, tamaño, fecha,
-  rango y versión, así que se reutiliza al preparar el mismo video para varias
-  redes o al repetir exportaciones.
+  rango, fps y versión, así que se reutiliza al preparar el mismo video para varias
+  redes o al repetir exportaciones. Al superar 500 MB se borran los más
+  antiguos.
 - Si el FFmpeg no incluye `vidstab`/`deshake`, el análisis o la transformación
   fallan, el trabajo termina con error claro y **no se exporta** un video sin
   estabilizar. La validación inicial está en
@@ -303,7 +323,7 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   para conservar su tamaño relativo.
 - La biblioteca admite **JPG, JPEG, PNG y WebP estático**. Las imágenes se
   insertan en la capa activa con 5 segundos de duración inicial, se pueden
-  alargar arrastrando el borde derecho y tienen un botón para cubrir el resto
+  alargar arrastrando sus bordes y tienen un botón para cubrir el resto
   del proyecto. PNG y WebP conservan la transparencia al componer; el MP4 final
   es opaco.
 - Los clips viven en pistas de video (V1, V2, V3…). Puedes moverlos en el
@@ -314,6 +334,16 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   audio de los clips y los PiP al mismo tiempo. El PiP seleccionado se puede
   arrastrar y redimensionar directamente sobre el canvas, manteniendo la
   relación de aspecto del video.
+- **Estirar y encoger**: arrastra cualquiera de los dos bordes de un clip de
+  video o audio. Al encogerlo se recorta; al estirarlo se reproduce más lento,
+  hasta **0.25×**. Con `Mayús`, estirar recupera el material recortado sin
+  cambiar la velocidad. En imágenes, títulos y gráficos cambia la duración.
+- **Reacomodo automático**: al mover un clip de video sobre otro de la misma
+  pista, se inserta antes o después y los demás le dejan sitio. Al estirarlo,
+  los siguientes se desplazan. En un espacio libre no se mueve nada más, y los
+  audios y títulos no cambian de posición.
+- **Títulos y gráficos en la timeline**: se pueden mover arrastrándolos y sus
+  esquinas inferiores ajustan la entrada y la salida graduales.
 - **Recorte**: arrastra los bordes de un clip en la timeline o pulsa
   **Recortar clip** en el inspector para ajustar el inicio y el fin con el
   modal de recorte, el filmstrip y la vista previa.
@@ -418,8 +448,8 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   fotogramas con `signalstats` y sugiere corrección), carga de **LUT 3D
   `.cube`** con intensidad y botón **Aplicar a todos**. La exportación usa
   `eq`, `colorbalance`, `unsharp` y `lut3d` (con mezcla por intensidad); la
-  vista previa aproxima los ajustes básicos y avisa de que LUT/nitidez se
-  aplican al exportar.
+  vista previa aproxima los ajustes básicos y muestra la LUT con su intensidad;
+  la nitidez solo se ve al exportar.
 - **Tonemapping HDR→SDR configurable**: en el diálogo de exportación, si hay
   clips HDR se puede elegir el algoritmo (**Hable**, **Mobius**, **Reinhard** o
   **Clip**), la desaturación y el pico en nits (0 = automático). La salida del
@@ -487,7 +517,8 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
 
 La pestaña **Biblioteca** guarda recursos reutilizables entre proyectos en
 `~/Vídeos/VC/Biblioteca` (o `~/Videos/VC/Biblioteca` si no existe `~/Vídeos`),
-organizados en `videos/`, `imagenes/`, `audio/` y `luts/`.
+organizados en `videos/`, `imagenes/`, `audio/`, `luts/` y
+`fuentes/`.
 
 - **Importar archivos**, **Importar carpeta** o arrastrar archivos a la pestaña
   copia los recursos a la biblioteca; los originales no se mueven ni se borran.
@@ -502,6 +533,8 @@ organizados en `videos/`, `imagenes/`, `audio/` y `luts/`.
   clic (se referencia el archivo guardado en `Biblioteca`). Los recursos del
   proyecto se pueden guardar en la biblioteca permanente con el botón de
   guardar.
+- Las fuentes `.ttf` y `.otf` se eligen en **Editor → Título → Estilo → Fuente**,
+  grupo **Biblioteca**. Cada grosor es un archivo independiente.
 - En **Editor → Color** se pueden aplicar LUTs de la biblioteca y guardar la
   LUT actual en la biblioteca. En **Editor → Gráficos**, las imágenes de la
   biblioteca aparecen como stickers disponibles.
@@ -527,7 +560,8 @@ HDR (sin metadata dinámica); el perfil 5 se convierte a SDR.
 | `tiktok` | TikTok (9:16 o 16:9) | 1080×1920 o 1920×1080 | 20 Mbps |
 | `facebook-reels` | Facebook (Reels o feed) | 1080×1920 o 1920×1080 | 20 Mbps |
 | `whatsapp-status` | WhatsApp (Estado o video) | 1080×1920 u 1920×1080 | 8 Mbps, máx. 90 s |
-| `archive-hevc` | Archivo local | fuente | CRF 22, 30 Mbps |
+| `archive-av1` | Archivo local | fuente | CRF 32, 30 Mbps, 10 bits |
+| `archive-hevc` | Archivo local | fuente | CRF 22, 30 Mbps, 10 bits |
 
 Los presets de YouTube tienen además una variante HDR (HEVC Main10, 15 Mbps en
 1080p y 68 Mbps en 4K) que se activa automáticamente cuando la fuente lo es.
@@ -546,7 +580,7 @@ La app separa dos casos:
    techo, GOP cerrado de 2 s, CFR, BT.709 y audio AAC 48 kHz. La plataforma
    reencoda desde un máster limpio. **Nitidez máxima** sube el techo de bitrate
    un 50 % y baja el CRF dos puntos; no cambia el FPS.
-2. **Archivar**: HEVC CRF 22 para guardar. No se debe subir ese archivo.
+2. **Archivar**: AV1 CRF 32 o HEVC CRF 22 para guardar. No se debe subir ese archivo.
 
 El detalle importante: no comprimas el video antes de subirlo. El error más
 común es exportar a 4–6 Mbps y luego dejar que Instagram o TikTok lo compriman
@@ -593,6 +627,9 @@ sirve para validar HDR.
 - En AMD se probó VA-API con una RX 6600 (Mesa 25.2, Ubuntu 24.04), incluido
   HDR10 con `-sei hdr`: la metadata de mastering display y content light se
   conserva.
+- En esa GPU, `hevc_vaapi` deja relleno visible cuando el tamaño no encaja en sus
+  bloques (1080p sale como 1088 filas). VC mide el relleno y lo recorta con
+  `hevc_metadata`.
 - NVENC, QSV y AMF se detectan y prueban; si fallan, se usa `libx264`/`libx265`.
   La metadata HDR en NVENC/QSV está pendiente de validar en esas máquinas.
 - La vista previa del editor sondea cada pipeline con un clip real (incluida la
@@ -651,7 +688,7 @@ sirve para validar HDR.
   está incluida todavía. Las imágenes animadas se muestran en la vista previa
   mediante el elemento de imagen, sin scrubbing fotograma a fotograma.
 - **Color y HDR en editor**: solo se admiten LUTs `.cube` del usuario (no se
-  empaquetan LUTs por licencias). La vista previa no renderiza la LUT ni la
+  empaquetan LUTs por licencias). La vista previa no renderiza la
   nitidez con exactitud y aproxima temperatura/tinte con filtros CSS. El
   tonemapping es configurable, pero la exportación HDR10 nativa del editor
   (10 bits, BT.2020/PQ con overlays y títulos) sigue pendiente como fase
@@ -673,8 +710,8 @@ sirve para validar HDR.
   clipping de origen no se puede recuperar la información perdida.
 - **Estabilización**: `vidstab` y `deshake` son filtros de CPU; no hay
   estabilización por GPU en FFmpeg (solo `deshake_opencl`, no usado). El
-  análisis decodifica todo el rango una vez y se cachea; en clips 4K largos
-  puede tardar. `libvidstab` es GPL, con la misma advertencia de licencias que
+  análisis decodifica todo el rango una vez y se cachea. La transformación usa
+  poco más de un núcleo y es la parte más lenta. `libvidstab` es GPL, con la misma advertencia de licencias que
   x264/x265. La transformación recorta o zoomea ligeramente para ocultar
   bordes. La vista previa no muestra el resultado; se aplica al exportar. Si
   falta el filtro o falla el análisis, el trabajo falla y no se exporta sin

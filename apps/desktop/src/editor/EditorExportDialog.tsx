@@ -19,6 +19,7 @@ import {
   outputExtension,
   outputFormatDetails,
   outputFormatLabel,
+  supportsTenBit,
 } from "./exportFormat";
 import {
   fileName,
@@ -510,6 +511,32 @@ export function EditorExportDialog({
                     )}
                   </div>
                 </div>
+                {supportsTenBit(format.videoCodec) && (
+                  <div className="editor-export-format-row">
+                    <span>Profundidad</span>
+                    <div className="segmented editor-fit-segmented">
+                      {[false, true].map((tenBit) => (
+                        <button
+                          key={String(tenBit)}
+                          type="button"
+                          className={format.tenBit === tenBit ? "is-active" : ""}
+                          title={
+                            tenBit
+                              ? "Degradados más limpios; codifica por CPU"
+                              : undefined
+                          }
+                          onClick={() =>
+                            onFormatChange(
+                              normalizeOutputFormat({ ...format, tenBit }),
+                            )
+                          }
+                        >
+                          {tenBit ? "10 bits (CPU)" : "8 bits"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <div className="editor-export-format-row">
                   <span>Audio</span>
                   <div className="segmented editor-fit-segmented">

@@ -6,7 +6,7 @@ use crate::graphics::{
     EditorGraphic, EditorGraphicKind, color_to_ffmpeg, graphic_pixel_box, graphic_svg,
     validate_graphic,
 };
-use crate::stabilize::StabilizationSettings;
+use crate::stabilize::{StabilizationGeometry, StabilizationSettings};
 use crate::util::{even, filter_path};
 use crate::watermark::WatermarkOverlay;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,7 @@ pub enum EditorExportVideoCodec {
     H264,
     Hevc,
     Vp9,
+    Av1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -73,6 +74,8 @@ pub struct EditorOutputFormat {
     pub video_codec: EditorExportVideoCodec,
     pub audio_codec: EditorExportAudioCodec,
     pub audio_bitrate_kbps: Option<u32>,
+    /// Codifica en 10 bits (solo HEVC y AV1).
+    pub ten_bit: bool,
 }
 
 impl Default for EditorOutputFormat {
@@ -82,6 +85,7 @@ impl Default for EditorOutputFormat {
             video_codec: EditorExportVideoCodec::H264,
             audio_codec: EditorExportAudioCodec::Aac,
             audio_bitrate_kbps: None,
+            ten_bit: false,
         }
     }
 }
@@ -91,7 +95,7 @@ impl EditorOutputFormat {
         let valid = match (self.container, self.video_codec, self.audio_codec) {
             (
                 EditorExportContainer::Mp4,
-                EditorExportVideoCodec::Hevc,
+                EditorExportVideoCodec::Hevc | EditorExportVideoCodec::Av1,
                 EditorExportAudioCodec::Aac,
             )
             | (
@@ -102,7 +106,7 @@ impl EditorOutputFormat {
             | (EditorExportContainer::Mkv, _, _)
             | (
                 EditorExportContainer::Webm,
-                EditorExportVideoCodec::Vp9,
+                EditorExportVideoCodec::Vp9 | EditorExportVideoCodec::Av1,
                 EditorExportAudioCodec::Opus,
             ) => true,
             _ => false,
@@ -114,6 +118,11 @@ impl EditorOutputFormat {
         }
         Ok(Self {
             audio_bitrate_kbps: self.audio_bitrate_kbps.map(|value| value.clamp(32, 512)),
+            ten_bit: self.ten_bit
+                && matches!(
+                    self.video_codec,
+                    EditorExportVideoCodec::Hevc | EditorExportVideoCodec::Av1
+                ),
             ..self
         })
     }
@@ -131,6 +140,7 @@ impl EditorOutputFormat {
             EditorExportVideoCodec::H264 => "h264",
             EditorExportVideoCodec::Hevc => "hevc",
             EditorExportVideoCodec::Vp9 => "vp9",
+            EditorExportVideoCodec::Av1 => "av1",
         }
     }
 
@@ -1192,7 +1202,7 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
     watermark: Option<WatermarkOverlay>,
     encoder_name: &str,
     output_format: EditorOutputFormat,
-    stabilization_filters: &HashMap<String, String>,
+    stabilization_filters: &HashMap<String, ClipStabilization>,
     output: &Path,
 ) -> Result<Vec<String>> {
     validate_editor_project(project)?;
@@ -1201,6 +1211,8 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
         EditorExportVideoCodec::Hevc
     } else if encoder_name.contains("vp9") || encoder_name.contains("vpx") {
         EditorExportVideoCodec::Vp9
+    } else if encoder_name.contains("av1") {
+        EditorExportVideoCodec::Av1
     } else {
         EditorExportVideoCodec::H264
     };
@@ -1422,9 +1434,9 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
                 "-crf".into(),
                 crf.to_string(),
                 "-profile:v".into(),
-                "main".into(),
+                if output_format.ten_bit { "main10" } else { "main" }.into(),
                 "-pix_fmt".into(),
-                "yuv420p".into(),
+                if output_format.ten_bit { "yuv420p10le" } else { "yuv420p" }.into(),
                 "-x265-params".into(),
                 format!("keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0"),
             ]);
@@ -1458,6 +1470,16 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
             } else {
                 args.extend(["-crf".into(), crf.to_string(), "-b:v".into(), "0".into()]);
             }
+        }
+        name if output_format.video_codec == EditorExportVideoCodec::Av1 => {
+            // Equivalencias con los CRF 16/18/20 del Editor en la escala de AV1.
+            let crf = match quality {
+                EditorExportQuality::Ultra => 22,
+                EditorExportQuality::High => 26,
+                EditorExportQuality::Balanced => 32,
+            };
+            let pix_fmt = if output_format.ten_bit { "yuv420p10le" } else { "yuv420p" };
+            crate::encoder::push_av1_args(&mut args, name, crf, gop, pix_fmt);
         }
         name if name.ends_with("_nvenc") => {
             let cq = (crf as i16 + 3).clamp(0, 51);
@@ -1581,6 +1603,11 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
         other => {
             return Err(Error::EncoderUnavailable(other.to_string()));
         }
+    }
+    if encoder_name == "hevc_vaapi"
+        && let Some(filter) = crate::hardware::hevc_vaapi_crop_filter(output_width, output_height)
+    {
+        args.extend(["-bsf:v".into(), filter]);
     }
     args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps_arg]);
     if output_format.video_codec == EditorExportVideoCodec::Hevc
@@ -1755,6 +1782,68 @@ fn transform_value_expression(
         );
     }
     expression
+}
+
+/// Filtros de estabilización de un clip del Editor.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClipStabilization {
+    /// Reducción de fps y tamaño previa, la primera de la cadena del clip.
+    pub source_filter: Option<String>,
+    pub filter: String,
+}
+
+/// Geometría de estabilización de un clip: la resolución que necesita en su
+/// momento de mayor ampliación y los fps que conservan la cámara lenta.
+pub fn clip_stabilization_geometry(
+    project: &EditorProject,
+    clip: &EditorClip,
+    source_width: u32,
+    source_height: u32,
+    source_fps: f64,
+) -> StabilizationGeometry {
+    let keyframes = normalize_transform_keyframes(clip, clip_span(clip));
+    let is_base = project
+        .video_tracks
+        .first()
+        .is_some_and(|track| track.id == clip.track_id);
+    let largest = |base: f64, pick: fn(&EditorTransformKeyframe) -> f64| {
+        keyframes.iter().map(pick).fold(base, f64::max)
+    };
+    let (box_width, box_height) = if is_base {
+        (largest(1.0, |k| k.width), largest(1.0, |k| k.height))
+    } else {
+        (
+            largest(clip.transform.width, |k| k.width),
+            largest(clip.transform.height, |k| k.height),
+        )
+    };
+
+    let crop = clip.crop.normalized();
+    let mut visible_width = source_width as f64 * crop.width_factor();
+    let mut visible_height = source_height as f64 * crop.height_factor();
+    if matches!(canonical_rotation(clip.rotation), 90 | 270) {
+        std::mem::swap(&mut visible_width, &mut visible_height);
+    }
+    let horizontal = project.canvas.width as f64 * box_width / visible_width.max(1.0);
+    let vertical = project.canvas.height as f64 * box_height / visible_height.max(1.0);
+    let scale = if is_base && clip.fit == EditorFit::Fill {
+        horizontal.max(vertical)
+    } else {
+        horizontal.min(vertical)
+    };
+
+    let slowest = normalized_speed_points(&clip.speed_keyframes)
+        .iter()
+        .map(|point| point.1)
+        .fold(normalize_speed(clip.speed), f64::min);
+    let fps_limit = project.canvas.fps / slowest.max(MIN_CLIP_SPEED);
+    StabilizationGeometry::new(
+        source_width,
+        source_height,
+        source_fps,
+        scale,
+        Some((fps_limit, &format_fps(fps_limit))),
+    )
 }
 
 fn clip_geometry_filters(clip: &EditorClip) -> String {
@@ -2161,7 +2250,7 @@ fn build_video_graph(
     graphics: &[PreparedGraphic],
     watermark: Option<(&WatermarkOverlay, usize)>,
     hardware_upload: bool,
-    stabilization_filters: &HashMap<String, String>,
+    stabilization_filters: &HashMap<String, ClipStabilization>,
     output: &Path,
 ) -> Result<String> {
     let mut graph =
@@ -2280,22 +2369,22 @@ fn build_video_graph(
         } else {
             stabilization_filters
                 .get(&clip.id)
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|filter| !filter.is_empty())
+                .filter(|stabilization| !stabilization.filter.trim().is_empty())
         };
         let tonemap_before_stabilization = stabilization_filter.is_some() && entry.asset.is_hdr;
-        let source_prefix = if tonemap_before_stabilization {
-            format!(
-                "[{index}:v]{tonemap_filter},{},",
-                stabilization_filter.unwrap_or_default()
-            )
-        } else {
-            match stabilization_filter {
-                Some(filter) => format!("[{index}:v]{filter},"),
-                None => format!("[{index}:v]"),
+        let mut source_prefix = format!("[{index}:v]");
+        if let Some(stabilization) = stabilization_filter {
+            if let Some(filter) = &stabilization.source_filter {
+                source_prefix.push_str(filter);
+                source_prefix.push(',');
             }
-        };
+            if tonemap_before_stabilization {
+                source_prefix.push_str(&tonemap_filter);
+                source_prefix.push(',');
+            }
+            source_prefix.push_str(stabilization.filter.trim());
+            source_prefix.push(',');
+        }
         let mut chain = if !speed_points.is_empty() {
             let remap_label = format!("vremap{index}");
             let step_source = source_span / SPEED_RAMP_STEPS as f64;
@@ -3535,7 +3624,7 @@ mod tests {
         let mut filters = HashMap::new();
         filters.insert(
             "c1".to_string(),
-            "vidstabtransform=input='/tmp/c1.trf':smoothing=15".to_string(),
+            only_filter("vidstabtransform=input='/tmp/c1.trf':smoothing=15"),
         );
         let output = PathBuf::from("/tmp/salida.mp4");
         let args = build_editor_args_with_encoder_and_stabilization_for_test(
@@ -3557,9 +3646,62 @@ mod tests {
         assert!(graph.contains("vidstabtransform=input='/tmp/c1.trf':smoothing=15,setpts=PTS-STARTPTS"));
     }
 
+    fn only_filter(filter: &str) -> ClipStabilization {
+        ClipStabilization {
+            source_filter: None,
+            filter: filter.to_string(),
+        }
+    }
+
+    #[test]
+    fn estabilizacion_reduce_la_fuente_antes_del_tonemap() {
+        let mut project = project();
+        project.assets[0].is_hdr = true;
+        let filters = HashMap::from([(
+            "c1".to_string(),
+            ClipStabilization {
+                source_filter: Some("fps=30,scale=1920:1080".into()),
+                filter: "vidstabtransform=input='/tmp/c1.trf'".into(),
+            },
+        )]);
+        let args = build_editor_args_with_encoder_and_stabilization_for_test(
+            &project,
+            &filters,
+            &PathBuf::from("/tmp/salida.mp4"),
+        );
+        let graph = args.iter().find(|arg| arg.contains("vidstabtransform")).unwrap();
+        assert!(graph.contains("[0:v]fps=30,scale=1920:1080,zscale=t=linear"));
+        assert!(graph.contains("format=yuv420p,vidstabtransform=input='/tmp/c1.trf',setpts="));
+    }
+
+    #[test]
+    fn geometria_de_clip_respeta_zoom_recorte_y_camara_lenta() {
+        let mut project = project();
+        project.canvas.width = 1920;
+        project.canvas.height = 1080;
+        project.canvas.fps = 30.0;
+        project.clips[0].fit = EditorFit::Fit;
+        let geometry = |project: &EditorProject| {
+            clip_stabilization_geometry(project, &project.clips[0], 3840, 2160, 120.0)
+        };
+        let normal = geometry(&project);
+        assert_eq!(normal.transform, (1920, 1080));
+        assert_eq!(normal.fps_arg.as_deref(), Some("30"));
+
+        let mut slow = project.clone();
+        slow.clips[0].speed = 0.25;
+        assert_eq!(geometry(&slow).fps_arg, None);
+
+        // Un recorte a la mitad necesita toda la resolución de la fuente.
+        let mut cropped = project.clone();
+        cropped.clips[0].crop.left = 0.5;
+        cropped.clips[0].crop.top = 0.5;
+        assert_eq!(geometry(&cropped).transform, (3840, 2160));
+    }
+
     fn build_editor_args_with_encoder_and_stabilization_for_test(
         project: &EditorProject,
-        filters: &HashMap<String, String>,
+        filters: &HashMap<String, ClipStabilization>,
         output: &Path,
     ) -> Vec<String> {
         build_editor_args_with_encoder_format_and_stabilization(
@@ -3583,11 +3725,11 @@ mod tests {
         let mut filters = HashMap::new();
         filters.insert(
             "c1".to_string(),
-            "vidstabtransform=input='/tmp/c1.trf':smoothing=15".to_string(),
+            only_filter("vidstabtransform=input='/tmp/c1.trf':smoothing=15"),
         );
         filters.insert(
             "c2".to_string(),
-            "deshake=rx=16:ry=16".to_string(),
+            only_filter("deshake=rx=16:ry=16"),
         );
         let output = PathBuf::from("/tmp/salida.mp4");
         let args = build_editor_args_with_encoder_format_and_stabilization(
@@ -3614,7 +3756,7 @@ mod tests {
         assert!(graph.contains("[1:v]deshake=rx=16:ry=16,setpts=PTS-STARTPTS"));
         // La imagen no recibe el filtro aunque exista una entrada en el mapa.
         let mut with_image = filters.clone();
-        with_image.insert("c2".to_string(), "vidstabtransform=input='/tmp/x.trf'".to_string());
+        with_image.insert("c2".to_string(), only_filter("vidstabtransform=input='/tmp/x.trf'"));
         let mut project_image = project.clone();
         project_image.assets[1].kind = EditorAssetKind::Image;
         project_image.assets[1].path = "/tmp/logo.png".into();
@@ -4621,6 +4763,7 @@ mod tests {
                 video_codec: EditorExportVideoCodec::Vp9,
                 audio_codec: EditorExportAudioCodec::Opus,
                 audio_bitrate_kbps: Some(128),
+                ten_bit: false,
             },
             &PathBuf::from("/tmp/salida.webm"),
         )
@@ -4643,6 +4786,7 @@ mod tests {
                 video_codec: EditorExportVideoCodec::H264,
                 audio_codec: EditorExportAudioCodec::Flac,
                 audio_bitrate_kbps: None,
+                ten_bit: false,
             },
             &PathBuf::from("/tmp/salida.mkv"),
         )
@@ -4662,6 +4806,7 @@ mod tests {
                 video_codec: EditorExportVideoCodec::Hevc,
                 audio_codec: EditorExportAudioCodec::Aac,
                 audio_bitrate_kbps: Some(192),
+                ten_bit: false,
             },
             &PathBuf::from("/tmp/salida.mp4"),
         )
@@ -4672,6 +4817,157 @@ mod tests {
             hevc.windows(2)
                 .any(|pair| pair == ["-movflags", "+faststart"])
         );
+    }
+
+    #[test]
+    fn av1_funciona_en_los_tres_contenedores_y_respeta_10_bits() {
+        for (container, audio_codec) in [
+            (EditorExportContainer::Mp4, EditorExportAudioCodec::Aac),
+            (EditorExportContainer::Mkv, EditorExportAudioCodec::Flac),
+            (EditorExportContainer::Webm, EditorExportAudioCodec::Opus),
+        ] {
+            let args = build_editor_args_with_encoder_format_and_stabilization(
+                &project(),
+                EditorExportQuality::High,
+                None,
+                EditorAudioExportOptions::default(),
+                EditorTonemap::default(),
+                None,
+                "libsvtav1",
+                EditorOutputFormat {
+                    container,
+                    video_codec: EditorExportVideoCodec::Av1,
+                    audio_codec,
+                    audio_bitrate_kbps: None,
+                    ten_bit: true,
+                },
+                &HashMap::new(),
+                Path::new("/tmp/salida.mkv"),
+            )
+            .unwrap();
+            assert!(args.windows(2).any(|pair| pair == ["-c:v", "libsvtav1"]));
+            assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p10le"]));
+        }
+        // H.264 ignora los 10 bits y WebM no admite HEVC.
+        let h264 = EditorOutputFormat {
+            ten_bit: true,
+            ..Default::default()
+        };
+        assert!(!h264.normalized().unwrap().ten_bit);
+        let invalid = EditorOutputFormat {
+            container: EditorExportContainer::Webm,
+            video_codec: EditorExportVideoCodec::Hevc,
+            audio_codec: EditorExportAudioCodec::Opus,
+            ..Default::default()
+        };
+        assert!(invalid.normalized().is_err());
+    }
+
+    #[test]
+    fn av1_estabilizado_a_camara_lenta_funciona_con_ffmpeg_real() {
+        use std::process::Command;
+        let Some(ffmpeg) = crate::util::ffmpeg_bin() else {
+            return;
+        };
+        let supports = |flag: &str, name: &str| {
+            Command::new(&ffmpeg)
+                .args(["-hide_banner", flag])
+                .output()
+                .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(name))
+        };
+        if !supports("-encoders", "libsvtav1")
+            || !supports("-encoders", "libopus")
+            || !supports("-filters", "vidstabtransform")
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vc-av1-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("fuente.mp4");
+        let run = |args: &[String]| {
+            let output = Command::new(&ffmpeg).args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let mut source: Vec<String> =
+            "-v error -y -f lavfi -i testsrc2=size=320x180:rate=60:duration=1 -f lavfi -i sine=duration=1 -c:v libx264 -pix_fmt yuv420p"
+                .split(' ')
+                .map(String::from)
+                .collect();
+        source.push(input.to_string_lossy().to_string());
+        run(&source);
+
+        let mut project = project();
+        project.canvas.width = 320;
+        project.canvas.height = 180;
+        project.canvas.fps = 30.0;
+        project.clips.truncate(1);
+        project.audio_clips.clear();
+        project.titles.clear();
+        project.graphics.clear();
+        project.assets[0].path = input.to_string_lossy().to_string();
+        project.clips[0].trim_start_sec = 0.0;
+        project.clips[0].trim_end_sec = 0.5;
+        project.clips[0].speed = 0.25;
+        project.clips[0].stabilization.preset = crate::stabilize::StabilizationPreset::Balanced;
+
+        let geometry = clip_stabilization_geometry(&project, &project.clips[0], 320, 180, 60.0);
+        let trf = dir.join("clip.trf");
+        run(&crate::stabilize::build_vidstab_detect_args(
+            &project.assets[0].path,
+            &geometry,
+            None,
+            0.0,
+            0.5,
+            &trf,
+        ));
+        let filters = HashMap::from([(
+            project.clips[0].id.clone(),
+            ClipStabilization {
+                source_filter: geometry.source_filter(),
+                filter: crate::stabilize::build_vidstab_transform_filter(
+                    &trf,
+                    &project.clips[0].stabilization,
+                    &geometry,
+                ),
+            },
+        )]);
+        for (container, audio_codec) in [
+            (EditorExportContainer::Mp4, EditorExportAudioCodec::Aac),
+            (EditorExportContainer::Mkv, EditorExportAudioCodec::Flac),
+            (EditorExportContainer::Webm, EditorExportAudioCodec::Opus),
+        ] {
+            let format = EditorOutputFormat {
+                container,
+                video_codec: EditorExportVideoCodec::Av1,
+                audio_codec,
+                audio_bitrate_kbps: None,
+                ten_bit: true,
+            };
+            let output = dir.join(format!("salida.{}", format.extension()));
+            run(&build_editor_args_with_encoder_format_and_stabilization(
+                &project,
+                EditorExportQuality::Balanced,
+                None,
+                EditorAudioExportOptions::default(),
+                EditorTonemap::default(),
+                None,
+                "libsvtav1",
+                format,
+                &filters,
+                &output,
+            )
+            .unwrap());
+            let info = crate::probe::probe_media(&output).unwrap();
+            assert_eq!(info.video.codec, "av1");
+            assert_eq!(info.video.pix_fmt, "yuv420p10le");
+            // 0.5 s a 0.25x son 2 s.
+            assert!((info.duration_sec - 2.0).abs() < 0.15, "{}", info.duration_sec);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

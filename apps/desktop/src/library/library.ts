@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type LibraryKind = "video" | "image" | "audio" | "lut";
+export type LibraryKind = "video" | "image" | "audio" | "lut" | "font";
 
 export interface LibraryItem {
   path: string;
@@ -22,11 +22,12 @@ export const LIBRARY_KIND_LABELS: Record<LibraryKind, string> = {
   image: "Imagen",
   audio: "Audio",
   lut: "LUT",
+  font: "Fuente",
 };
 
 export const LIBRARY_FILTERS = [
   {
-    name: "Recursos VC (video, imagen, audio, LUT)",
+    name: "Recursos VC (video, imagen, audio, LUT, fuentes)",
     extensions: [
       "mp4",
       "mov",
@@ -55,6 +56,8 @@ export const LIBRARY_FILTERS = [
       "aif",
       "alac",
       "cube",
+      "ttf",
+      "otf",
     ],
   },
   {
@@ -93,6 +96,10 @@ export const LIBRARY_FILTERS = [
   {
     name: "LUT 3D (.cube)",
     extensions: ["cube"],
+  },
+  {
+    name: "Fuente de texto (.ttf, .otf)",
+    extensions: ["ttf", "otf"],
   },
 ];
 

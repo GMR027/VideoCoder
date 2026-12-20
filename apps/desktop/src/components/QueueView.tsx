@@ -12,6 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  ArchiveCodec,
   DonePayload,
   EncodeErrorPayload,
   EncodeNotePayload,
@@ -23,7 +24,7 @@ import type {
   QueueItem,
   QueueState,
   QueueStatus,
-  QualityMode,
+  QualityChoice,
   Settings,
   StabilizationAnalysis,
   StabilizationSettings,
@@ -56,6 +57,7 @@ import {
   IconX,
 } from "./Icons";
 import { TrimModal } from "./TrimModal";
+import { ArchiveCodecPicker } from "./QualityPicker";
 import { VmafPanel } from "./VmafPanel";
 import { StabilizationControls } from "./StabilizationControls";
 import {
@@ -108,7 +110,20 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
   const [active, setActive] = useState(false);
   const [running, setRunning] = useState(false);
   const [destination, setDestination] = useState<string>("youtube-1080p");
-  const [quality, setQuality] = useState<QualityMode>("max");
+  const [quality, setQuality] = useState<QualityChoice>("max");
+  const [archiveCodec, setArchiveCodec] = useState<ArchiveCodec>("av1");
+  const archiving = quality === "archive";
+  const av1Available =
+    !catalog ||
+    catalog.encoders.some(
+      (encoder) => encoder.available && encoder.codec === "av1",
+    );
+  const effectiveArchiveCodec: ArchiveCodec = av1Available
+    ? archiveCodec
+    : "hevc";
+  const targetPresetId = archiving
+    ? `archive-${effectiveArchiveCodec}`
+    : destination;
   const [voiceLeveling, setVoiceLeveling] = useState<VoiceLevelPreset>(
     settings?.voiceLeveling ?? "off",
   );
@@ -447,7 +462,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         setToast("El lote se está cargando.");
         return;
       }
-      const preset = presets.find((entry) => entry.id === destination);
+      const preset = presets.find((entry) => entry.id === targetPresetId);
       if (!preset) {
         setToast("Elige un destino para el lote.");
         return;
@@ -491,7 +506,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
             presetId: preset.id,
             presetLabel: preset.label,
             platform: preset.platform,
-            quality,
+            quality: quality === "archive" ? "max" : quality,
             fill: "blur",
             orientation,
             voiceLeveling,
@@ -531,7 +546,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
     },
     [
       adding,
-      destination,
+      targetPresetId,
       loaded,
       orientationMode,
       persist,
@@ -896,11 +911,15 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
           <div className="queue-section">
             <div className="queue-section-head">
               <span>Destino</span>
-              <span className="panel-hint">Un trabajo por video</span>
+              <span className="panel-hint">
+                {archiving
+                  ? "Archivo no usa red de destino"
+                  : "Un trabajo por video"}
+              </span>
             </div>
             <div className="queue-destinations">
               {socialPresets.map((preset) => {
-                const selected = destination === preset.id;
+                const selected = !archiving && destination === preset.id;
                 return (
                   <button
                     key={preset.id}
@@ -912,6 +931,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
                       } as CSSProperties
                     }
                     onClick={() => setDestination(preset.id)}
+                    disabled={archiving}
                     aria-pressed={selected}
                   >
                     <span className="preset-dot" />
@@ -933,6 +953,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
                 type="button"
                 className={orientationMode === "auto" ? "is-active" : ""}
                 onClick={() => setOrientationMode("auto")}
+                disabled={archiving}
               >
                 Auto
               </button>
@@ -940,6 +961,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
                 type="button"
                 className={orientationMode === "horizontal" ? "is-active" : ""}
                 onClick={() => setOrientationMode("horizontal")}
+                disabled={archiving}
               >
                 Horizontal
               </button>
@@ -947,6 +969,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
                 type="button"
                 className={orientationMode === "vertical" ? "is-active" : ""}
                 onClick={() => setOrientationMode("vertical")}
+                disabled={archiving}
               >
                 Vertical
               </button>
@@ -979,7 +1002,27 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               >
                 Equilibrada
               </button>
+              <button
+                type="button"
+                className={archiving ? "is-active" : ""}
+                onClick={() => setQuality("archive")}
+              >
+                Archivo
+              </button>
             </div>
+            {archiving && (
+              <>
+                <ArchiveCodecPicker
+                  value={effectiveArchiveCodec}
+                  av1Available={av1Available}
+                  onChange={setArchiveCodec}
+                />
+                <p className="queue-hint">
+                  10 bits a resolución original, para guardar. Se aplica a los
+                  videos que añadas a partir de ahora.
+                </p>
+              </>
+            )}
           </div>
 
           <div className="queue-section">
@@ -1339,6 +1382,7 @@ function QueueRow({
   const sourceVertical =
     item.width && item.height ? item.height > item.width : null;
   const willBlur =
+    !item.presetId.startsWith("archive-") &&
     item.fill === "blur" &&
     sourceVertical !== null &&
     sourceVertical !== (itemOrientation === "vertical");
@@ -1358,9 +1402,11 @@ function QueueRow({
             {item.inputName}
           </span>
           <span className="queue-dest-chip">{item.presetLabel}</span>
-          <span className="queue-orientation">
-            {orientationShort(itemOrientation)}
-          </span>
+          {!item.presetId.startsWith("archive-") && (
+            <span className="queue-orientation">
+              {orientationShort(itemOrientation)}
+            </span>
+          )}
           {item.width && item.height && (
             <span className="queue-item-dim">
               {item.width}×{item.height}

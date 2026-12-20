@@ -33,6 +33,7 @@ export interface EditorExportQueueItem {
   videoCodec: EditorOutputFormat["videoCodec"];
   audioCodec: EditorOutputFormat["audioCodec"];
   audioBitrateKbps: number | null;
+  tenBit: boolean;
   normalizeAudio: boolean;
   targetLufs: number;
   truePeakDbtp: number;
@@ -189,6 +190,7 @@ export function useEditorExportQueue({
           videoCodec: item.videoCodec,
           audioCodec: item.audioCodec,
           audioBitrateKbps: item.audioBitrateKbps,
+          tenBit: item.tenBit,
         });
       } catch (error) {
         updateItem(item.id, {

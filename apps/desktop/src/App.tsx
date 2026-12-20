@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  ArchiveCodec,
   BatchJob,
   DonePayload,
   EncodeErrorPayload,
@@ -93,6 +94,7 @@ export default function App() {
   const [presetId, setPresetId] = useState<string>("instagram-reels");
   const [recommendedId, setRecommendedId] = useState<string | null>(null);
   const [quality, setQuality] = useState<QualityChoice>("max");
+  const [archiveCodec, setArchiveCodec] = useState<ArchiveCodec>("av1");
   const [orientation, setOrientation] = useState<Orientation>("horizontal");
   const [fill, setFill] = useState<FillMode>("blur");
   const [trim, setTrim] = useState<TrimRange | null>(null);
@@ -172,7 +174,12 @@ export default function App() {
     [presets],
   );
 
-  const activePresetId = quality === "archive" ? "archive-hevc" : presetId;
+  const av1Available =
+    !catalog ||
+    catalog.encoders.some((encoder) => encoder.available && encoder.codec === "av1");
+  const effectiveArchiveCodec: ArchiveCodec = av1Available ? archiveCodec : "hevc";
+  const activePresetId =
+    quality === "archive" ? `archive-${effectiveArchiveCodec}` : presetId;
   const activePreset = useMemo(
     () => presets.find((preset) => preset.id === activePresetId) ?? null,
     [presets, activePresetId],
@@ -1429,7 +1436,13 @@ export default function App() {
                     La calidad del máster, no la de entrega
                   </span>
                 </div>
-                <QualityPicker quality={quality} onChange={chooseQuality} />
+                <QualityPicker
+                  quality={quality}
+                  onChange={chooseQuality}
+                  archiveCodec={effectiveArchiveCodec}
+                  av1Available={av1Available}
+                  onArchiveCodecChange={setArchiveCodec}
+                />
                 <div className="trim-row">
                   <div>
                     <div className="fill-label">Recorte</div>

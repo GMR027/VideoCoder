@@ -23,6 +23,15 @@ pub struct MediaInfo {
     pub display_height: u32,
 }
 
+impl MediaInfo {
+    /// Fuente SDR de rango completo, habitual en móviles y cámaras de acción.
+    pub fn is_full_range_sdr(&self) -> bool {
+        !self.is_hdr
+            && (self.video.color_range.as_deref() == Some("pc")
+                || self.video.pix_fmt.starts_with("yuvj"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HdrInfo {

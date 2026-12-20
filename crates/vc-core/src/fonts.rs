@@ -58,6 +58,13 @@ fn parse_font_family(data: &[u8]) -> Option<String> {
     }
     let count = u16::from_be_bytes([table[2], table[3]]) as usize;
     let string_offset = u16::from_be_bytes([table[4], table[5]]) as usize;
+    // La familia es común a todos los grosores. libass encuentra un archivo
+    // concreto por su nombre completo (TrueType) o PostScript (OpenType CFF).
+    let exact_name_id = if &data[table_dir_offset..table_dir_offset + 4] == b"OTTO" {
+        6
+    } else {
+        4
+    };
     let mut best: Option<(u8, String)> = None;
     for index in 0..count {
         let record = 6 + index * 12;
@@ -68,9 +75,12 @@ fn parse_font_family(data: &[u8]) -> Option<String> {
         let encoding = u16::from_be_bytes([table[record + 2], table[record + 3]]);
         let language = u16::from_be_bytes([table[record + 4], table[record + 5]]);
         let name_id = u16::from_be_bytes([table[record + 6], table[record + 7]]);
-        if name_id != 1 && name_id != 16 {
-            continue;
-        }
+        let name_score = match name_id {
+            id if id == exact_name_id => 12,
+            16 => 8,
+            1 => 4,
+            _ => continue,
+        };
         let length = u16::from_be_bytes([table[record + 8], table[record + 9]]) as usize;
         let string_pos = u16::from_be_bytes([table[record + 10], table[record + 11]]) as usize;
         let start = string_offset.saturating_add(string_pos);
@@ -88,7 +98,7 @@ fn parse_font_family(data: &[u8]) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let score = (if name_id == 16 { 4 } else { 0 })
+        let score = name_score
             + (if platform == 3 { 2 } else { 0 })
             + (if language == 0x0409 { 1 } else { 0 });
         if best.as_ref().is_none_or(|(current, _)| score > *current) {
@@ -147,5 +157,21 @@ mod tests {
     fn lee_familia_de_tabla_name() {
         let data = synthetic_font("Montserrat");
         assert_eq!(parse_font_family(&data).as_deref(), Some("Montserrat"));
+    }
+
+    #[test]
+    fn prefiere_el_nombre_que_identifica_el_grosor() {
+        // Nombre completo (id 4) en TrueType; en CFF se ignora y vale la familia.
+        let mut data = synthetic_font("Poppins SemiBold");
+        let name_table = 12 + 16;
+        data[name_table + 6 + 7] = 4;
+        assert_eq!(
+            parse_font_family(&data).as_deref(),
+            Some("Poppins SemiBold")
+        );
+        data[0..4].copy_from_slice(b"OTTO");
+        assert_eq!(parse_font_family(&data), None);
+        data[name_table + 6 + 7] = 6;
+        assert!(parse_font_family(&data).is_some());
     }
 }

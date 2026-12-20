@@ -339,7 +339,7 @@ export type EditorExportQuality = "ultra" | "high" | "balanced";
 
 export type EditorExportFill = "fit" | "fill";
 export type EditorExportContainer = "mp4" | "mkv" | "webm";
-export type EditorExportVideoCodec = "h264" | "hevc" | "vp9";
+export type EditorExportVideoCodec = "h264" | "hevc" | "vp9" | "av1";
 export type EditorExportAudioCodec = "aac" | "opus" | "flac";
 
 export interface EditorOutputFormat {
@@ -347,6 +347,8 @@ export interface EditorOutputFormat {
   videoCodec: EditorExportVideoCodec;
   audioCodec: EditorExportAudioCodec;
   audioBitrateKbps: number | null;
+  /** Solo HEVC y AV1; siempre por software. */
+  tenBit: boolean;
 }
 
 export interface ImportedMedia {

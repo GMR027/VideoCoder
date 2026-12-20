@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::planner::{EncodePlan, TONEMAP_FILTER};
+use crate::planner::{EncodePlan, LIMITED_RANGE_FILTER, TONEMAP_FILTER};
 use crate::util::{even, filter_path};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -76,6 +76,9 @@ fn reference_chain(plan: &EncodePlan) -> String {
         let bg_height = even((plan.height / 4).max(2));
         if plan.tonemap {
             chain.push_str(TONEMAP_FILTER);
+            chain.push(',');
+        } else if plan.source_full_range {
+            chain.push_str(LIMITED_RANGE_FILTER);
             chain.push(',');
         }
         chain.push_str(&format!(
@@ -154,6 +157,7 @@ mod tests {
             maxrate_kbps: None,
             bufsize_kbps: None,
             gop: 60,
+            scene_cut: false,
             pix_fmt: "yuv420p".into(),
             filters: vec![
                 "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920"
@@ -161,6 +165,8 @@ mod tests {
                 "format=yuv420p".into(),
             ],
             filter_complex: None,
+            source_filter: None,
+            source_full_range: false,
             pre_filter: None,
             blur: false,
             tonemap: false,

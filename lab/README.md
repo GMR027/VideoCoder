@@ -1,5 +1,8 @@
 # Laboratorio de calidad
 
+`bench.sh` mide tiempo, bitrate y VMAF de AV1 y HEVC, y la vibración residual de
+la estabilización, con tus propios clips (`lab/bench.sh clip.mp4@5`).
+
 El laboratorio de audio y nivelación de voz está en
 [`lab/audio/README.md`](audio/README.md).
 

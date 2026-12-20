@@ -1,13 +1,13 @@
 {
   "id": "archive-hevc",
   "platform": "archive",
-  "label": "Archivo pequeño",
-  "description": "Para guardar, no para subir. HEVC CRF 22 con techo de 30 Mbps.",
+  "label": "Archivo HEVC",
+  "description": "Para guardar, no para subir. HEVC de 10 bits, compatible con más reproductores.",
   "kind": "archive",
   "container": "mp4",
   "video": {
     "codec": "hevc",
-    "profile": "main",
+    "profile": "main10",
     "level": "5.1",
     "width": null,
     "height": null,
@@ -15,8 +15,8 @@
     "crf": 22,
     "maxrateMbps": 30,
     "bufsizeMbps": 60,
-    "gopSeconds": 2,
-    "pixFmt": "yuv420p"
+    "gopSeconds": 10,
+    "pixFmt": "yuv420p10le"
   },
   "audio": {
     "codec": "aac",

@@ -27,6 +27,7 @@ import {
   IconWarning,
 } from "../components/Icons";
 import { isInsideLibrary } from "../library/library";
+import { loadLut } from "./lut";
 import { useLibrary } from "../library/useLibrary";
 
 type Props = {
@@ -103,6 +104,21 @@ export function ColorPanel({
   const lutInLibrary = isInsideLibrary(clip.lutPath, libraryRoot);
   const colorActive = isColorActive(color);
   const lutActive = Boolean(clip.lutPath) && clip.lutIntensity > 0;
+  const [lutError, setLutError] = useState<string | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    setLutError(null);
+    if (clip.lutPath) {
+      loadLut(clip.lutPath).catch((error) => {
+        if (!disposed) {
+          setLutError(error instanceof Error ? error.message : String(error));
+        }
+      });
+    }
+    return () => {
+      disposed = true;
+    };
+  }, [clip.lutPath]);
   const autoRequestRef = useRef(0);
   const clipRef = useRef(clip);
   clipRef.current = clip;
@@ -409,8 +425,8 @@ export function ColorPanel({
         )}
         {autoNote && <div className="audio-level-note">{autoNote}</div>}
         <div className="field-note">
-          La vista previa aplica brillo, contraste, saturación, temperatura y
-          tinte; la nitidez y la LUT se aplican al exportar.
+          La vista previa aplica brillo, contraste, saturación, temperatura,
+          tinte y LUT; la nitidez se aplica al exportar.
         </div>
       </div>
 
@@ -451,8 +467,13 @@ export function ColorPanel({
             <div className="field-note">
               {clip.lutIntensity <= 0
                 ? "LUT desactivada (intensidad 0 %)."
-                : "Se aplica lut3d con mezcla por intensidad al exportar. La vista previa muestra solo los ajustes básicos."}
+                : "Se ve en la vista previa y se aplica igual al exportar."}
             </div>
+            {lutError && (
+              <div className="audio-level-note is-warning">
+                <IconWarning size={12} /> No se pudo usar la LUT: {lutError}
+              </div>
+            )}
           </>
         ) : (
           <div className="field-note">

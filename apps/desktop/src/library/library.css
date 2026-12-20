@@ -250,6 +250,34 @@
   object-fit: cover;
 }
 
+.library-card-preview.is-font {
+  background: rgba(169, 180, 194, 0.1);
+  color: var(--text);
+}
+
+.library-font-icon {
+  font-size: 26px;
+  font-weight: 600;
+}
+
+.library-font-sample {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  overflow: hidden;
+  font-size: 40px;
+  line-height: 1.1;
+}
+
+.library-font-sample small {
+  font-size: 13px;
+  white-space: nowrap;
+}
+
 .library-kind-icon {
   display: grid;
   place-items: center;
@@ -283,6 +311,10 @@
 
 .library-kind-chip.is-audio {
   color: var(--success);
+}
+
+.library-kind-chip.is-font {
+  color: var(--text);
 }
 
 .library-kind-chip.is-lut {

@@ -1,0 +1,35 @@
+{
+  "id": "archive-av1",
+  "platform": "archive",
+  "label": "Archivo AV1",
+  "description": "Para guardar, no para subir. AV1 de 10 bits, más rápido de crear.",
+  "kind": "archive",
+  "container": "mp4",
+  "video": {
+    "codec": "av1",
+    "profile": "main10",
+    "level": "5.1",
+    "width": null,
+    "height": null,
+    "fpsMax": 60,
+    "crf": 32,
+    "maxrateMbps": 30,
+    "bufsizeMbps": 60,
+    "gopSeconds": 10,
+    "pixFmt": "yuv420p10le"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateKbps": 192,
+    "sampleRate": 48000,
+    "channels": 2
+  },
+  "limits": {
+    "maxFileSizeMb": null,
+    "maxDurationSec": null
+  },
+  "faststart": true,
+  "defaultFill": false,
+  "allowHdr": false,
+  "allowUpscale": false
+}

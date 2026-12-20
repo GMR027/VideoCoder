@@ -139,6 +139,9 @@ export function encoderNameLabel(name: string): string {
   if (name === "libx265") {
     return "x265";
   }
+  if (name === "libsvtav1") {
+    return "SVT-AV1";
+  }
   return name;
 }
 

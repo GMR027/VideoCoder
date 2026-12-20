@@ -2,6 +2,7 @@ use crate::error::{Error, Result};
 use crate::hardware::{EncoderCatalog, EncoderKind, EncoderPreference};
 use crate::presets::{Preset, PresetKind};
 use crate::probe::{HdrInfo, MediaInfo};
+use crate::stabilize::StabilizationGeometry;
 use crate::util::{even, format_duration};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -105,9 +106,19 @@ pub struct EncodePlan {
     pub maxrate_kbps: Option<u32>,
     pub bufsize_kbps: Option<u32>,
     pub gop: u32,
+    /// Permite fotogramas clave en los cambios de escena (Archivo).
+    #[serde(default)]
+    pub scene_cut: bool,
     pub pix_fmt: String,
     pub filters: Vec<String>,
     pub filter_complex: Option<String>,
+    /// Reducción de fps y tamaño que va la primera de la cadena, incluso antes
+    /// del tonemapping. Solo se usa al estabilizar.
+    #[serde(default)]
+    pub source_filter: Option<String>,
+    /// La fuente SDR usa rango completo (`yuvj420p`/`pc`).
+    #[serde(default)]
+    pub source_full_range: bool,
     /// Filtro que debe ejecutarse antes que `filters`/`filter_complex`
     /// (por ejemplo `vidstabtransform` o `deshake`).
     #[serde(default)]
@@ -172,20 +183,24 @@ pub fn plan_encode(
     let (fps, fps_arg) = compute_fps(info, preset, &mut warnings);
     let gop = ((preset.video.gop_seconds * fps).round() as u32).max(1);
 
-    let source_is_10bit = info.video.pix_fmt.contains("10") || info.video.pix_fmt.contains("p010");
-
+    let source_full_range = info.is_full_range_sdr();
     let mut hdr_path = false;
     let mut hdr_format: Option<String> = None;
     let mut codec = preset.video.codec.clone();
     let mut profile = preset.video.profile.clone();
     let mut level = preset.video.level.clone();
-    let mut crf = (preset.video.crf as i16 + options.quality.crf_offset()).clamp(0, 51) as u8;
-    let mut pix_fmt =
-        if preset.video.codec == "hevc" && preset.kind == PresetKind::Archive && source_is_10bit {
-            "yuv420p10le".to_string()
-        } else {
-            "yuv420p".to_string()
-        };
+    let mut crf = if preset.video.codec == "av1" {
+        // AV1 usa una escala de 0 a 63, no de 0 a 51.
+        let offset = (options.quality.crf_offset() as f64 * 63.0 / 51.0).round() as i16;
+        (preset.video.crf as i16 + offset).clamp(1, 63) as u8
+    } else {
+        (preset.video.crf as i16 + options.quality.crf_offset()).clamp(0, 51) as u8
+    };
+    let mut pix_fmt = if preset.kind == PresetKind::Archive {
+        preset.video.pix_fmt.clone()
+    } else {
+        "yuv420p".to_string()
+    };
     let mut maxrate_mbps = preset.video.maxrate_mbps;
     let mut bufsize_mbps = preset.video.bufsize_mbps;
     let mut color_primaries = "bt709".to_string();
@@ -288,8 +303,16 @@ pub fn plan_encode(
 
     let (encoder, encoder_kind) = match encoder_choice {
         Some(choice) => choice,
-        None => choose_encoder(&codec, options, catalog, &mut warnings)?,
+        None => choose_encoder(&codec, preset.kind, options, catalog, &mut warnings)?,
     };
+    // Con un techo, los encoders por hardware gastan siempre ese bitrate. En
+    // Archivo se codifica a calidad constante para no inflar el tamaño.
+    let (maxrate_kbps, bufsize_kbps) =
+        if preset.kind == PresetKind::Archive && encoder_kind != EncoderKind::Software {
+            (None, None)
+        } else {
+            (maxrate_kbps, bufsize_kbps)
+        };
 
     let mut filters = Vec::new();
     let mut filter_complex = None;
@@ -298,7 +321,11 @@ pub fn plan_encode(
     if dimensions.blur {
         blur = true;
         filter_complex = Some(build_blur_filter_complex(
-            tonemap.then_some(TONEMAP_FILTER),
+            if tonemap {
+                Some(TONEMAP_FILTER)
+            } else {
+                source_full_range.then_some(LIMITED_RANGE_FILTER)
+            },
             width,
             height,
             &pix_fmt,
@@ -313,6 +340,10 @@ pub fn plan_encode(
             filters.push(filter);
         }
 
+        // Los FFmpeg recientes conservan el rango completo si no se pide el cambio.
+        if source_full_range {
+            filters.push("scale=out_range=tv".to_string());
+        }
         filters.push(format!("format={pix_fmt}"));
     }
 
@@ -363,9 +394,12 @@ pub fn plan_encode(
         maxrate_kbps,
         bufsize_kbps,
         gop,
+        scene_cut: preset.kind == PresetKind::Archive,
         pix_fmt,
         filters,
         filter_complex,
+        source_filter: None,
+        source_full_range,
         pre_filter: None,
         blur,
         tonemap,
@@ -387,6 +421,33 @@ pub fn plan_encode(
         warnings,
         watermark: None,
     })
+}
+
+/// Geometría de estabilización para un plan ya resuelto.
+pub fn plan_stabilization_geometry(
+    info: &MediaInfo,
+    plan: &EncodePlan,
+    options: &PlanOptions,
+) -> StabilizationGeometry {
+    let horizontal = plan.width as f64 / info.display_width.max(1) as f64;
+    let vertical = plan.height as f64 / info.display_height.max(1) as f64;
+    let mut scale = if options.fill == FillMode::Fill {
+        horizontal.max(vertical)
+    } else {
+        horizontal.min(vertical)
+    };
+    // El zoom que oculta los bordes amplía un poco la imagen.
+    if options.quality == QualityMode::Ultra {
+        scale *= 1.25;
+    }
+    StabilizationGeometry::new(
+        info.display_width,
+        info.display_height,
+        info.video.fps,
+        scale,
+        Some((plan.fps, &plan.fps_arg)),
+    )
+    .with_full_range(plan.source_full_range)
 }
 
 fn hdr_supported(hdr: &HdrInfo) -> bool {
@@ -420,6 +481,7 @@ fn build_x265_hdr_params(hdr: &HdrInfo) -> Option<String> {
 }
 
 pub(crate) const TONEMAP_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+pub(crate) const LIMITED_RANGE_FILTER: &str = "scale=out_range=tv,format=yuv420p";
 const MIN_TRIM_SEC: f64 = 0.5;
 
 fn resolve_trim(
@@ -845,6 +907,7 @@ fn compute_bitrate(
 
 fn choose_encoder(
     codec: &str,
+    kind: PresetKind,
     options: &PlanOptions,
     catalog: &EncoderCatalog,
     warnings: &mut Vec<String>,
@@ -862,6 +925,14 @@ fn choose_encoder(
                 "{name} no codifica {codec}"
             )));
         }
+        return Ok((encoder.name.clone(), encoder.kind));
+    }
+
+    // Archivo promete tamaño, no velocidad: en automático manda el software.
+    if kind == PresetKind::Archive
+        && options.encoder_preference == EncoderPreference::Auto
+        && let Some(encoder) = catalog.software_for(codec)
+    {
         return Ok((encoder.name.clone(), encoder.kind));
     }
 

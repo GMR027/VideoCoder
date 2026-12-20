@@ -18,9 +18,9 @@ export const VIDEO_CODECS_BY_CONTAINER: Record<
   EditorExportContainer,
   EditorExportVideoCodec[]
 > = {
-  mp4: ["h264", "hevc"],
-  mkv: ["h264", "hevc", "vp9"],
-  webm: ["vp9"],
+  mp4: ["h264", "hevc", "av1"],
+  mkv: ["h264", "hevc", "av1", "vp9"],
+  webm: ["vp9", "av1"],
 };
 
 export const AUDIO_CODECS_BY_CONTAINER: Record<
@@ -38,6 +38,7 @@ export const VIDEO_CODEC_LABELS: Record<EditorExportVideoCodec, string> = {
   h264: "H.264",
   hevc: "H.265 (HEVC)",
   vp9: "VP9",
+  av1: "AV1",
 };
 
 export const AUDIO_CODEC_LABELS: Record<EditorExportAudioCodec, string> = {
@@ -45,6 +46,10 @@ export const AUDIO_CODEC_LABELS: Record<EditorExportAudioCodec, string> = {
   opus: "Opus",
   flac: "FLAC",
 };
+
+export function supportsTenBit(codec: EditorExportVideoCodec): boolean {
+  return codec === "hevc" || codec === "av1";
+}
 
 export function defaultVideoCodec(container: EditorExportContainer): EditorExportVideoCodec {
   return container === "webm" ? "vp9" : "h264";
@@ -78,7 +83,8 @@ export function normalizeOutputFormat(
     audioCodec === "flac" || typeof rawBitrate !== "number" || !Number.isFinite(rawBitrate)
       ? null
       : Math.max(32, Math.min(512, Math.round(rawBitrate)));
-  return { container, videoCodec, audioCodec, audioBitrateKbps };
+  const tenBit = supportsTenBit(videoCodec) && value?.tenBit === true;
+  return { container, videoCodec, audioCodec, audioBitrateKbps, tenBit };
 }
 
 export function outputExtension(format: EditorOutputFormat): string {
@@ -99,5 +105,6 @@ export function outputFormatDetails(format: EditorOutputFormat): string {
       : `${AUDIO_CODEC_LABELS[format.audioCodec]}${
           format.audioBitrateKbps ? ` ${format.audioBitrateKbps} kbps` : ""
         }`;
-  return `${format.container.toUpperCase()} · ${VIDEO_CODEC_LABELS[format.videoCodec]} · ${audio}`;
+  const depth = format.tenBit ? " 10 bits" : "";
+  return `${format.container.toUpperCase()} · ${VIDEO_CODEC_LABELS[format.videoCodec]}${depth} · ${audio}`;
 }

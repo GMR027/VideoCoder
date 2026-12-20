@@ -928,6 +928,10 @@ input:focus-visible,
   line-height: 1.38;
 }
 
+.archive-codec {
+  margin-top: 12px;
+}
+
 .archive-note {
   display: flex;
   align-items: flex-start;
@@ -3116,4 +3120,10 @@ input:focus-visible,
 .modal {
   max-height: calc(100vh - 48px);
   overflow-y: auto;
+}
+
+.queue-dest:disabled,
+.segmented button:disabled {
+  cursor: default;
+  opacity: 0.45;
 }

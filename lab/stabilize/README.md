@@ -18,9 +18,31 @@ Comprobación rápida del FFmpeg que usa la app:
 ffmpeg -hide_banner -h filter=vidstabdetect | head -30
 ```
 
-> `vidstabdetect` guarda un `.trf` binario `TRF1` por defecto. La app no usa
-> `fileformat=ascii` porque FFmpeg 6.x de Ubuntu no incluye esa opción; el
-> analizador de VC lee tanto `TRF1` como ASCII.
+> Según la versión, `vidstabdetect` guarda el `.trf` en ASCII (FFmpeg 6.x de
+> Ubuntu) o en binario `TRF1`. VC lee y reescala ambos.
+
+## Resolución y frame rate de trabajo
+
+Analizar y transformar a 4K para exportar a 1080p no mejora el resultado, así
+que la app reduce antes la fuente:
+
+- **Análisis**: lado corto de 1080 px como máximo y a los fps de salida. Se
+  decodifica y reduce en la GPU (VA-API) y, si falla, en la CPU.
+- **Transformación**: al tamaño que necesita la salida. Si es mayor que el
+  análisis, los movimientos del `.trf` se multiplican por la proporción.
+- **Cámara lenta en el Editor**: se conservan los fps que pide la velocidad
+  mínima del clip.
+
+Medido con un clip 4K30 de 3 s a 1080p (12 hilos, RX 6600), codificación
+incluida: de 38.0 s a 8.1 s. Vibración residual sumada de 4 clips: 2.68 px antes
+y 2.71 px ahora. Analizar a 540p sí la empeora.
+
+Para repetirlo con tus clips:
+
+```bash
+cargo build -p vc-cli
+STAB=1 DUR=3 AV1_CRF="" HEVC_CRF="" lab/bench.sh ~/Vídeos/clip.mp4@5
+```
 
 ## Clip sintético tembloroso
 

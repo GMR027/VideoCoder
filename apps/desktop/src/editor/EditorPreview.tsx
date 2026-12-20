@@ -53,6 +53,7 @@ import {
 } from "./project";
 import { formatTimecode } from "../lib/format";
 import { registerCustomFont } from "../lib/customFonts";
+import { applyLutToPixels, loadLut, loadedLut, type CubeLut } from "./lut";
 import {
   AUTO_PREVIEW_HEIGHT,
   PREVIEW_RESOLUTIONS,
@@ -930,6 +931,35 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     }, []);
     const drawRef = useRef(draw);
     drawRef.current = draw;
+
+    // Las LUT se leen en segundo plano; al llegar, se repinta el fotograma.
+    const lutPaths = [
+      ...new Set(
+        project.clips.flatMap((clip) =>
+          clip.lutPath && clip.lutIntensity > 0 ? [clip.lutPath] : [],
+        ),
+      ),
+    ].join("\n");
+    useEffect(() => {
+      let disposed = false;
+      for (const path of lutPaths.split("\n").filter(Boolean)) {
+        if (loadedLut(path)) {
+          continue;
+        }
+        loadLut(path)
+          .then(() => {
+            if (!disposed) {
+              drawRef.current(internalTimeRef.current);
+            }
+          })
+          .catch(() => {
+            // El panel Color muestra el motivo.
+          });
+      }
+      return () => {
+        disposed = true;
+      };
+    }, [lutPaths]);
 
     const syncVideos = useCallback(
       (
@@ -2466,7 +2496,7 @@ function previewColorActive(color: EditorColor | null | undefined): boolean {
 }
 
 /**
- * Aplica color en la vista previa sobre los píxeles del lienzo. WebKitGTK no
+ * Aplica color y LUT (en ese orden, como la exportación) en la vista previa sobre los píxeles del lienzo. WebKitGTK no
  * aplica de forma fiable `CanvasRenderingContext2D.filter`, así que usamos un
  * procesado equivalente al eq/colorbalance de FFmpeg para que los cambios se
  * vean siempre al mover los sliders.
@@ -2474,10 +2504,9 @@ function previewColorActive(color: EditorColor | null | undefined): boolean {
 function applyColorAdjustments(
   canvas: HTMLCanvasElement,
   color: EditorColor,
+  lut: CubeLut | null,
+  lutIntensity: number,
 ): void {
-  if (!previewColorActive(color)) {
-    return;
-  }
   const context = canvas.getContext("2d");
   if (!context) {
     return;
@@ -2514,7 +2543,8 @@ function applyColorAdjustments(
     );
   }
   const data = image.data;
-  for (let index = 0; index < data.length; index += 4) {
+  const colorLength = previewColorActive(color) ? data.length : 0;
+  for (let index = 0; index < colorLength; index += 4) {
     if (data[index + 3] === 0) {
       continue;
     }
@@ -2535,6 +2565,9 @@ function applyColorAdjustments(
     data[index] = r < 0 ? 0 : r > 255 ? 255 : r;
     data[index + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
     data[index + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+  }
+  if (lut) {
+    applyLutToPixels(data, lut, lutIntensity);
   }
   context.putImageData(image, 0, 0);
 }
@@ -2656,7 +2689,11 @@ function prepareClipSource(
       : 0;
   const chroma =
     clip.chromaKey && clip.chromaKey.enabled ? clip.chromaKey : null;
-  const colorActive = previewColorActive(clip.color);
+  const lutIntensity = Number.isFinite(clip.lutIntensity)
+    ? Math.max(0, Math.min(1, clip.lutIntensity / 100))
+    : 1;
+  const lut = lutIntensity > 0.001 ? loadedLut(clip.lutPath) : null;
+  const colorActive = previewColorActive(clip.color) || lut !== null;
   const geometryActive =
     cropActive || clip.flipH || clip.flipV || rotation !== 0;
   if (!geometryActive && !chroma && !colorActive) {
@@ -2718,7 +2755,7 @@ function prepareClipSource(
     applyChromaKey(canvas, chroma);
   }
   if (colorActive) {
-    applyColorAdjustments(canvas, clip.color);
+    applyColorAdjustments(canvas, clip.color, lut, lutIntensity);
   }
   return { source: canvas, width: canvasWidth, height: canvasHeight };
 }

@@ -34,6 +34,25 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
         "-y".into(),
     ];
 
+    let is_vaapi = plan.encoder.ends_with("_vaapi");
+    let vaapi_device = if is_vaapi {
+        Some(crate::hardware::vaapi_device().ok_or_else(|| {
+            Error::EncoderUnavailable("VA-API necesita /dev/dri/renderD*".to_string())
+        })?)
+    } else {
+        None
+    };
+    if let Some(device) = &vaapi_device {
+        // Sin `-hwaccel_output_format` FFmpeg descarga los fotogramas y, si la GPU
+        // no admite el códec de la fuente, decodifica por CPU.
+        args.extend([
+            "-hwaccel".into(),
+            "vaapi".into(),
+            "-hwaccel_device".into(),
+            device.clone(),
+        ]);
+    }
+
     if let Some(start_sec) = plan.trim_start_sec
         && start_sec > 0.0
     {
@@ -63,7 +82,6 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
         args.extend(["-t".into(), format!("{trim_sec:.3}")]);
     }
 
-    let is_vaapi = plan.encoder.ends_with("_vaapi");
     let pre_filter = plan
         .pre_filter
         .as_deref()
@@ -79,13 +97,18 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
             filter_parts.insert(0, pre_filter.to_string());
         }
     }
+    let source_filter = plan
+        .source_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|filter| !filter.is_empty());
+    if let Some(source_filter) = source_filter {
+        filter_parts.insert(0, source_filter.to_string());
+    }
     let mut filters = filter_parts.join(",");
     let watermark_present = plan.watermark.is_some();
 
-    if is_vaapi {
-        let device = crate::hardware::vaapi_device().ok_or_else(|| {
-            Error::EncoderUnavailable("VA-API necesita /dev/dri/renderD*".to_string())
-        })?;
+    if let Some(device) = vaapi_device {
         args.extend(["-vaapi_device".into(), device]);
         if plan.filter_complex.is_none() && !watermark_present {
             let hw_format = if plan.pix_fmt.contains("10") {
@@ -103,6 +126,9 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     let mut graph = plan.filter_complex.clone();
     if let (Some(graph_value), Some(pre_filter)) = (graph.as_mut(), pre_filter) {
         *graph_value = prepend_pre_filter_to_graph(graph_value, pre_filter, plan.tonemap);
+    }
+    if let (Some(graph_value), Some(source_filter)) = (graph.as_mut(), source_filter) {
+        *graph_value = prepend_pre_filter_to_graph(graph_value, source_filter, false);
     }
     let mut map_label = "[vout]".to_string();
     if let Some(watermark) = &plan.watermark {
@@ -195,10 +221,14 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
             push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
         }
         "libx265" => {
-            let mut params = format!(
-                "keyint={}:min-keyint={}:scenecut=0:open-gop=0",
-                plan.gop, plan.gop
-            );
+            let mut params = if plan.scene_cut {
+                format!("keyint={}:open-gop=0", plan.gop)
+            } else {
+                format!(
+                    "keyint={}:min-keyint={}:scenecut=0:open-gop=0",
+                    plan.gop, plan.gop
+                )
+            };
             if let Some(extra) = &plan.x265_params
                 && !extra.is_empty()
             {
@@ -221,6 +251,12 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
                 params,
             ]);
             push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
+        }
+        encoder if plan.codec == "av1" => {
+            push_av1_args(&mut args, encoder, plan.crf, plan.gop, &plan.pix_fmt);
+            if plan.encoder == "libsvtav1" {
+                push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
+            }
         }
         encoder if encoder.ends_with("_nvenc") => {
             let cq = (plan.crf as i16 + 3).clamp(0, 51);
@@ -347,6 +383,12 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
         }
     }
 
+    if plan.encoder == "hevc_vaapi"
+        && let Some(filter) = crate::hardware::hevc_vaapi_crop_filter(plan.width, plan.height)
+    {
+        args.extend(["-bsf:v".into(), filter]);
+    }
+
     if plan.codec == "hevc" {
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
@@ -394,6 +436,70 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     Ok(args)
 }
 
+/// Argumentos de calidad constante para AV1; solo `libsvtav1` está probado en
+/// equipos reales, el resto sigue la documentación de FFmpeg. `crf` usa la escala 0–63 de SVT-AV1
+/// y se traduce a la de cada encoder por hardware.
+pub(crate) fn push_av1_args(
+    args: &mut Vec<String>,
+    encoder: &str,
+    crf: u8,
+    gop: u32,
+    pix_fmt: &str,
+) {
+    let qindex = (crf as u32 * 4).min(255).to_string();
+    args.extend(["-c:v".into(), encoder.into(), "-g".into(), gop.to_string()]);
+    let options: Vec<String> = if encoder.ends_with("_nvenc") {
+        ["-preset", "p6", "-tune", "hq", "-rc", "vbr", "-b:v", "0", "-cq"]
+            .map(String::from)
+            .into_iter()
+            .chain([crf.to_string()])
+            .collect()
+    } else if encoder.ends_with("_qsv") {
+        let quality = (crf as u32 * 51 / 63).max(1);
+        vec![
+            "-preset".into(),
+            "veryslow".into(),
+            "-global_quality".into(),
+            quality.to_string(),
+        ]
+    } else if encoder.ends_with("_vaapi") {
+        vec![
+            "-rc_mode".into(),
+            "CQP".into(),
+            "-global_quality".into(),
+            qindex,
+        ]
+    } else if encoder.ends_with("_amf") {
+        vec![
+            "-quality".into(),
+            "quality".into(),
+            "-rc".into(),
+            "cqp".into(),
+            "-qp_i".into(),
+            qindex.clone(),
+            "-qp_p".into(),
+            qindex,
+        ]
+    } else {
+        vec![
+            "-preset".into(),
+            "8".into(),
+            "-crf".into(),
+            crf.to_string(),
+        ]
+    };
+    args.extend(options);
+    if !encoder.ends_with("_vaapi") {
+        let hardware = encoder != "libsvtav1";
+        let pix_fmt = if hardware && pix_fmt.contains("10") {
+            "p010le"
+        } else {
+            pix_fmt
+        };
+        args.extend(["-pix_fmt".into(), pix_fmt.into()]);
+    }
+}
+
 fn push_rate(args: &mut Vec<String>, maxrate: Option<u32>, bufsize: Option<u32>) {
     if let Some(maxrate) = maxrate {
         args.extend(["-maxrate".into(), format!("{maxrate}k")]);
@@ -435,9 +541,12 @@ mod tests {
             maxrate_kbps: None,
             bufsize_kbps: None,
             gop: 60,
+            scene_cut: false,
             pix_fmt: "yuv420p".into(),
             filters: vec![],
             filter_complex: None,
+            source_filter: None,
+            source_full_range: false,
             pre_filter: None,
             blur: false,
             tonemap: false,
@@ -562,6 +671,68 @@ mod tests {
             .map(|index| args[index + 1].clone())
             .unwrap();
         assert!(vf.starts_with("vidstabtransform="));
+    }
+
+    #[test]
+    fn av1_usa_calidad_constante_y_10_bits() {
+        let mut plan = plan();
+        plan.codec = "av1".into();
+        plan.encoder = "libsvtav1".into();
+        plan.crf = 35;
+        plan.pix_fmt = "yuv420p10le".into();
+        let args = build_ffmpeg_args(&plan).unwrap();
+        for pair in [
+            ["-c:v", "libsvtav1"],
+            ["-crf", "35"],
+            ["-preset", "8"],
+            ["-pix_fmt", "yuv420p10le"],
+        ] {
+            assert!(args.windows(2).any(|item| item == pair), "{pair:?}");
+        }
+        assert!(!args.iter().any(|arg| arg == "-profile:v" || arg == "-tag:v"));
+
+        plan.encoder = "av1_nvenc".into();
+        let args = build_ffmpeg_args(&plan).unwrap();
+        assert!(args.windows(2).any(|item| item == ["-cq", "35"]));
+        assert!(args.windows(2).any(|item| item == ["-pix_fmt", "p010le"]));
+    }
+
+    #[test]
+    fn source_filter_va_siempre_el_primero() {
+        let value = |args: &[String], flag: &str| {
+            let index = args.iter().position(|arg| arg == flag).unwrap();
+            args[index + 1].clone()
+        };
+        let mut plan = plan();
+        plan.tonemap = true;
+        plan.filters = vec!["TONEMAP".into(), "format=yuv420p".into()];
+        plan.pre_filter = Some("vidstabtransform=input='/tmp/c1.trf'".into());
+        plan.source_filter = Some("fps=30,scale=1920:1080".into());
+        let expected = "fps=30,scale=1920:1080,TONEMAP,vidstabtransform=input='/tmp/c1.trf'";
+        assert_eq!(
+            value(&build_ffmpeg_args(&plan).unwrap(), "-vf"),
+            format!("{expected},format=yuv420p")
+        );
+
+        let mut blur = plan.clone();
+        blur.filters.clear();
+        blur.filter_complex = Some("[0:v]TONEMAP,setsar=1,split=2[bg][fg];[bg][fg]overlay[vout]".into());
+        assert!(
+            value(&build_ffmpeg_args(&blur).unwrap(), "-filter_complex")
+                .starts_with(&format!("[0:v]{expected},setsar=1,split=2"))
+        );
+
+        plan.watermark = Some(WatermarkOverlay {
+            path: "/tmp/logo.png".into(),
+            width: 100,
+            margin: 10,
+            opacity: 0.8,
+            position: WatermarkPosition::TopRight,
+        });
+        assert!(
+            value(&build_ffmpeg_args(&plan).unwrap(), "-filter_complex")
+                .starts_with(&format!("[0:v]{expected},format=yuv420p[base]"))
+        );
     }
 
     #[test]

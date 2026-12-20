@@ -39,6 +39,7 @@ import {
   type LibraryKind,
 } from "./library";
 import { useLibrary } from "./useLibrary";
+import { fetchCustomFont, registerCustomFont } from "../lib/customFonts";
 import "./library.css";
 
 export interface LibraryViewHandle {
@@ -55,12 +56,18 @@ type Props = {
 
 type LibraryFilter = LibraryKind | "all";
 
+/** Nombre propio por archivo: dos grosores comparten familia. */
+const libraryFontFace = (path: string) =>
+  `vc-library-${path.replace(/["\\]/g, "_")}`;
+
 type LibraryMeta = {
   durationSec?: number;
   width?: number;
   height?: number;
   codec?: string;
   sampleRate?: number;
+  family?: string;
+  fontError?: boolean;
 };
 
 const FILTERS: Array<{ id: LibraryFilter; label: string }> = [
@@ -69,6 +76,7 @@ const FILTERS: Array<{ id: LibraryFilter; label: string }> = [
   { id: "image", label: "Imágenes" },
   { id: "audio", label: "Audio" },
   { id: "lut", label: "LUTs" },
+  { id: "font", label: "Fuentes" },
 ];
 
 export const LibraryView = forwardRef<LibraryViewHandle, Props>(
@@ -192,7 +200,7 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
         });
         if (paths.length === 0) {
           onToast(
-            "La carpeta no contiene videos, imágenes, audios ni LUTs compatibles.",
+            "La carpeta no contiene videos, imágenes, audios, LUTs ni fuentes compatibles.",
           );
           return;
         }
@@ -245,6 +253,22 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
                   codec: info.codec,
                   sampleRate: info.sampleRate,
                 },
+              }));
+            } else if (item.kind === "font") {
+              const info = await fetchCustomFont(item.path).catch(() => null);
+              const loaded =
+                info !== null &&
+                (await registerCustomFont(
+                  item.path,
+                  libraryFontFace(item.path),
+                  info.dataUrl,
+                ));
+              if (cancelled) {
+                return;
+              }
+              setMeta((current) => ({
+                ...current,
+                [item.path]: { family: info?.family, fontError: !loaded },
               }));
             } else if (item.kind === "video") {
               const [info, thumb] = await Promise.all([
@@ -341,6 +365,7 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
         image: 0,
         audio: 0,
         lut: 0,
+        font: 0,
       };
       for (const item of items) {
         base[item.kind] += 1;
@@ -370,6 +395,9 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
       }
       if (kind === "audio") {
         return <IconMusic size={22} />;
+      }
+      if (kind === "font") {
+        return <span className="library-font-icon">Aa</span>;
       }
       return <IconSpark size={22} />;
     };
@@ -402,6 +430,11 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
       if (item.kind === "image") {
         return isSvgLibraryItem(item) ? "Imagen vectorial (SVG)" : "Imagen";
       }
+      if (item.kind === "font") {
+        return info?.fontError
+          ? "No se pudo leer la fuente"
+          : (info?.family ?? "Fuente de texto");
+      }
       return "LUT 3D (.cube)";
     };
 
@@ -410,6 +443,8 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
       const isAudio = item.kind === "audio";
       const isImage = item.kind === "image";
       const isLut = item.kind === "lut";
+      const isFont = item.kind === "font";
+      const fontReady = isFont && meta[item.path]?.fontError === false;
       const svg = isSvgLibraryItem(item);
       const previewThumb = isImage
         ? convertFileSrc(item.path)
@@ -429,6 +464,14 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
                 loading="lazy"
                 draggable={false}
               />
+            ) : fontReady ? (
+              <span
+                className="library-font-sample"
+                style={{ fontFamily: `"${libraryFontFace(item.path)}"` }}
+              >
+                Aa
+                <small>Hola, ¿qué tal? 123</small>
+              </span>
             ) : (
               <span className="library-kind-icon">{kindIcon(item.kind)}</span>
             )}
@@ -446,7 +489,7 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
             </div>
           </div>
           <div className="library-card-actions">
-            {!isLut && !svg && (
+            {!isLut && !isFont && !svg && (
               <button
                 type="button"
                 className="secondary-button compact"
@@ -469,6 +512,11 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
             {isLut && (
               <span className="library-action-hint">
                 Aplícala en Editor → Color
+              </span>
+            )}
+            {isFont && (
+              <span className="library-action-hint">
+                Úsala en Editor → Título
               </span>
             )}
             {svg && (
@@ -512,8 +560,8 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
             <span className="library-eyebrow">Recursos permanentes</span>
             <h1>Biblioteca</h1>
             <p>
-              Videos, imágenes, audio y LUTs guardados en VC para reutilizarlos
-              en cualquier proyecto del Editor o de Estudio.
+              Videos, imágenes, audio, LUTs y fuentes guardados en VC para
+              reutilizarlos en cualquier proyecto del Editor o de Estudio.
             </p>
             <div className="library-path-row">
               <IconFolder size={14} />
@@ -614,8 +662,8 @@ export const LibraryView = forwardRef<LibraryViewHandle, Props>(
               </div>
               <strong>Tu biblioteca permanente está vacía</strong>
               <span>
-                Importa videos, imágenes, audio o LUTs (.cube) o arrástralos
-                aquí. Se copiarán a la carpeta de VC y podrás usarlos en
+                Importa videos, imágenes, audio, LUTs (.cube) o fuentes (.ttf,
+                .otf), o arrástralos aquí. Se copiarán a la carpeta de VC y podrás usarlos en
                 cualquier proyecto.
               </span>
               <div className="library-empty-actions">
