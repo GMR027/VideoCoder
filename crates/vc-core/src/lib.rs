@@ -14,6 +14,7 @@ pub mod progress;
 pub mod reframe;
 pub mod stabilize;
 pub mod studio;
+pub mod tracking;
 pub mod util;
 pub mod vmaf;
 pub mod voice_leveler;

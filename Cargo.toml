@@ -5,3 +5,10 @@ members = ["crates/vc-core", "crates/vc-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+# El seguimiento recorre píxeles en Rust: sin optimizar es inservible.
+[profile.dev.package.vc-core]
+opt-level = 2
+
+[profile.test.package.vc-core]
+opt-level = 2

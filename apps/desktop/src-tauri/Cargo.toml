@@ -24,6 +24,10 @@ base64 = "0.22"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# El seguimiento recorre píxeles en Rust: sin optimizar es inservible.
+[profile.dev.package.vc-core]
+opt-level = 2
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1

@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
+use vc_core::tracking::{TrackMode, TrackRequest, track_video};
 use vc_core::util::{format_bytes, format_duration};
 use vc_core::{
     StabilizationPreset, StabilizationSettings, build_vidstab_detect_args,
@@ -33,6 +34,23 @@ enum Commands {
     /// Analiza un video con ffprobe.
     Probe {
         input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sigue una zona rectangular y muestra su recorrido.
+    Track {
+        input: PathBuf,
+        /// Zona inicial en fracciones del cuadro: x,y,ancho,alto.
+        #[arg(long, value_delimiter = ',', required = true)]
+        zone: Vec<f64>,
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// Si es menor que --from, sigue hacia atrás.
+        #[arg(long)]
+        to: f64,
+        /// Sigue un plano con perspectiva en vez de un objeto.
+        #[arg(long)]
+        surface: bool,
         #[arg(long)]
         json: bool,
     },
@@ -224,6 +242,14 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Probe { input, json } => cmd_probe(input, json),
+        Commands::Track {
+            input,
+            zone,
+            from,
+            to,
+            surface,
+            json,
+        } => cmd_track(input, &zone, from, to, surface, json),
         Commands::Encoders { json } => cmd_encoders(json),
         Commands::Presets { json } => cmd_presets(json),
         Commands::Plan {
@@ -331,6 +357,50 @@ fn print_media(info: &MediaInfo) {
         ),
         None => println!("Audio:       sin audio"),
     }
+}
+
+fn cmd_track(
+    input: PathBuf,
+    zone: &[f64],
+    from_sec: f64,
+    to_sec: f64,
+    surface: bool,
+    json: bool,
+) -> Result<()> {
+    let &[x, y, w, h] = zone else {
+        bail!("--zone necesita cuatro valores: x,y,ancho,alto");
+    };
+    let request = TrackRequest {
+        path: input.to_string_lossy().to_string(),
+        outline: vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+        quad: [x, y, x + w, y, x + w, y + h, x, y + h],
+        mode: if surface {
+            TrackMode::Surface
+        } else {
+            TrackMode::Object
+        },
+        from_sec,
+        to_sec,
+    };
+    let started = Instant::now();
+    let outcome = track_video(&request, &|| false, &mut |_, _| {})?;
+    if json {
+        println!("{}", serde_json::to_string(&outcome)?);
+        return Ok(());
+    }
+    for sample in &outcome.samples {
+        let quad = sample.quad.map(|value| format!("{value:.4}")).join(" ");
+        println!("{:8.3}s  {:.2}  {quad}", sample.time_sec, sample.confidence);
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    println!(
+        "{:?} en {:.3}s · {} fotogramas en {elapsed:.1}s ({:.0} fps)",
+        outcome.stop,
+        outcome.stop_sec,
+        outcome.samples.len(),
+        outcome.samples.len() as f64 / elapsed.max(0.001)
+    );
+    Ok(())
 }
 
 fn cmd_encoders(json: bool) -> Result<()> {
