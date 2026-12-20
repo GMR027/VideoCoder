@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use vc_core::tracking::{LayerSource, render_clip_layers};
+use vc_core::tracking::{AnchoredGraphicLayer, LayerSource, render_clip_layers};
 use vc_core::{
     EditorExportQuality, EditorProject, TrackingLayers, build_editor_args_with_tracking,
 };
@@ -103,6 +103,16 @@ impl Setup {
 
     /// Exporta con los cambios dados en el clip y devuelve los fotogramas RGB.
     fn export(&self, clip_patch: serde_json::Value, tracker: serde_json::Value) -> Vec<Vec<u8>> {
+        self.export_with(clip_patch, tracker, serde_json::json!([]), HashMap::new())
+    }
+
+    fn export_with(
+        &self,
+        clip_patch: serde_json::Value,
+        tracker: serde_json::Value,
+        graphics: serde_json::Value,
+        graphic_layers: HashMap<String, AnchoredGraphicLayer>,
+    ) -> Vec<Vec<u8>> {
         let mut clip = serde_json::json!({
             "id": "c", "assetId": "a", "trackId": "V1", "startSec": 0.0,
             "trimStartSec": 0.0, "trimEndSec": 1.9, "fit": "fit",
@@ -118,6 +128,7 @@ impl Setup {
                 { "id": "V1", "name": "V1" }, { "id": "V2", "name": "V2" }
             ],
             "clips": [clip],
+            "graphics": graphics,
             "assets": [
                 { "id": "a", "kind": "video", "path": self.video, "width": W, "height": H,
                   "durationSec": 2.0 },
@@ -153,7 +164,7 @@ impl Setup {
             &HashMap::new(),
             &TrackingLayers {
                 clips: HashMap::from([("c".to_string(), layers)]),
-                ..Default::default()
+                graphics: graphic_layers,
             },
             &output,
         )
@@ -235,6 +246,12 @@ fn assert_covered(name: &str, patch: serde_json::Value, scale: f64) {
             continue;
         }
         let covered = count(frame, red) as f64;
+        if std::env::var("VC_DEBUG").is_ok() {
+            println!(
+                "{name} {index}: blanco {} rojo {covered}",
+                count(frame, white)
+            );
+        }
         assert!(
             (covered - expected).abs() < expected * 0.2,
             "{name}: zona de {covered} px en {index}, se esperaban {expected}"
@@ -337,6 +354,71 @@ fn covers_a_phone_video_with_rotation_metadata() {
     for (index, frame) in frames.iter().enumerate() {
         assert!(count(frame, white) <= 6, "asoma en {index}");
         assert!(count(frame, red) > 1500, "sin zona en {index}");
+    }
+}
+
+/// Un gráfico con el recorrido del cuadrado debe taparlo siempre.
+#[test]
+fn anchored_graphic_follows_its_path() {
+    let Some(setup) = Setup::new("anchor") else {
+        return;
+    };
+    let fps = 30000.0 / 1001.0;
+    let path: Vec<[f64; 5]> = (0..FRAMES)
+        .map(|frame| {
+            let (x, y) = position(frame);
+            let center = |at: usize, side: usize| (at as f64 + SIDE as f64 / 2.0) / side as f64;
+            [frame as f64 / fps, center(x, W), center(y, H), 1.0, 0.0]
+        })
+        .collect();
+    let (w, h) = (SIDE as f64 * 1.2 / W as f64, SIDE as f64 * 1.2 / H as f64);
+    let graphic: vc_core::EditorGraphic = serde_json::from_value(serde_json::json!({
+        "id": "g", "kind": "shape", "shape": "rect", "color": "#ff0000",
+        "startSec": 0.0, "endSec": 1.9, "x": path[0][1] - w / 2.0, "y": path[0][2] - h / 2.0,
+        "width": w, "height": h, "anchorPath": path,
+    }))
+    .unwrap();
+    let svg = setup.directory.join("g.svg");
+    std::fs::write(
+        &svg,
+        vc_core::graphic_svg(&graphic, W as u32, H as u32)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let canvas: vc_core::editor::EditorCanvas =
+        serde_json::from_value(serde_json::json!({ "width": W, "height": H, "fps": 29.97 }))
+            .unwrap();
+    let layer = vc_core::tracking::render_anchored_graphic(
+        &setup.ffmpeg,
+        &graphic,
+        &svg,
+        &canvas,
+        1.9,
+        setup.directory.join("g.mkv"),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap()
+    .unwrap();
+    let mut hidden = setup.tracker(solid());
+    hidden["enabled"] = false.into();
+    let frames = setup.export_with(
+        serde_json::json!({}),
+        hidden,
+        serde_json::json!([serde_json::to_value(&path)
+            .map(|path| serde_json::json!({
+                "id": "g", "kind": "shape", "shape": "rect", "color": "#ff0000",
+                "startSec": 0.0, "endSec": 1.9, "x": 0.0, "y": 0.0, "width": w, "height": h,
+                "anchorPath": path,
+            }))
+            .unwrap()]),
+        HashMap::from([("g".to_string(), layer)]),
+    );
+    assert!(frames.len() > 50);
+    for (index, frame) in frames.iter().enumerate() {
+        assert!(count(frame, white) <= 6, "asoma en {index}");
+        assert!(count(frame, red) > 1500, "sin gráfico en {index}");
     }
 }
 

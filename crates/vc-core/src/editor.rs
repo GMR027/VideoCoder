@@ -2522,33 +2522,30 @@ fn build_video_graph(
             source_prefix.push(',');
         }
         let mut chain = if !speed_points.is_empty() {
-            let remap_label = format!("vremap{index}");
+            // Una sola expresión por tramos: cortar y unir cada tramo con su
+            // propio `fps` redondeaba cada uno y el video se desfasaba.
             let step_source = source_span / SPEED_RAMP_STEPS as f64;
-            let split_outputs = (0..SPEED_RAMP_STEPS)
-                .map(|step| format!("[vs{step}]"))
-                .collect::<String>();
-            graph.push_str(&format!(
-                ";{source_prefix}split={SPEED_RAMP_STEPS}{split_outputs}"
-            ));
-            let mut concat_inputs = String::new();
+            let mut expression = String::new();
+            let mut elapsed = 0.0;
             for step in 0..SPEED_RAMP_STEPS {
                 let progress = (step as f64 + 0.5) / SPEED_RAMP_STEPS as f64;
                 let segment_speed = speed_on_curve(&speed_points, speed, progress);
                 let start = step as f64 * step_source;
-                let end = if step + 1 == SPEED_RAMP_STEPS {
-                    source_span
+                let piece = format!("{elapsed:.6}+(T-{start:.6})/{segment_speed:.6}");
+                if step + 1 == SPEED_RAMP_STEPS {
+                    expression.push_str(&piece);
                 } else {
-                    (step + 1) as f64 * step_source
-                };
-                graph.push_str(&format!(
-                    ";[vs{step}]trim=start={start:.4}:end={end:.4},setpts=(PTS-STARTPTS)/{segment_speed:.4},fps={fps_arg}[vr{step}]"
-                ));
-                concat_inputs.push_str(&format!("[vr{step}]"));
+                    expression.push_str(&format!(
+                        "if(lt(T\\,{:.6})\\,{piece}\\,",
+                        start + step_source
+                    ));
+                }
+                elapsed += step_source / segment_speed;
             }
-            graph.push_str(&format!(
-                ";{concat_inputs}concat=n={SPEED_RAMP_STEPS}:v=1:a=0[{remap_label}]"
-            ));
-            format!("[{remap_label}]setpts=PTS-STARTPTS")
+            expression.push_str(&")".repeat(SPEED_RAMP_STEPS - 1));
+            format!(
+                "{source_prefix}trim=end={source_span:.4},setpts='({expression})/TB',fps={fps_arg}:eof_action=pass,setpts=PTS-STARTPTS"
+            )
         } else if (speed - 1.0).abs() >= 0.0005 {
             format!("{source_prefix}setpts=(PTS-STARTPTS)/{speed:.4}")
         } else {
@@ -2607,8 +2604,9 @@ fn build_video_graph(
                         EditorFit::Blur => {}
                     }
                 }
+                // Un `format` tras el escalado animado congelaría su tamaño.
                 chain.push_str(&format!(
-                    ",format=rgba,scale=w='iw*({width_scale})':h='ih*({height_scale})':eval=frame,format=rgba{mask_filter},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity_local})*{:.5}'{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                    ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity_local})*{:.5}',scale=w='iw*({width_scale})':h='ih*({height_scale})':eval=frame{mask_filter}{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
                     entry.track_opacity, clip.start_sec
                 ));
                 graph.push_str(&format!(";{chain}"));
@@ -2618,8 +2616,9 @@ fn build_video_graph(
                     ";[{last_label}][{layer_label}]overlay={animated_x}:{animated_y}:eof_action=pass:shortest=0[{overlay_label}]"
                 ));
             } else {
+                // Un `format` tras el escalado animado congelaría su tamaño.
                 chain.push_str(&format!(
-                    ",format=rgba,scale=w={width}*({width_scale}):h={height}*({height_scale}):force_original_aspect_ratio=decrease:eval=frame,format=rgba{mask_filter},geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity_local})*{:.5}'{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                    ",format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({opacity_local})*{:.5}',scale=w={width}*({width_scale}):h={height}*({height_scale}):force_original_aspect_ratio=decrease:eval=frame{mask_filter}{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
                     entry.track_opacity, clip.start_sec
                 ));
                 graph.push_str(&format!(";{chain}"));
@@ -2718,7 +2717,7 @@ fn build_video_graph(
             ));
         }
         chain.push_str(&format!(
-            ",colorchannelmixer=aa={opacity:.3},setpts=PTS+{:.3}/TB[{background_label}]",
+            ",colorchannelmixer=aa={opacity:.3},setpts=PTS+{:.4}/TB[{background_label}]",
             prepared.layer_start
         ));
         graph.push_str(&format!(";{chain}"));
@@ -4690,10 +4689,36 @@ mod tests {
             .position(|arg| arg == "-filter_complex")
             .map(|index| args[index + 1].clone())
             .unwrap();
-        assert!(graph.contains("split=24[vs0]"));
-        assert!(graph.contains("concat=n=24:v=1:a=0[vremap0]"));
+        assert!(graph.contains("setpts='(if(lt(T\\,"), "graph={graph}");
+        assert!(!graph.contains("concat=n=24:v=1"));
         assert!(graph.contains("asplit=24[asa0_0]"));
         assert!(graph.contains("concat=n=24:v=0:a=1[aremappeda0]"));
+    }
+
+    #[test]
+    fn anchored_title_writes_one_event_per_frame() {
+        let mut project = project();
+        let path: Vec<AnchorFrame> = (0..10)
+            .map(|frame| [1.0 + frame as f64 / 10.0, 0.5, 0.25, 2.0, 30.0])
+            .collect();
+        project.titles = vec![
+            serde_json::from_value(serde_json::json!({
+                "startSec": 1.0, "endSec": 1.95, "text": "Hola", "x": 0.0, "y": 0.0,
+                "fontSize": 50.0, "color": "#ffffff", "background": "#000000",
+                "fadeInSec": 0.2, "fadeOutSec": 0.0,
+            }))
+            .unwrap(),
+        ];
+        project.titles[0].anchor_path = path;
+        let script = editor_titles_script(&project);
+        let events: Vec<&str> = script.lines().filter(|line| line.starts_with("Dialogue")).collect();
+        assert_eq!(events.len(), 10, "{script}");
+        assert!(events[0].starts_with("Dialogue: 0,0:00:01.00,0:00:01.05,"));
+        assert!(events[9].contains(",0:00:01.85,0:00:01.95,"));
+        // Posición, tamaño doble, giro y un fundido medido desde el título.
+        assert!(events[3].contains("\\pos(960.00,270.00)\\fs100.00"), "{}", events[3]);
+        assert!(events[3].contains("\\frz-30.000"));
+        assert!(events[3].contains("\\fade(255,0,255,-250,-50,700,700)"), "{}", events[3]);
     }
 
     #[test]

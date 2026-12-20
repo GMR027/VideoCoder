@@ -16,6 +16,8 @@ const MASK_LONG_SIDE: f64 = 1920.0;
 const CONTENT_LONG_SIDE: f64 = 3840.0;
 /// Hilos para deformar; FFmpeg necesita el resto.
 const THREADS: usize = 4;
+/// Fracción de fotograma que la capa va por delante del video.
+const LEAD: f64 = 0.25;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LayerEffect {
@@ -39,7 +41,7 @@ pub struct TrackerLayer {
     pub width: u32,
     pub height: u32,
     /// Segundos que hay que retrasar el clip para que cada fotograma suyo caiga
-    /// a mitad del fotograma de la capa que le toca.
+    /// justo después del de la capa que le toca.
     pub shift_sec: f64,
 }
 
@@ -77,9 +79,9 @@ pub fn layers_graph(
     let Some(first) = layers.first() else {
         return graph;
     };
-    // `overlay` usa la última capa que ya empezó. Comparar a mitad de fotograma
-    // equivale a elegir la más cercana y tolera tiempos redondeados, recortes
-    // entre fotogramas y fps variables. Al final se restauran los tiempos.
+    // Cada fotograma del clip queda un cuarto de fotograma después del de su
+    // capa: `overlay` acierta tanto si toma el anterior como el más cercano, y
+    // sobra margen para los milisegundos de Matroska. Al final se restauran.
     let shift = format!("round({:.6}/TB)", first.shift_sec);
     graph.push_str(&format!("{input}setpts=PTS+{shift}"));
     if let Some(filter) = before {
@@ -154,7 +156,7 @@ pub fn render_clip_layers(
     // el recorte con milisegundos, así que se parte de ese mismo valor.
     let seek = (clip.trim_start_sec.max(0.0) * 1000.0).round() / 1000.0;
     let first = (seek * fps).floor();
-    let shift_sec = seek - first / fps + 0.5 / fps;
+    let shift_sec = seek - first / fps + LEAD / fps;
     let times: Vec<f64> = (0..frames).map(|n| (first + n as f64) / fps).collect();
     let mut layers = Vec::new();
     for (index, tracker) in trackers.iter().enumerate() {
@@ -253,8 +255,8 @@ pub fn render_clip_layers(
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnchoredGraphicLayer {
     pub path: PathBuf,
-    /// Instante de la timeline del primer fotograma, medio fotograma antes de
-    /// tiempo para que el redondeo nunca muestre el anterior.
+    /// Instante de la timeline del primer fotograma, un cuarto de fotograma
+    /// antes: así gana tanto si FFmpeg toma el anterior como el más cercano.
     pub start_sec: f64,
 }
 
@@ -297,7 +299,12 @@ pub fn render_anchored_graphic(
         command.args(["-stream_loop", "-1"]);
     } else if extension == "svg" {
         // Un vector se dibuja ya al tamaño final, sin perder nitidez.
-        command.args(["-width", &size[0].to_string(), "-height", &size[1].to_string()]);
+        command.args([
+            "-width",
+            &size[0].to_string(),
+            "-height",
+            &size[1].to_string(),
+        ]);
     }
     command.arg("-i").arg(raster).args(["-an", "-map", "0:v:0"]);
     let mut filter = format!(
@@ -310,7 +317,9 @@ pub fn render_anchored_graphic(
         command.args(["-frames:v", "1"]);
     }
     let child = command
-        .args(["-vf", &filter, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args([
+            "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -371,7 +380,7 @@ pub fn render_anchored_graphic(
     sink.finish()?;
     Ok(Some(AnchoredGraphicLayer {
         path,
-        start_sec: (first - 0.5) / fps,
+        start_sec: (first - LEAD) / fps,
     }))
 }
 
