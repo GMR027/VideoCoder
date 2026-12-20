@@ -21,6 +21,8 @@ import { InspectorSection, useInspectorPanelLayout } from "./InspectorSection";
 import { InspectorTabs } from "./InspectorTabs";
 import {
   clampSpeed,
+  clipLocalTime,
+  isClipActive,
   clipDuration,
   clipEnd,
   clipSourceSpan,
@@ -55,6 +57,9 @@ import {
   IconWarning,
 } from "../components/Icons";
 
+import { TrackingPanel } from "./TrackingPanel";
+import type { TrackingPanelControls } from "./useTracking";
+
 type Props = {
   project: EditorProject;
   clip: EditorClip | null;
@@ -83,6 +88,7 @@ type Props = {
   onSavePathToLibrary?: (path: string) => Promise<string | null>;
   catalog: EncoderCatalog | null;
   advanced: boolean;
+  tracking: TrackingPanelControls;
 };
 
 type InspectorTab =
@@ -91,6 +97,7 @@ type InspectorTab =
   | "clip"
   | "audio"
   | "fx"
+  | "tracking"
   | "color";
 
 const CLIP_SECTION_DEFAULTS = [
@@ -136,6 +143,7 @@ export function EditorInspector({
   onSavePathToLibrary,
   catalog,
   advanced,
+  tracking,
 }: Props) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("project");
   const [freezeDurationSec, setFreezeDurationSec] = useState(2);
@@ -173,6 +181,20 @@ export function EditorInspector({
       setActiveTab("clip");
     }
   }, [activeTab, advanced]);
+
+  const canTrack = Boolean(clip) && asset?.kind === "video";
+  const { openRequested, onOpened, onPanelOpen } = tracking;
+  useEffect(() => {
+    if (openRequested) {
+      onOpened();
+      setActiveTab("tracking");
+    }
+  }, [onOpened, openRequested]);
+  const trackingOpen = canTrack && activeTab === "tracking";
+  useEffect(() => {
+    onPanelOpen(trackingOpen);
+    return () => onPanelOpen(false);
+  }, [onPanelOpen, trackingOpen]);
 
   if (!clip) {
     return (
@@ -430,6 +452,16 @@ export function EditorInspector({
     (Boolean(clip.lutPath) && clip.lutIntensity > 0);
   const tabs = [
     { id: "clip", label: "Clip", title: "Pista, tiempo, encuadre y fundidos" },
+    ...(canTrack
+      ? [
+          {
+            id: "tracking",
+            label: "Seguimiento",
+            badge: clip.trackers.length > 0,
+            title: "Zonas que siguen a un objeto o superficie del video",
+          },
+        ]
+      : []),
     ...(hasClipAudio
       ? [
           {
@@ -1546,6 +1578,15 @@ export function EditorInspector({
               </>
               )}
             </>
+          )}
+
+          {effectiveTab === "tracking" && (
+            <TrackingPanel
+              clip={clip}
+              sourceTime={clipLocalTime(clip, currentTime)}
+              playheadInside={isClipActive(clip, currentTime)}
+              controls={tracking}
+            />
           )}
 
           {effectiveTab === "audio" && hasClipAudio && asset && (

@@ -227,6 +227,87 @@ export interface AutoColorSuggestion {
   sharpness: number;
 }
 
+export type TrackerMode = "object" | "surface";
+export type TrackerShapeKind = "rect" | "ellipse" | "polygon" | "path";
+
+/** Los tiradores son desplazamientos y solo cuentan en trazos curvos. */
+export interface TrackerPoint {
+  x: number;
+  y: number;
+  inX: number;
+  inY: number;
+  outX: number;
+  outY: number;
+}
+
+export interface TrackerShape {
+  kind: TrackerShapeKind;
+  /** En rectángulos y elipses, las 4 esquinas de la caja. */
+  points: TrackerPoint[];
+}
+
+/** Esquinas sup. izq., sup. der., inf. der. e inf. izq.: x, y seguidos. */
+export type TrackerQuad = number[];
+
+export interface TrackerSample {
+  timeSec: number;
+  quad: TrackerQuad;
+  confidence: number;
+  manual: boolean;
+}
+
+export type TrackerContentKind =
+  | "none"
+  | "blur"
+  | "pixelate"
+  | "solid"
+  | "image"
+  | "video";
+
+export interface TrackerContent {
+  kind: TrackerContentKind;
+  invert: boolean;
+  strength: number;
+  color: string;
+  assetId: string | null;
+  fit: "stretch" | "cover" | "contain";
+  contentStartSec: number;
+  onEnd: "loop" | "freeze" | "hide";
+}
+
+/**
+ * Zona que sigue al video. Coordenadas 0–1 del fotograma original y tiempos
+ * absolutos del archivo, para que recortes, velocidad y encuadre no la afecten.
+ */
+export interface EditorTracker {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mode: TrackerMode;
+  shape: TrackerShape;
+  refQuad: TrackerQuad;
+  startSec: number;
+  endSec: number;
+  samples: TrackerSample[];
+  content: TrackerContent;
+  feather: number;
+  opacity: number;
+  expand: number;
+}
+
+export type TrackStop =
+  | "completed"
+  | "lost"
+  | "outOfFrame"
+  | "lowTexture"
+  | "cancelled";
+
+export interface TrackOutcome {
+  samples: TrackerSample[];
+  stop: TrackStop;
+  stopSec: number;
+}
+
 export interface EditorClip {
   id: string;
   assetId: string;
@@ -257,6 +338,7 @@ export interface EditorClip {
   lutPath: string | null;
   lutIntensity: number;
   stabilization: StabilizationSettings;
+  trackers: EditorTracker[];
 }
 
 export interface EditorVideoTrack {

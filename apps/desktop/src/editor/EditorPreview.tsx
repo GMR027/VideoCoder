@@ -53,6 +53,9 @@ import {
 } from "./project";
 import { formatTimecode } from "../lib/format";
 import { registerCustomFont } from "../lib/customFonts";
+import { multiply, sourceToCanvas } from "./tracking";
+import { TrackingOverlay } from "./TrackingOverlay";
+import type { TrackingStage } from "./useTracking";
 import { applyLutToPixels, loadLut, loadedLut, type CubeLut } from "./lut";
 import {
   AUTO_PREVIEW_HEIGHT,
@@ -114,6 +117,9 @@ type Props = {
     graphicId: string,
     patch: { x?: number; y?: number },
   ) => void;
+  tracking: TrackingStage;
+  trackingAvailable: boolean;
+  onOpenTracking: () => void;
 };
 
 type ResizeHandle = "tl" | "tr" | "bl" | "br";
@@ -182,6 +188,9 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       onSelectGraphic,
       onGraphicSnapshot,
       onGraphicChange,
+      tracking,
+      trackingAvailable,
+      onOpenTracking,
     },
     ref,
   ) {
@@ -1740,6 +1749,17 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             <button
               type="button"
               className={`editor-canvas-chip ${
+                tracking.visible ? "is-active" : ""
+              }`}
+              onClick={onOpenTracking}
+              disabled={!trackingAvailable}
+              title="Dibujar una zona que siga a un objeto del video"
+            >
+              Seguimiento
+            </button>
+            <button
+              type="button"
+              className={`editor-canvas-chip ${
                 guidesVisible ? "is-active" : ""
               }`}
               onClick={() => setGuidesVisible((value) => !value)}
@@ -1812,6 +1832,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               selectedClipTransform &&
               !selectedBase &&
               !selectedLocked &&
+              !tracking.visible &&
               isClipActive(selectedClip, currentTime) && (
                 <div
                   className="editor-pip-box"
@@ -2014,6 +2035,36 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 </div>
               );
             })}
+
+            {tracking.visible &&
+              !selectedLocked &&
+              selectedClip &&
+              selectedAsset &&
+              selectedClipTransform && (
+                <TrackingOverlay
+                  width={stage.width}
+                  height={stage.height}
+                  toStage={multiply(
+                    [stage.width, 0, 0, 0, stage.height, 0, 0, 0, 1],
+                    sourceToCanvas(
+                      selectedClip,
+                      selectedAsset,
+                      project.canvas,
+                      selectedClipTransform,
+                      selectedBase,
+                    ),
+                  )}
+                  timeSec={tracking.sourceTime}
+                  tracker={tracking.tracker}
+                  drawing={tracking.drawing}
+                  editMode={tracking.editMode}
+                  busy={tracking.busy}
+                  onDraw={tracking.onDraw}
+                  onCancelDraw={tracking.onCancelDraw}
+                  onSnapshot={tracking.onSnapshot}
+                  onChange={tracking.onChange}
+                />
+              )}
 
             {!hasClips && (
               <div className="editor-stage-empty">

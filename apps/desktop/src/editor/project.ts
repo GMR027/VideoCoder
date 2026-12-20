@@ -34,6 +34,8 @@ import type {
   EditorVolumeKeyframe,
 } from "./types";
 
+import { normalizeTrackers } from "./tracking";
+
 export const PROJECT_SCHEMA_VERSION = 2 as const;
 export const PROJECT_PADDING_SEC = 0.25;
 export const MIN_TIMELINE_SEC = 12;
@@ -1200,6 +1202,7 @@ export function normalizeClipTiming(clip: EditorClip): EditorClip {
     stabilization: normalizeStabilization(
       clip.stabilization ?? defaultStabilization(),
     ),
+    trackers: Array.isArray(clip.trackers) ? clip.trackers : [],
   };
   const duration = Math.max(0.01, clipDuration(timed));
   const videoFades = clampFadePair(
@@ -1937,6 +1940,7 @@ export function insertFreezeFrameClip(
     lutPath: null,
     lutIntensity: 100,
     stabilization: defaultStabilization(),
+    trackers: [],
   });
 
   const threshold = insertionTime - 0.0005;
@@ -2566,6 +2570,7 @@ export function makeClip(
     lutPath: null,
     lutIntensity: 100,
     stabilization: defaultStabilization(),
+    trackers: [],
   };
 }
 
@@ -3028,6 +3033,7 @@ function parseClips(
       stabilization: normalizeStabilization(
         source.stabilization ?? defaultStabilization(),
       ),
+      trackers: normalizeTrackers(source.trackers),
     }));
   }
   return clips;

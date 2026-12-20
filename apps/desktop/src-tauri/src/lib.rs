@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
+use vc_core::tracking::{TrackOutcome, TrackRequest, simplify_samples, track_video};
 use vc_core::{
     AudioFileInfo, AudioFx, AudioLoudness, AutoColorSuggestion, EditorAssetKind,
     EditorAudioExportOptions,
@@ -1096,6 +1097,55 @@ fn analyze_reframe_blocking(
     Ok(analysis)
 }
 
+/// Sigue una zona del video. Cancelable con `cancel_encode`; va emitiendo
+/// `tracking-progress` para que la zona se mueva mientras analiza.
+#[tauri::command]
+async fn track_zone(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+    request: TrackRequest,
+) -> Result<TrackOutcome, String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    state.jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: Arc::new(Mutex::new(None)),
+            cancelled: cancelled.clone(),
+        },
+    );
+    let worker_app = app.clone();
+    let worker_job = job_id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut last_emit = Instant::now();
+        let mut outcome = track_video(
+            &request,
+            &|| cancelled.load(Ordering::SeqCst),
+            &mut |sample, progress| {
+                if last_emit.elapsed() < Duration::from_millis(120) {
+                    return;
+                }
+                last_emit = Instant::now();
+                let _ = worker_app.emit(
+                    "tracking-progress",
+                    serde_json::json!({
+                        "jobId": worker_job,
+                        "progress": progress,
+                        "sample": sample,
+                    }),
+                );
+            },
+        )?;
+        outcome.samples = simplify_samples(&outcome.samples, TRACKING_TOLERANCE);
+        Ok::<_, vc_core::Error>(outcome)
+    })
+    .await;
+    state.jobs.lock().unwrap().remove(&job_id);
+    result
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn capture_frame(
     app: AppHandle,
@@ -1451,6 +1501,9 @@ fn read_lut(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
+
+/// Error admitido al descartar muestras: unos 0,4 px en 1080p.
+const TRACKING_TOLERANCE: f64 = 0.0002;
 
 fn cleanup_editor_title_files(titles_path: &Path) {
     let _ = fs::remove_file(titles_path);
@@ -4077,6 +4130,7 @@ pub fn run() {
             render_audio_preview,
             capture_frame,
             analyze_reframe,
+            track_zone,
             suggest_auto_color,
             list_builtin_stickers,
             analyze_vmaf,

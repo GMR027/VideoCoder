@@ -4735,3 +4735,283 @@
   font-size: 9.5px;
   white-space: nowrap;
 }
+
+/* Seguimiento */
+.editor-canvas-chip:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tracking-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  touch-action: none;
+}
+
+.tracking-overlay.is-drawing {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+
+.tracking-shape {
+  fill: rgba(216, 211, 200, 0.12);
+  stroke: var(--accent-2);
+  stroke-width: 1.5;
+  paint-order: stroke;
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
+}
+
+.tracking-shape.is-movable {
+  pointer-events: all;
+  cursor: move;
+}
+
+.is-busy .tracking-shape {
+  pointer-events: none;
+  stroke: var(--success);
+}
+
+.is-manual .tracking-shape {
+  stroke: var(--warning);
+}
+
+.tracking-box,
+.tracking-stem {
+  fill: none;
+  stroke: var(--accent);
+  stroke-dasharray: 4 3;
+  stroke-width: 1;
+}
+
+.tracking-handle {
+  fill: #141619;
+  stroke: var(--accent-2);
+  stroke-width: 1.5;
+  pointer-events: all;
+  cursor: pointer;
+}
+
+.tracking-handle:hover,
+.tracking-handle.is-first {
+  fill: var(--accent-2);
+}
+
+.tracking-handle.is-insert {
+  opacity: 0.6;
+  cursor: copy;
+}
+
+.tracking-handle.is-spin {
+  cursor: grab;
+}
+
+.tracking-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tracking-panel .secondary-button.compact,
+.tracking-panel .primary-button.compact {
+  width: auto;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 10px;
+}
+
+.tracking-panel .secondary-button.is-active {
+  border-color: var(--accent-2);
+  background: var(--accent-soft);
+}
+
+.tracking-shapes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.tracking-panel p {
+  margin: 0;
+}
+
+.tracking-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tracking-list li {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.tracking-list li.is-active {
+  border-color: var(--accent-2);
+  background: var(--accent-soft);
+}
+
+.tracking-list .icon-button {
+  width: 25px;
+  height: 25px;
+  border: 0;
+  border-radius: 6px;
+}
+
+.tracking-list-name {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 2px 5px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tracking-list-name strong {
+  overflow: hidden;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tracking-list-name span {
+  color: var(--dim);
+  font-size: 9px;
+}
+
+.tracking-name {
+  width: 130px;
+  padding: 5px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #141619;
+  color: var(--text);
+  font-size: 10.5px;
+}
+
+.tracking-segments {
+  display: flex;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.tracking-segments button {
+  flex: 1;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.tracking-segments button.is-active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.tracking-actions,
+.tracking-range,
+.tracking-progress {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tracking-actions > button,
+.tracking-range > button {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tracking-progress progress {
+  flex: 1;
+  height: 6px;
+  accent-color: var(--success);
+}
+
+.tracking-issue {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border: 1px solid rgba(199, 167, 107, 0.4);
+  border-radius: 8px;
+  background: rgba(199, 167, 107, 0.08);
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.tracking-issue > div:first-child {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--warning);
+}
+
+.tracking-strip-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tracking-strip {
+  position: relative;
+  height: 16px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: #141619;
+  cursor: pointer;
+}
+
+.tracking-strip > * {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+
+.tracking-strip .is-good {
+  background: var(--success);
+}
+
+.tracking-strip .is-fair {
+  background: var(--warning);
+}
+
+.tracking-strip .is-poor {
+  background: var(--danger);
+}
+
+.tracking-strip i {
+  width: 2px;
+  background: var(--text);
+}
+
+.tracking-strip em {
+  width: 2px;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.7);
+}
+
+.tracking-strip .tracking-strip-off {
+  background: rgba(14, 15, 17, 0.75);
+}

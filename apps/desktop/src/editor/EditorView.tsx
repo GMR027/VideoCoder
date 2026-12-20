@@ -64,6 +64,7 @@ import {
   imageStartForTrack,
   insertFreezeFrameClip,
   isBaseTrack,
+  isClipActive,
   makeAudioClip,
   makeClip,
   makeTitle,
@@ -135,6 +136,8 @@ import {
   IconUndo,
 } from "../components/Icons";
 import "./editor.css";
+
+import { useTracking } from "./useTracking";
 
 type Props = {
   active: boolean;
@@ -3505,6 +3508,33 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     undo,
   ]);
 
+  const tracking = useTracking({
+    clip: selectedAsset?.kind === "video" ? selectedClip : null,
+    currentTime,
+    projectRef,
+    update,
+    snapshot,
+    seekTo,
+    pausePlayback,
+    onToast,
+  });
+  // El clip elegido o, si no hay, el video visible más alto bajo el cabezal.
+  const trackingClip =
+    selectedClip && selectedAsset?.kind === "video"
+      ? selectedClip
+      : (project.videoTracks
+          .filter((track) => !track.hidden)
+          .reverse()
+          .map((track) =>
+            project.clips.find(
+              (clip) =>
+                clip.trackId === track.id &&
+                isClipActive(clip, currentTime) &&
+                findAsset(project, clip.assetId)?.kind === "video",
+            ),
+          )
+          .find((clip) => clip !== undefined) ?? null);
+
   const libraryPanel = (
         <EditorLibrary
           project={project}
@@ -3631,6 +3661,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             onSavePathToLibrary={savePathToLibrary}
             catalog={catalog}
             advanced={advanced}
+            tracking={tracking.controls}
           />
         )
   );
@@ -3927,6 +3958,16 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           onSelectGraphic={selectGraphic}
           onGraphicSnapshot={snapshot}
           onGraphicChange={changeGraphicLive}
+          tracking={tracking.stage}
+          trackingAvailable={trackingClip !== null}
+          onOpenTracking={() => {
+            if (trackingClip) {
+              if (trackingClip.id !== selectedClipId) {
+                selectClip(trackingClip.id);
+              }
+              tracking.open();
+            }
+          }}
         />
 
         {!rightSlot && inspectorPanel}
