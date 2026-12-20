@@ -29,7 +29,7 @@ const EPSILON = 0.001;
 
 /**
  * Arrastra un borde de un clip de video o imagen. Encoger recorta; alargar
- * ralentiza la reproducción o, con `restore`, recupera material recortado.
+ * recupera material recortado (`restore`) o, sin él, ralentiza.
  * Los clips siguientes se desplazan si el clip necesita su espacio.
  */
 export function resizeVideoClip(

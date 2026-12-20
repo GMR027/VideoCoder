@@ -15,6 +15,7 @@ import {
 import {
   makeTracker,
   mergeTracking,
+  neighbourKey,
   trackerOutlineAt,
   trackerQuadAt,
 } from "./tracking";
@@ -229,8 +230,19 @@ export function useTracking({
               quad,
               mode: tracker.mode,
               fromSec,
+              // Entre claves: se sigue solo hasta la siguiente.
               toSec:
-                way === "forward" ? target.trimEndSec : target.trimStartSec,
+                way === "forward"
+                  ? Math.min(
+                      target.trimEndSec,
+                      neighbourKey(tracker.samples, fromSec, way)?.timeSec ??
+                        Infinity,
+                    )
+                  : Math.max(
+                      target.trimStartSec,
+                      neighbourKey(tracker.samples, fromSec, way)?.timeSec ??
+                        -Infinity,
+                    ),
             },
           });
           found.push({ way, outcome });

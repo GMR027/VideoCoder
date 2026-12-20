@@ -1659,14 +1659,43 @@ async fn generate_storyboard(path: String, count: Option<u32>) -> Result<Vec<Str
         .map_err(|error| error.to_string())?
 }
 
+/// Fotogramas repartidos a lo largo del video para la pista de la timeline.
+/// Igual que el storyboard del recorte pero con más cuadros y en caché.
+#[tauri::command]
+async fn generate_filmstrip(
+    app: AppHandle,
+    path: String,
+    count: Option<u32>,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = count.unwrap_or(32).clamp(4, 48);
+        let directory = cache_dir(&app, "filmstrips")?;
+        let key = artifact_key(&path, &format!("filmstrip-v1:{count}"))?;
+        let cache_path = directory.join(format!("{key}.json"));
+        if let Some(cached) = read_json_cache::<Vec<String>>(&cache_path)
+            && !cached.is_empty()
+        {
+            return Ok(cached);
+        }
+        let frames = frames_blocking(&path, count)?;
+        let _ = write_json_cache(&cache_path, &frames);
+        Ok(frames)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn storyboard_blocking(path: &str, count: u32) -> Result<Vec<String>, String> {
+    frames_blocking(path, count.clamp(4, 20))
+}
+
+fn frames_blocking(path: &str, count: u32) -> Result<Vec<String>, String> {
     let info = probe_media_core(path).map_err(|error| error.to_string())?;
     if info.duration_sec <= 0.0 {
         return Err("El video no tiene una duración válida.".to_string());
     }
 
     let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
-    let count = count.clamp(4, 20);
     let filter = if info.is_hdr {
         "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale=160:-2:flags=lanczos"
     } else {
@@ -1809,7 +1838,7 @@ fn preview_proxy_range_blocking(
     // La clave de caché no depende de ffprobe: si el proxy ya existe se devuelve
     // al instante, sin lanzar procesos, para que el scrubbing sea inmediato.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "vc-preview-proxy-v2".hash(&mut hasher);
+    "vc-preview-proxy-v3".hash(&mut hasher);
     path.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     if let Ok(modified) = metadata.modified()
@@ -4253,6 +4282,7 @@ pub fn run() {
             load_custom_font,
             load_lut,
             generate_storyboard,
+            generate_filmstrip,
             generate_preview_proxy,
             generate_editor_proxy,
             preview_acceleration,

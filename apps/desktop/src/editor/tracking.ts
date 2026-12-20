@@ -331,8 +331,12 @@ function mapPoint(m: Matrix, point: TrackerPoint): TrackerPoint {
 }
 
 /**
- * Lleva la zona a `quad` en un instante. Si ya hay seguimiento, se guarda como
- * corrección manual de ese fotograma; si no, se mueve la forma entera.
+ * Lleva la zona a `quad` en un instante. Sin seguimiento ni claves se mueve
+ * la forma entera. Si no, se guarda una clave en ese fotograma y la
+ * corrección se reparte en rampa sobre el seguimiento automático hasta la
+ * clave anterior y la siguiente: el recorrido se desplaza suavemente en vez de
+ * saltar en un solo fotograma, y en los huecos sin seguimiento la zona se
+ * anima de una clave a la otra.
  */
 export function placeTracker(
   tracker: EditorTracker,
@@ -343,25 +347,118 @@ export function placeTracker(
     return tracker;
   }
   if (tracker.samples.length === 0) {
-    const motion = quadToQuad(tracker.refQuad, quad);
-    return motion
-      ? {
-          ...tracker,
-          refQuad: quad,
-          shape: {
-            ...tracker.shape,
-            points: tracker.shape.points.map((point) =>
-              mapPoint(motion, point),
-            ),
-          },
-        }
-      : tracker;
+    return moveShape(tracker, quad);
   }
+  const current = trackerQuadAt(tracker, timeSec);
+  const delta = quad.map((value, k) => value - current[k]);
+  const others = tracker.samples.filter(
+    (sample) => Math.abs(sample.timeSec - timeSec) > SAME_TIME,
+  );
+  const previous = neighbourKey(others, timeSec, "backward");
+  const next = neighbourKey(others, timeSec, "forward");
+  const samples = others.map((sample) => {
+    if (sample.manual) {
+      return sample;
+    }
+    const weight =
+      sample.timeSec < timeSec
+        ? previous
+          ? (sample.timeSec - previous.timeSec) / (timeSec - previous.timeSec)
+          : 1
+        : next
+          ? (next.timeSec - sample.timeSec) / (next.timeSec - timeSec)
+          : 1;
+    if (weight <= 0) {
+      return sample;
+    }
+    const shifted = sample.quad.map(
+      (value, k) => value + delta[k] * Math.min(1, weight),
+    );
+    return quadIsSane(shifted) ? { ...sample, quad: shifted } : sample;
+  });
+  samples.push({ timeSec, quad, confidence: 1, manual: true });
+  samples.sort((a, b) => a.timeSec - b.timeSec);
+  return { ...tracker, samples };
+}
+
+function moveShape(tracker: EditorTracker, quad: TrackerQuad): EditorTracker {
+  const motion = quadToQuad(tracker.refQuad, quad);
+  return motion
+    ? {
+        ...tracker,
+        refQuad: quad,
+        shape: {
+          ...tracker.shape,
+          points: tracker.shape.points.map((point) => mapPoint(motion, point)),
+        },
+      }
+    : tracker;
+}
+
+/** Primera clave estrictamente antes o después de un instante. */
+export function neighbourKey(
+  samples: TrackerSample[],
+  timeSec: number,
+  direction: "forward" | "backward",
+): TrackerSample | null {
+  if (direction === "forward") {
+    return (
+      samples.find(
+        (sample) => sample.manual && sample.timeSec > timeSec + SAME_TIME,
+      ) ?? null
+    );
+  }
+  for (let index = samples.length - 1; index >= 0; index -= 1) {
+    const sample = samples[index];
+    if (sample.manual && sample.timeSec < timeSec - SAME_TIME) {
+      return sample;
+    }
+  }
+  return null;
+}
+
+/** Clave en este instante, con `tolerance` de margen (medio fotograma). */
+export function keyAt(
+  tracker: EditorTracker,
+  timeSec: number,
+  tolerance = SAME_TIME,
+): TrackerSample | null {
+  return (
+    tracker.samples.find(
+      (sample) =>
+        sample.manual && Math.abs(sample.timeSec - timeSec) <= tolerance,
+    ) ?? null
+  );
+}
+
+/** Fija la posición actual como clave, sin moverla. */
+export function addKey(tracker: EditorTracker, timeSec: number): EditorTracker {
+  const quad = trackerQuadAt(tracker, timeSec);
   const samples = tracker.samples.filter(
     (sample) => Math.abs(sample.timeSec - timeSec) > SAME_TIME,
   );
   samples.push({ timeSec, quad, confidence: 1, manual: true });
   samples.sort((a, b) => a.timeSec - b.timeSec);
+  return { ...tracker, samples };
+}
+
+/**
+ * Quita la clave de este instante. Si era lo único que había, la zona se
+ * queda fija donde estaba esa clave.
+ */
+export function removeKey(
+  tracker: EditorTracker,
+  timeSec: number,
+  tolerance = SAME_TIME,
+): EditorTracker {
+  const key = keyAt(tracker, timeSec, tolerance);
+  if (!key) {
+    return tracker;
+  }
+  const samples = tracker.samples.filter((sample) => sample !== key);
+  if (samples.length === 0) {
+    return moveShape({ ...tracker, samples }, key.quad);
+  }
   return { ...tracker, samples };
 }
 
@@ -398,7 +495,12 @@ export function trackerPointsAt(
   return tracker.shape.points.map((point) => mapPoint(motion, point));
 }
 
-/** Sustituye lo que había por delante (o por detrás) del punto de partida. */
+/**
+ * Sustituye lo que había por delante (o por detrás) del punto de partida,
+ * hasta la clave siguiente si la hay. Si el seguimiento llega a esa clave, el
+ * tramo se corrige en rampa para terminar justo en ella. Si se detuvo antes,
+ * su último punto queda como clave: es el borde del tramo seguido.
+ */
 export function mergeTracking(
   tracker: EditorTracker,
   outcome: TrackOutcome,
@@ -408,22 +510,57 @@ export function mergeTracking(
   if (outcome.samples.length === 0 || outcome.stop === "lowTexture") {
     return tracker;
   }
-  const start =
-    direction === "forward"
-      ? outcome.samples[0].timeSec
-      : outcome.samples[outcome.samples.length - 1].timeSec;
+  const forward = direction === "forward";
+  const start = forward
+    ? outcome.samples[0].timeSec
+    : outcome.samples[outcome.samples.length - 1].timeSec;
   const limit = Math.abs(start - fromSec) < 0.1 ? start : fromSec;
+  const key = neighbourKey(tracker.samples, limit, direction);
+  let fresh = outcome.samples.map((sample) => ({ ...sample }));
+  const endIndex = forward ? fresh.length - 1 : 0;
+  const end = fresh[endIndex];
+
+  if (
+    key &&
+    outcome.stop === "completed" &&
+    Math.abs(end.timeSec - key.timeSec) < 0.1
+  ) {
+    const delta = key.quad.map((value, k) => value - end.quad[k]);
+    const span = end.timeSec - limit;
+    fresh = fresh.map((sample) => {
+      const weight =
+        Math.abs(span) > 1e-6 ? (sample.timeSec - limit) / span : 1;
+      if (weight <= 0) {
+        return sample;
+      }
+      return {
+        ...sample,
+        quad: sample.quad.map(
+          (value, k) => value + delta[k] * Math.min(1, weight),
+        ),
+      };
+    });
+  } else if (outcome.stop !== "completed" && fresh.length > 1) {
+    fresh[endIndex] = { ...end, manual: true };
+  }
+  if (key) {
+    fresh = fresh.filter((sample) =>
+      forward
+        ? sample.timeSec < key.timeSec - SAME_TIME
+        : sample.timeSec > key.timeSec + SAME_TIME,
+    );
+  }
+
   const kept = tracker.samples.filter((sample) =>
-    direction === "forward"
-      ? sample.timeSec < limit - SAME_TIME
-      : sample.timeSec > limit + SAME_TIME,
+    forward
+      ? sample.timeSec < limit - SAME_TIME ||
+        (key !== null && sample.timeSec >= key.timeSec - SAME_TIME)
+      : sample.timeSec > limit + SAME_TIME ||
+        (key !== null && sample.timeSec <= key.timeSec + SAME_TIME),
   );
   return {
     ...tracker,
-    samples:
-      direction === "forward"
-        ? [...kept, ...outcome.samples]
-        : [...outcome.samples, ...kept],
+    samples: [...kept, ...fresh].sort((a, b) => a.timeSec - b.timeSec),
   };
 }
 

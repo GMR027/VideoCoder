@@ -68,6 +68,7 @@ import {
 } from "./trackingPreview";
 import { graphicPose, titlePose, unanchorDelta } from "./anchor";
 import { isTrackerActive } from "./tracking";
+import { playheadClock } from "./playheadClock";
 import { TrackingOverlay } from "./TrackingOverlay";
 import type { TrackingStage } from "./useTracking";
 import { applyLutToPixels, loadLut, loadedLut, type CubeLut } from "./lut";
@@ -111,10 +112,13 @@ type Props = {
   onProxyPlay: () => void;
   onTogglePlay: () => void;
   onSeek: (time: number) => void;
-  onTimeUpdate: (time: number) => void;
+  onTimeUpdate: (time: number, urgent?: boolean) => void;
   onEnded: () => void;
   onError: (message?: string) => void;
   onEditCanvas: () => void;
+  /** Vista previa ampliada: paneles laterales ocultos. */
+  previewFocus: boolean;
+  onTogglePreviewFocus: () => void;
   onTransformSnapshot: () => void;
   onTransformChange: (clipId: string, transform: EditorTransform) => void;
   selectedTitleId: string | null;
@@ -166,7 +170,116 @@ type PreviewScratch = {
 type SyncStats = {
   maxDrift: number;
   resyncs: number;
+  /** Desfase (en segundos de fuente) del video que marca el reloj. */
+  leadDrift: number | null;
+  leadRate: number;
 };
+
+type PaintRecord = {
+  at: number;
+  signature: string;
+  videos: Array<[HTMLVideoElement, number]>;
+  fallback: boolean;
+};
+
+/**
+ * Presentación directa del `<video>` cuando no hace falta procesar píxeles.
+ * Se puede desactivar para depurar con
+ * `localStorage.setItem("vc.preview.direct", "off")`.
+ */
+const DIRECT_PRESENTATION = (() => {
+  try {
+    return window.localStorage.getItem("vc.preview.direct") !== "off";
+  } catch {
+    return true;
+  }
+})();
+
+/** Contador de fotogramas presentados por cada video (requestVideoFrameCallback). */
+const frameSerials = new WeakMap<HTMLVideoElement, number>();
+const watchedVideos = new WeakSet<HTMLVideoElement>();
+
+type FrameCallbackVideo = HTMLVideoElement & {
+  requestVideoFrameCallback?: (callback: () => void) => number;
+};
+
+function watchFrames(video: HTMLVideoElement): void {
+  if (watchedVideos.has(video)) {
+    return;
+  }
+  watchedVideos.add(video);
+  const element = video as FrameCallbackVideo;
+  if (typeof element.requestVideoFrameCallback !== "function") {
+    return;
+  }
+  const onFrame = () => {
+    frameSerials.set(video, (frameSerials.get(video) ?? 0) + 1);
+    if (video.isConnected) {
+      element.requestVideoFrameCallback?.(onFrame);
+    }
+  };
+  element.requestVideoFrameCallback(onFrame);
+}
+
+function setMediaGain(
+  media: HTMLMediaElement,
+  gain: number,
+  forceMute: boolean,
+): void {
+  const volume = Math.max(0, Math.min(1, gain));
+  if (Math.abs(media.volume - volume) > 0.0005) {
+    media.volume = volume;
+  }
+  const muted = forceMute || volume <= 0.001;
+  if (media.muted !== muted) {
+    media.muted = muted;
+  }
+}
+
+/** ¿Cambia el lienzo con el tiempo aunque los videos no avancen? */
+function sceneAnimated(project: EditorProject, time: number): boolean {
+  for (const clip of project.clips) {
+    if (!isClipActive(clip, time)) {
+      continue;
+    }
+    if ((clip.transformKeyframes?.length ?? 0) > 0) {
+      return true;
+    }
+    if ((clip.videoFadeInSec ?? 0) > 0 || (clip.videoFadeOutSec ?? 0) > 0) {
+      return true;
+    }
+    if (
+      clip.transitionIn &&
+      time < clip.startSec + transitionDuration(project, clip) + 0.05
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** ¿Hay títulos, gráficos o controles que se mueven con el cabezal? */
+function overlaysAnimated(
+  project: EditorProject,
+  selectedClip: EditorClip | null,
+  time: number,
+): boolean {
+  for (const title of project.titles) {
+    if (isTitleActive(title, time) || isTitleActive(title, time + 0.15)) {
+      return true;
+    }
+  }
+  for (const graphic of project.graphics ?? []) {
+    if (isGraphicActive(graphic, time) || isGraphicActive(graphic, time + 0.15)) {
+      return true;
+    }
+  }
+  return Boolean(
+    selectedClip &&
+      (selectedClip.transformKeyframes?.length ?? 0) > 0 &&
+      isClipActive(selectedClip, time),
+  );
+}
 
 export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
   function EditorPreview(
@@ -174,7 +287,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       project,
       selectedClip,
       selectedAsset,
-      currentTime,
+      currentTime: propTime,
       playing,
       thumbnails,
       waveforms,
@@ -193,6 +306,8 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       onEnded,
       onError,
       onEditCanvas,
+      previewFocus,
+      onTogglePreviewFocus,
       onTransformSnapshot,
       onTransformChange,
       selectedTitleId,
@@ -212,6 +327,12 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     const wrapRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const [stage, setStage] = useState({ width: 640, height: 360 });
+    // Durante la reproducción la vista previa pinta su propio tiempo (títulos,
+    // gráficos, contador) sin esperar a que el editor completo se re-renderice.
+    const [liveTime, setLiveTime] = useState(propTime);
+    const enginePlayingRef = useRef(false);
+    const currentTime =
+      playing && enginePlayingRef.current ? liveTime : propTime;
     const [guidesVisible, setGuidesVisible] = useState(false);
 
     const projectRef = useRef(project);
@@ -259,8 +380,13 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     });
     const onPlaybackBlockedRef = useRef(onPlaybackBlocked);
     const onProxyPlayRef = useRef(onProxyPlay);
-    const internalTimeRef = useRef(currentTime);
-    const enginePlayingRef = useRef(false);
+    const internalTimeRef = useRef(propTime);
+    const lastLiveRef = useRef(0);
+    const lastTickRef = useRef(0);
+    const publishedTimesRef = useRef<number[]>([]);
+    const directClipIdRef = useRef<string | null>(null);
+    const lastPaintRef = useRef<PaintRecord | null>(null);
+    const paintingRef = useRef<PaintRecord | null>(null);
     const rafRef = useRef<number | null>(null);
     const wallStartRef = useRef(0);
     const lastUiRef = useRef(0);
@@ -408,8 +534,8 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
 
       const update = () => {
         const bounds = element.getBoundingClientRect();
-        const availableWidth = Math.max(120, bounds.width - 32);
-        const availableHeight = Math.max(90, bounds.height - 32);
+        const availableWidth = Math.max(120, bounds.width - 12);
+        const availableHeight = Math.max(90, bounds.height - 12);
         const scale = Math.min(
           availableWidth / project.canvas.width,
           availableHeight / project.canvas.height,
@@ -532,6 +658,22 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       }
     }, [project.clips]);
 
+    // Anota qué fotograma de cada video se ha pintado, para no volver a copiar
+    // al lienzo un fotograma que ya está en pantalla.
+    const notePainted = (video: HTMLVideoElement | null, fallback = false) => {
+      const record = paintingRef.current;
+      if (!record) {
+        return;
+      }
+      if (fallback) {
+        record.fallback = true;
+        return;
+      }
+      if (video) {
+        record.videos.push([video, frameSerials.get(video) ?? -1]);
+      }
+    };
+
     const trackerMedia = (
       clip: EditorClip,
       tracker: EditorTracker,
@@ -544,15 +686,19 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         trackerMediaKey(clip.id, tracker.id),
       );
       if (tracker.content.kind === "video") {
-        return inserted && inserted.readyState >= 2 && inserted.videoWidth > 0
-          ? inserted.dataset.hidden === "true"
-            ? null
-            : {
-                source: inserted,
-                width: inserted.videoWidth,
-                height: inserted.videoHeight,
-              }
-          : null;
+        if (!inserted || inserted.readyState < 2 || inserted.videoWidth <= 0) {
+          notePainted(null, true);
+          return null;
+        }
+        if (inserted.dataset.hidden === "true") {
+          return null;
+        }
+        notePainted(inserted);
+        return {
+          source: inserted,
+          width: inserted.videoWidth,
+          height: inserted.videoHeight,
+        };
       }
       const image = asset ? imageCache.current.get(asset.id) : undefined;
       return image && image.complete && image.naturalWidth > 0
@@ -588,7 +734,12 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         source = video;
         sourceWidth = video.videoWidth;
         sourceHeight = video.videoHeight;
+        notePainted(video);
       } else if (image && image.complete && image.naturalWidth > 0) {
+        if (asset.kind === "video") {
+          // Miniatura provisional mientras el video carga.
+          notePainted(null, true);
+        }
         source = image;
         sourceWidth = image.naturalWidth;
         sourceHeight = image.naturalHeight;
@@ -907,7 +1058,135 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       context.restore();
     };
 
-    const draw = useCallback((time: number) => {
+    /**
+     * Presentación directa: si en este instante solo se ve un clip de video
+     * sin procesado de píxeles, el propio `<video>` se muestra en el escenario
+     * y el compositor de WebKit lo pinta desde la GPU sin copiarlo al lienzo,
+     * igual que AVPlayerLayer en los editores de Apple. En cuanto aparece algo
+     * que necesita el lienzo (color, LUT, croma, recorte, transiciones,
+     * superposiciones…) se vuelve al compositor por canvas.
+     */
+    const findDirectClip = (
+      time: number,
+    ): { clip: EditorClip; video: HTMLVideoElement; fit: string; opacity: number } | null => {
+      if (!DIRECT_PRESENTATION) {
+        return null;
+      }
+      const currentProject = projectRef.current;
+      let found: EditorClip | null = null;
+      let foundTrackOpacity = 1;
+      for (const clip of currentProject.clips) {
+        if (!isClipActive(clip, time)) {
+          continue;
+        }
+        const trackIndex = currentProject.videoTracks.findIndex(
+          (track) => track.id === clip.trackId,
+        );
+        const track = currentProject.videoTracks[trackIndex];
+        if (!track || track.hidden || track.opacity <= 0.001) {
+          continue;
+        }
+        if (found || trackIndex !== 0) {
+          return null;
+        }
+        found = clip;
+        foundTrackOpacity = Math.max(0, Math.min(1, track.opacity));
+      }
+      if (!found) {
+        return null;
+      }
+      const clip = found;
+      const asset = findAsset(currentProject, clip.assetId);
+      const video = videoRefs.current.get(clip.id);
+      if (
+        !asset ||
+        asset.kind !== "video" ||
+        !video ||
+        video.readyState < 2 ||
+        video.videoWidth <= 0 ||
+        clip.trackers.length > 0 ||
+        clip.chromaKey?.enabled ||
+        previewColorActive(clip.color) ||
+        (clip.lutPath && clip.lutIntensity > 0) ||
+        clip.flipH ||
+        clip.flipV ||
+        (clip.rotation !== 0 && clip.rotation != null) ||
+        (clip.transformKeyframes?.length ?? 0) > 0
+      ) {
+        return null;
+      }
+      const crop = clip.crop;
+      if (
+        crop &&
+        (crop.left > 0.0001 ||
+          crop.top > 0.0001 ||
+          crop.right > 0.0001 ||
+          crop.bottom > 0.0001)
+      ) {
+        return null;
+      }
+      const elapsed = Math.max(0, time - clip.startSec);
+      const transform = transformAtClipTime(clip, elapsed);
+      if (
+        Math.abs(transform.x) > 0.0005 ||
+        Math.abs(transform.y) > 0.0005 ||
+        Math.abs(transform.width - 1) > 0.0005 ||
+        Math.abs(transform.height - 1) > 0.0005 ||
+        Math.abs(transform.opacity - 1) > 0.0005
+      ) {
+        return null;
+      }
+      let fit = "contain";
+      if (clip.fit === "fill") {
+        fit = "cover";
+      } else if (clip.fit === "blur") {
+        const { width, height } = stageRef.current;
+        const sameAspect =
+          Math.abs(video.videoWidth / video.videoHeight - width / height) <
+          0.01;
+        if (!sameAspect) {
+          return null;
+        }
+      }
+      const fade = imageFadeFactor(
+        clip,
+        elapsed,
+        Math.max(0.01, clipDuration(clip)),
+      );
+      return { clip, video, fit, opacity: fade * foundTrackOpacity };
+    };
+
+    const applyDirect = (
+      direct: { clip: EditorClip; video: HTMLVideoElement; fit: string; opacity: number } | null,
+    ) => {
+      for (const [key, video] of videoRefs.current) {
+        if (direct && key === direct.clip.id) {
+          continue;
+        }
+        if (video.dataset.direct === "true") {
+          delete video.dataset.direct;
+          video.style.opacity = "";
+          video.style.objectFit = "";
+        }
+      }
+      directClipIdRef.current = direct ? direct.clip.id : null;
+      if (!direct) {
+        return;
+      }
+      const { video } = direct;
+      if (video.dataset.direct !== "true") {
+        video.dataset.direct = "true";
+      }
+      if (video.style.objectFit !== direct.fit) {
+        video.style.objectFit = direct.fit;
+      }
+      const opacity = String(Math.round(direct.opacity * 1000) / 1000);
+      if (video.style.opacity !== opacity) {
+        video.style.opacity = opacity;
+      }
+    };
+
+    const draw = useCallback((time: number, opportunistic = false) => {
       const canvas = canvasRef.current;
       if (!canvas) {
         return;
@@ -921,10 +1200,62 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       const ratio = window.devicePixelRatio || 1;
       const pixelWidth = Math.max(1, Math.round(width * ratio));
       const pixelHeight = Math.max(1, Math.round(height * ratio));
+      let resized = false;
       if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
         canvas.width = pixelWidth;
         canvas.height = pixelHeight;
+        resized = true;
       }
+
+      const direct = findDirectClip(time);
+      applyDirect(direct);
+      if (direct) {
+        // El video se ve encima; el lienzo solo hace de fondo negro.
+        if (lastPaintRef.current?.signature !== "direct" || resized) {
+          context.setTransform(1, 0, 0, 1, 0, 0);
+          context.clearRect(0, 0, pixelWidth, pixelHeight);
+          lastPaintRef.current = {
+            at: performance.now(),
+            signature: "direct",
+            videos: [],
+            fallback: false,
+          };
+        }
+        return;
+      }
+
+      const currentProject = projectRef.current;
+      const now = performance.now();
+      let signature = `${pixelWidth}x${pixelHeight}`;
+      for (const clip of currentProject.clips) {
+        if (isClipActive(clip, time)) {
+          signature += `|${clip.id}`;
+        }
+      }
+      const last = lastPaintRef.current;
+      if (
+        opportunistic &&
+        !resized &&
+        last &&
+        !last.fallback &&
+        last.signature === signature &&
+        now - last.at < 250 &&
+        last.videos.every(
+          ([video, serial]) =>
+            serial >= 0 && frameSerials.get(video) === serial,
+        ) &&
+        !sceneAnimated(currentProject, time)
+      ) {
+        // Ningún video ha presentado un fotograma nuevo y nada se anima:
+        // repintar solo gastaría una copia GPU→CPU por video.
+        return;
+      }
+      paintingRef.current = {
+        at: now,
+        signature,
+        videos: [],
+        fallback: false,
+      };
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       context.clearRect(0, 0, width, height);
       // Lienzo opaco negro: los fundidos y la opacidad de pista se mezclan
@@ -936,7 +1267,6 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         filterSupportRef.current = detectCanvasFilter(context);
       }
 
-      const currentProject = projectRef.current;
       for (let index = 0; index < currentProject.videoTracks.length; index += 1) {
         const track = currentProject.videoTracks[index];
         if (track.hidden || track.opacity <= 0.001) {
@@ -1014,6 +1344,8 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         }
         context.restore();
       }
+      lastPaintRef.current = paintingRef.current;
+      paintingRef.current = null;
     }, []);
     const drawRef = useRef(draw);
     drawRef.current = draw;
@@ -1054,15 +1386,22 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         hardSeek = false,
       ): SyncStats => {
         const currentProject = projectRef.current;
-        const stats: SyncStats = { maxDrift: 0, resyncs: 0 };
+        const stats: SyncStats = {
+          maxDrift: 0,
+          resyncs: 0,
+          leadDrift: null,
+          leadRate: 1,
+        };
+        let leadTrackIndex = Number.POSITIVE_INFINITY;
         for (const clip of currentProject.clips) {
           const video = videoRefs.current.get(clip.id);
           if (!video) {
             continue;
           }
-          const track = currentProject.videoTracks.find(
+          const trackIndex = currentProject.videoTracks.findIndex(
             (item) => item.id === clip.trackId,
           );
+          const track = currentProject.videoTracks[trackIndex];
           const visible = Boolean(track && !track.hidden);
           const active =
             visible && time >= clip.startSec && time < clipEnd(clip);
@@ -1083,13 +1422,17 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 );
             const drift = target - video.currentTime;
             const absDrift = Math.abs(drift);
+            const baseRate = clipInstantSpeedAtElapsed(clip, elapsed);
             if (isPlaying) {
               if (!video.seeking) {
                 if (!hardSeek) {
                   stats.maxDrift = Math.max(stats.maxDrift, absDrift);
                 }
-                // Resincronización dura solo si el retraso es grande; los
-                // desfases pequeños se corrigen suavemente con playbackRate.
+                // Solo se salta con un seek si el desfase es grande. Los
+                // desfases pequeños ya no se corrigen tocando playbackRate
+                // (en WebKitGTK cada cambio de velocidad vacía la tubería de
+                // GStreamer y produce un tirón): es el reloj del editor el que
+                // se ajusta al video principal.
                 const seekThreshold = hardSeek ? 0.03 : 0.5;
                 if (absDrift > seekThreshold) {
                   try {
@@ -1100,6 +1443,15 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                   } catch {
                     // El archivo aún no tiene metadata.
                   }
+                } else if (
+                  !hardSeek &&
+                  !video.paused &&
+                  video.readyState >= 3 &&
+                  trackIndex < leadTrackIndex
+                ) {
+                  leadTrackIndex = trackIndex;
+                  stats.leadDrift = drift;
+                  stats.leadRate = Math.max(0.05, baseRate);
                 }
               }
             } else if (!video.seeking && absDrift > 0.04) {
@@ -1110,25 +1462,16 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               }
             }
 
-            const baseRate = clipInstantSpeedAtElapsed(clip, elapsed);
-            let playbackRate = baseRate;
-            if (
-              isPlaying &&
-              !video.seeking &&
-              !hardSeek &&
-              absDrift > 0.035 &&
-              absDrift <= 0.5
-            ) {
-              const factor = Math.max(
-                0.86,
-                Math.min(1.14, 1 + drift * 0.9),
-              );
-              playbackRate = Math.max(
-                0.25,
-                Math.min(4.5, baseRate * factor),
-              );
-            }
-            if (Math.abs(video.playbackRate - playbackRate) > 0.004) {
+            // Durante una rampa de velocidad el cambio se aplica a saltos de
+            // 0,05× para no reconfigurar el decodificador en cada fotograma;
+            // el reloj absorbe la diferencia. Las velocidades fijas son exactas.
+            const playbackRate = Math.max(0.25, Math.min(4.5, baseRate));
+            const ramping =
+              Math.abs(
+                clipInstantSpeedAtElapsed(clip, elapsed + 0.25) - baseRate,
+              ) > 0.001;
+            const rateDelta = Math.abs(video.playbackRate - playbackRate);
+            if (rateDelta > (ramping && isPlaying ? 0.05 : 0.004)) {
               try {
                 video.playbackRate = playbackRate;
               } catch {
@@ -1160,8 +1503,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 );
               }
             }
-            video.volume = Math.max(0, Math.min(1, gain));
-            video.muted = clip.muted || gain <= 0.001;
+            setMediaGain(video, gain, clip.muted);
             if (isPlaying && video.paused) {
               void video.play().catch(() => {
                 // WebKit puede bloquear el autoplay; se reintenta al reproducir.
@@ -1324,8 +1666,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               duration,
             );
 
-            audio.volume = gain;
-            audio.muted = gain <= 0.001;
+            setMediaGain(audio, gain, false);
             if (isPlaying && audio.paused) {
               void audio.play().catch(() => {
                 // Autoplay bloqueado; se reintenta al reproducir.
@@ -1368,8 +1709,13 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       }
       enginePlayingRef.current = false;
       setPlaybackStats(null);
-      syncVideos(internalTimeRef.current, false);
-      drawRef.current(internalTimeRef.current);
+      const time = internalTimeRef.current;
+      syncVideos(time, false);
+      drawRef.current(time);
+      playheadClock.publish(time, false);
+      // El editor recibe el tiempo exacto de la pausa (urgente, no como
+      // transición) para que el cabezal no retroceda al último tiempo enviado.
+      onTimeUpdateRef.current(time, true);
     }, [syncVideos]);
 
     const startEngine = useCallback(
@@ -1389,12 +1735,18 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         if (enginePlayingRef.current) {
           wallStartRef.current = performance.now() - time * 1000;
           syncVideos(time, true, true);
+          playheadClock.publish(time, true);
           return;
         }
 
         enginePlayingRef.current = true;
         wallStartRef.current = performance.now() - time * 1000;
-        lastUiRef.current = 0;
+        lastUiRef.current = performance.now();
+        lastLiveRef.current = 0;
+        lastTickRef.current = performance.now();
+        publishedTimesRef.current = [];
+        setLiveTime(time);
+        playheadClock.publish(time, true);
         statsRef.current = {
           windowStart: performance.now(),
           frames: 0,
@@ -1422,18 +1774,53 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               cancelAnimationFrame(rafRef.current);
               rafRef.current = null;
             }
-            onTimeUpdateRef.current(current);
+            playheadClock.publish(current, false);
+            onTimeUpdateRef.current(current, true);
             onEndedRef.current();
             return;
           }
 
+          const stats = syncVideos(current, true);
+          if (stats.leadDrift !== null) {
+            // El reloj sigue al video principal (como el reloj de AVPlayer):
+            // se acerca un 15 % del desfase por fotograma, sin saltos y sin
+            // tocar la velocidad del decodificador. La corrección nunca supera
+            // el 40 % del fotograma: si el video se atasca, el editor avanza
+            // más despacio pero no se congela.
+            const frameSec = Math.max(0.001, (now - lastTickRef.current) / 1000);
+            const limit = frameSec * 0.4;
+            const correction = Math.max(
+              -limit,
+              Math.min(limit, (stats.leadDrift / stats.leadRate) * 0.15),
+            );
+            wallStartRef.current += correction * 1000;
+            current = Math.max(0, current - correction);
+          }
+          lastTickRef.current = now;
           internalTimeRef.current = current;
-          if (now - lastUiRef.current >= 50) {
+          playheadClock.publish(current, true);
+          drawRef.current(current, true);
+
+          if (
+            now - lastLiveRef.current >= 100 ||
+            overlaysAnimated(
+              projectRef.current,
+              selectedClipRef.current,
+              current,
+            )
+          ) {
+            lastLiveRef.current = now;
+            setLiveTime(current);
+          }
+          if (now - lastUiRef.current >= 250) {
             lastUiRef.current = now;
+            const published = publishedTimesRef.current;
+            published.push(current);
+            if (published.length > 24) {
+              published.shift();
+            }
             onTimeUpdateRef.current(current);
           }
-          const stats = syncVideos(current, true);
-          drawRef.current(current);
 
           const window = statsRef.current;
           window.frames += 1;
@@ -1503,21 +1890,36 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
 
     useEffect(() => {
       if (playing && enginePlayingRef.current) {
-        if (Math.abs(currentTime - internalTimeRef.current) < 0.35) {
+        // Los tiempos que publica el propio motor llegan con retraso (se
+        // aplican como transición): no son un salto del usuario.
+        if (
+          Math.abs(propTime - internalTimeRef.current) < 0.35 ||
+          publishedTimesRef.current.includes(propTime)
+        ) {
           return;
         }
-        internalTimeRef.current = currentTime;
-        wallStartRef.current = performance.now() - currentTime * 1000;
-        syncVideos(currentTime, true, true);
-        drawRef.current(currentTime);
+        internalTimeRef.current = propTime;
+        wallStartRef.current = performance.now() - propTime * 1000;
+        syncVideos(propTime, true, true);
+        drawRef.current(propTime);
+        playheadClock.publish(propTime, true);
         return;
       }
 
-      internalTimeRef.current = currentTime;
-      syncVideos(currentTime, false);
-      drawRef.current(currentTime);
+      if (
+        propTime !== internalTimeRef.current &&
+        publishedTimesRef.current.includes(propTime)
+      ) {
+        // Tiempo atrasado de la reproducción que acaba de pausarse; el exacto
+        // ya está en camino.
+        return;
+      }
+      internalTimeRef.current = propTime;
+      syncVideos(propTime, false);
+      drawRef.current(propTime);
+      playheadClock.publish(propTime, false);
     }, [
-      currentTime,
+      propTime,
       playing,
       project,
       stage.height,
@@ -1632,8 +2034,11 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         (option) => option.value === previewResolution,
       ) ?? PREVIEW_RESOLUTIONS[0];
 
+    // Ventana de clips precargados: se recalcula cada medio segundo, no en
+    // cada fotograma de la reproducción.
+    const poolTime = Math.floor(currentTime * 2) / 2;
     const previewClips = useMemo(() => {
-      const preroll = 2.5;
+      const preroll = 3;
       return project.clips.filter((clip) => {
         const track = project.videoTracks.find(
           (item) => item.id === clip.trackId,
@@ -1642,11 +2047,11 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           return false;
         }
         return (
-          currentTime >= clip.startSec - preroll &&
-          currentTime <= clipEnd(clip) + preroll
+          poolTime >= clip.startSec - preroll &&
+          poolTime <= clipEnd(clip) + preroll
         );
       });
-    }, [project.clips, project.videoTracks, currentTime]);
+    }, [project.clips, project.videoTracks, poolTime]);
 
     useEffect(() => {
       if (previewHeight == null) {
@@ -1914,6 +2319,21 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             </button>
             <button
               type="button"
+              className={`editor-canvas-chip ${
+                previewFocus ? "is-active" : ""
+              }`}
+              onClick={onTogglePreviewFocus}
+              title={
+                previewFocus
+                  ? "Mostrar de nuevo los paneles laterales"
+                  : "Ocultar los paneles laterales para ampliar la vista previa"
+              }
+              aria-pressed={previewFocus}
+            >
+              {previewFocus ? "Mostrar paneles" : "Ampliar"}
+            </button>
+            <button
+              type="button"
               className="editor-canvas-chip"
               onClick={onEditCanvas}
               title="Cambiar resolución y fps del lienzo"
@@ -1960,6 +2380,59 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               ref={canvasRef}
               style={{ width: stage.width, height: stage.height }}
             />
+            {/* Los videos de los clips viven en el escenario: ocultos (1 px)
+                mientras el lienzo los compone, o a tamaño completo cuando la
+                presentación directa los deja pintar por la GPU. */}
+            <div className="editor-video-layer" aria-hidden="true">
+              {previewClips.map((clip) => {
+                const asset = findAsset(project, clip.assetId);
+                if (!asset || missing.has(clip.assetId)) {
+                  return null;
+                }
+                if (asset.kind === "image") {
+                  return null;
+                }
+                return (
+                  <video
+                    key={`${clip.id}-${proxyUrls[clip.id] ?? "source"}`}
+                    ref={(element) => {
+                      if (element) {
+                        videoRefs.current.set(clip.id, element);
+                        watchFrames(element);
+                      } else {
+                        videoRefs.current.delete(clip.id);
+                      }
+                    }}
+                    className="editor-stage-video"
+                    src={
+                      proxyUrls[clip.id] ?? mediaUrl(asset.path)
+                    }
+                    crossOrigin="anonymous"
+                    preload="auto"
+                    playsInline
+                    muted={clip.muted}
+                    onLoadedMetadata={handleMediaReady}
+                    onCanPlay={handleMediaReady}
+                    onSeeked={handleMediaReady}
+                    onError={(event) => {
+                      const video = event.currentTarget;
+                      const proxyUrl = proxyUrlsRef.current[clip.id];
+                      const currentSrc = video.getAttribute("src") ?? "";
+                      if (proxyUrl && currentSrc === proxyUrl) {
+                        onErrorRef.current(
+                          `No se pudo reproducir el proxy de ${asset.name} (código ${
+                            video.error?.code ?? "?"
+                          }). Prueba con el reproductor del sistema.`,
+                        );
+                      } else if (!proxyUrl) {
+                        onPlaybackBlockedRef.current();
+                        void ensurePreviewProxy(clip, asset);
+                      }
+                    }}
+                  />
+                );
+              })}
+            </div>
 
             {guidesVisible && (
               <div className="editor-guides" aria-hidden="true">
@@ -2475,53 +2948,6 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         </div>
 
         <div className="editor-media-pool" aria-hidden="true">
-          {previewClips.map((clip) => {
-            const asset = findAsset(project, clip.assetId);
-            if (!asset || missing.has(clip.assetId)) {
-              return null;
-            }
-            if (asset.kind === "image") {
-              return null;
-            }
-            return (
-              <video
-                key={`${clip.id}-${proxyUrls[clip.id] ?? "source"}`}
-                ref={(element) => {
-                  if (element) {
-                    videoRefs.current.set(clip.id, element);
-                  } else {
-                    videoRefs.current.delete(clip.id);
-                  }
-                }}
-                className="editor-pool-video"
-                src={
-                  proxyUrls[clip.id] ?? mediaUrl(asset.path)
-                }
-                crossOrigin="anonymous"
-                preload="auto"
-                playsInline
-                muted={clip.muted}
-                onLoadedMetadata={handleMediaReady}
-                onCanPlay={handleMediaReady}
-                onSeeked={handleMediaReady}
-                onError={(event) => {
-                  const video = event.currentTarget;
-                  const proxyUrl = proxyUrlsRef.current[clip.id];
-                  const currentSrc = video.getAttribute("src") ?? "";
-                  if (proxyUrl && currentSrc === proxyUrl) {
-                    onErrorRef.current(
-                      `No se pudo reproducir el proxy de ${asset.name} (código ${
-                        video.error?.code ?? "?"
-                      }). Prueba con el reproductor del sistema.`,
-                    );
-                  } else if (!proxyUrl) {
-                    onPlaybackBlockedRef.current();
-                    void ensurePreviewProxy(clip, asset);
-                  }
-                }}
-              />
-            );
-          })}
           {trackerVideos(previewClips, project.assets)
             .filter(({ asset }) => !missing.has(asset.id))
             .map(({ key, clip, asset }) => (
@@ -2530,6 +2956,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 ref={(element) => {
                   if (element) {
                     videoRefs.current.set(key, element);
+                    watchFrames(element);
                   } else {
                     videoRefs.current.delete(key);
                   }

@@ -773,7 +773,7 @@
   min-height: 0;
   align-items: center;
   justify-content: center;
-  padding: 12px;
+  padding: 6px;
   background:
     radial-gradient(
       ellipse 60% 55% at 50% 40%,
@@ -877,6 +877,35 @@
 .editor-pool-video {
   width: 1px;
   height: 1px;
+}
+
+/* Capa de videos del escenario (encima del lienzo, debajo de títulos y
+   controles). Un video oculto ocupa 1 px casi transparente para que WebKit
+   siga decodificándolo y el lienzo pueda copiar sus fotogramas. */
+.editor-video-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.editor-stage-video {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0.01;
+  pointer-events: none;
+}
+
+/* Presentación directa: el compositor pinta el video desde la GPU. */
+.editor-stage-video[data-direct="true"] {
+  width: 100%;
+  height: 100%;
+  opacity: 1;
+  object-fit: contain;
+  background: transparent;
 }
 
 .editor-pool-audio {
@@ -2427,7 +2456,58 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0.32;
+  opacity: 0.55;
+  filter: var(--clip-media-filter, none);
+}
+
+.timeline-clip-filmstrip {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: #15181c;
+  filter: var(--clip-media-filter, none);
+}
+
+.timeline-clip-filmstrip img {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  object-fit: cover;
+  border-right: 1px solid rgba(0, 0, 0, 0.55);
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.timeline-clip.is-muted .timeline-clip-filmstrip,
+.timeline-clip.is-missing .timeline-clip-filmstrip {
+  opacity: 0.4;
+}
+
+.timeline-clip-filmstrip + .timeline-clip-shade {
+  background: linear-gradient(
+    180deg,
+    rgba(10, 11, 13, 0.5),
+    rgba(10, 11, 13, 0) 34%
+  );
+}
+
+/* Color sólido elegido en Ajustes: sin fotogramas ni sombreado. */
+.timeline-clip.is-solid .timeline-clip-shade {
+  background: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0.14),
+    rgba(0, 0, 0, 0) 45%
+  );
+}
+
+.timeline-clip.is-solid.is-muted {
+  filter: saturate(0.45) brightness(0.8);
+}
+
+.timeline-clip.is-light .timeline-clip-name {
+  color: #15181c;
+  text-shadow: none;
 }
 
 .timeline-clip-shade {
@@ -3418,6 +3498,20 @@
   fill: currentColor;
 }
 
+.timeline-audio-waveform-axis {
+  stroke: rgba(255, 255, 255, 0.16);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.timeline-audio-clip .timeline-audio-waveform {
+  color: rgba(198, 232, 206, 0.58);
+}
+
+.timeline-audio-clip.is-selected .timeline-audio-waveform {
+  color: rgba(236, 246, 238, 0.82);
+}
+
 .timeline-audio-name,
 .timeline-audio-meta {
   position: relative;
@@ -4075,10 +4169,74 @@
   min-height: 0;
 }
 
+/* El pie de página no aporta nada mientras se edita: su altura pasa a la
+   vista previa. */
 .app-frame.is-editor .app-footer {
+  display: none;
+}
+
+.app-frame.is-editor .app-body {
+  padding-bottom: 0;
+}
+
+/* Vista previa ampliada: sin paneles laterales, todo el ancho para el
+   lienzo. */
+.app-frame.is-editor:has(.editor-view.is-preview-focus) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app-frame.is-editor:has(.editor-view.is-preview-focus) #vc-editor-left-slot,
+.app-frame.is-editor:has(.editor-view.is-preview-focus) #vc-editor-right-slot {
+  display: none;
+}
+
+/* Reparto vertical entre vista previa y timeline. La timeline tiene una
+   altura máxima (ajustable con el divisor) y desplaza sus pistas por dentro
+   en lugar de quitarle espacio a la vista previa. */
+.editor-view .editor-timeline {
+  max-height: var(--timeline-max-h, 38vh);
+}
+
+.editor-view .editor-timeline-body {
+  flex: 1;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.editor-split-handle {
+  position: relative;
   flex: none;
-  margin-top: 6px;
-  padding: 6px 2px 0;
+  height: 10px;
+  margin: -10px 0;
+  cursor: row-resize;
+  touch-action: none;
+  z-index: 2;
+}
+
+.editor-split-handle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 44px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-strong, rgba(255, 255, 255, 0.18));
+  transform: translate(-50%, -50%);
+  opacity: 0.55;
+  transition: opacity 0.15s, width 0.15s;
+}
+
+.editor-split-handle:hover::after,
+.editor-view.is-resizing-split .editor-split-handle::after {
+  width: 72px;
+  opacity: 1;
+}
+
+.editor-view.is-resizing-split,
+.editor-view.is-resizing-split * {
+  cursor: row-resize !important;
+  user-select: none;
 }
 
 @media (max-width: 1200px) {
@@ -5033,4 +5191,95 @@
 
 .field-note.is-warning {
   color: var(--warning);
+}
+
+.tracking-keys {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.tracking-keys-head {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.tracking-keys-head span:first-child {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tracking-keys .field-note {
+  margin: 0;
+}
+
+.tracking-step {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface, #1c1f24);
+  color: var(--text);
+  font-size: 10px;
+}
+
+.editor-clip-brightness input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent-2);
+}
+
+.editor-clip-brightness span:last-child {
+  min-width: 42px;
+  text-align: right;
+  color: var(--muted);
+}
+
+.editor-clip-colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.editor-clip-swatch {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.editor-clip-swatch.is-selected {
+  box-shadow:
+    0 0 0 2px #0f1114,
+    0 0 0 3px var(--accent-2);
+}
+
+.editor-clip-swatch.is-custom {
+  overflow: hidden;
+  background: conic-gradient(
+    #e5484d,
+    #f5d90a,
+    #46a758,
+    #0090ff,
+    #8e4ec6,
+    #e5484d
+  );
+}
+
+.editor-clip-swatch.is-custom input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
 }

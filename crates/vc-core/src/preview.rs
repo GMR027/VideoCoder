@@ -342,7 +342,9 @@ pub fn build_preview_proxy_args(
         }
     }
 
-    args.extend(["-r".into(), "30".into()]);
+    // Conserva la cadencia original (24/25/30/50/60) hasta 60 fps: forzar 30
+    // convertía el material de 60 fps en una vista previa a saltos.
+    args.extend(["-fpsmax".into(), "60".into()]);
     push_encoder_args(&mut args, backend.pipeline, height);
 
     if spec.has_audio {

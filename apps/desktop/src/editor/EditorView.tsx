@@ -1,5 +1,8 @@
 import {
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
   forwardRef,
+  startTransition,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -27,6 +30,7 @@ import type {
   EditorExportQuality,
   EditorGraphic,
   EditorOutputFormat,
+  EditorProject,
   EditorGraphicKind,
   EditorTitleClip,
   EditorTransform,
@@ -76,6 +80,7 @@ import {
   normalizeAudioClipTiming,
   normalizeClipTiming,
   normalizeGraphic,
+  normalizeProject,
   previousClipOnTrack,
   projectDuration,
   rippleDeleteAudioClip,
@@ -97,7 +102,11 @@ import { EditorInspector } from "./EditorInspector";
 import { EditorAudioInspector } from "./EditorAudioInspector";
 import { EditorTitleInspector } from "./EditorTitleInspector";
 import { EditorGraphicInspector } from "./EditorGraphicInspector";
-import { EditorTimeline } from "./EditorTimeline";
+import {
+  EditorTimeline,
+  DEFAULT_CLIP_LOOK,
+  type ClipLook,
+} from "./EditorTimeline";
 import { moveVideoClip } from "./timelineEdit";
 import { EditorCanvasDialog } from "./EditorCanvasDialog";
 import { EditorExportDialog } from "./EditorExportDialog";
@@ -220,14 +229,110 @@ type ToolsMode = "basic" | "advanced";
 type EditorPrefs = {
   previewResolution: PreviewResolution;
   toolsMode: ToolsMode;
+  clipLook: ClipLook;
 };
 
+/** Colores rápidos para la pista de video. */
+const CLIP_COLORS = [
+  "#3d6f8f",
+  "#4f7a4a",
+  "#8a5a2b",
+  "#7a3f62",
+  "#5b4f8f",
+  "#9a8f86",
+];
+
+function normalizeClipLook(value: unknown): ClipLook {
+  const raw = (value ?? {}) as Partial<ClipLook>;
+  const brightness = Number(raw.brightness);
+  return {
+    mode: raw.mode === "color" ? "color" : "frames",
+    brightness: Number.isFinite(brightness)
+      ? Math.max(40, Math.min(200, brightness))
+      : DEFAULT_CLIP_LOOK.brightness,
+    color:
+      typeof raw.color === "string" && /^#[0-9a-f]{6}$/i.test(raw.color)
+        ? raw.color
+        : DEFAULT_CLIP_LOOK.color,
+  };
+}
+
 const EDITOR_PREFS_KEY = "vc-editor-prefs";
+const EDITOR_LAYOUT_KEY = "vc-editor-layout";
+const TIMELINE_MIN_HEIGHT = 120;
+const PREVIEW_MIN_HEIGHT = 200;
+
+interface EditorLayout {
+  /** Altura máxima de la timeline en px; null = valor por defecto. */
+  timelineHeight: number | null;
+  /** Paneles laterales ocultos para ampliar la vista previa. */
+  previewFocus: boolean;
+}
+
+function loadEditorLayout(): EditorLayout {
+  try {
+    const parsed = JSON.parse(
+      window.localStorage.getItem(EDITOR_LAYOUT_KEY) ?? "{}",
+    ) as Partial<EditorLayout>;
+    return {
+      timelineHeight:
+        typeof parsed.timelineHeight === "number" &&
+        Number.isFinite(parsed.timelineHeight)
+          ? Math.max(TIMELINE_MIN_HEIGHT, parsed.timelineHeight)
+          : null,
+      previewFocus: parsed.previewFocus === true,
+    };
+  } catch {
+    return { timelineHeight: null, previewFocus: false };
+  }
+}
+
+/**
+ * Copia del proyecto abierto en el almacenamiento de sesión de la ventana:
+ * sobrevive a recargas y a que el editor se vuelva a montar (por ejemplo, al
+ * recargar el código en desarrollo), pero no a cerrar la app, que sigue
+ * arrancando con un proyecto en blanco.
+ */
+const EDITOR_SESSION_KEY = "vc-editor-session-v1";
+
+type EditorSession = {
+  project: EditorProject;
+  currentTime: number;
+};
+
+function loadEditorSession(): EditorSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(EDITOR_SESSION_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<EditorSession>;
+    if (!parsed.project) {
+      return null;
+    }
+    const time = Number(parsed.currentTime);
+    return {
+      project: normalizeProject(parsed.project),
+      currentTime: Number.isFinite(time) ? Math.max(0, time) : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveEditorSession(session: EditorSession) {
+  try {
+    window.sessionStorage.setItem(EDITOR_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Sin espacio o sin almacenamiento: no se recupera, pero se sigue.
+  }
+}
 
 function loadEditorPrefs(): EditorPrefs {
   const fallback: EditorPrefs = {
     previewResolution: "auto",
     toolsMode: "advanced",
+    clipLook: DEFAULT_CLIP_LOOK,
   };
   try {
     const raw = window.localStorage.getItem(EDITOR_PREFS_KEY);
@@ -240,7 +345,11 @@ function loadEditorPrefs(): EditorPrefs {
     );
     const toolsMode: ToolsMode =
       parsed.toolsMode === "basic" ? "basic" : "advanced";
-    return { previewResolution, toolsMode };
+    return {
+      previewResolution,
+      toolsMode,
+      clipLook: normalizeClipLook(parsed.clipLook),
+    };
   } catch {
     return fallback;
   }
@@ -329,6 +438,13 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     prefs.previewResolution,
   );
   const [toolsMode, setToolsMode] = useState<ToolsMode>(prefs.toolsMode);
+  const [clipLook, setClipLook] = useState<ClipLook>(prefs.clipLook);
+  const [layout] = useState<EditorLayout>(() => loadEditorLayout());
+  const [timelineHeight, setTimelineHeight] = useState<number | null>(
+    layout.timelineHeight,
+  );
+  const [previewFocus, setPreviewFocus] = useState(layout.previewFocus);
+  const editorViewRef = useRef<HTMLDivElement | null>(null);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
   const [acceleration, setAcceleration] =
@@ -426,6 +542,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [waveforms, setWaveforms] = useState<Record<string, WaveformData>>(
     {},
   );
+  const [filmstrips, setFilmstrips] = useState<Record<string, string[]>>({});
   const [exportQueueOpen, setExportQueueOpen] = useState(false);
   const [exportPreview, setExportPreview] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("Proyecto sin título");
@@ -451,6 +568,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const thumbLoadingRef = useRef<Set<string>>(new Set());
   const thumbAttemptedRef = useRef<Set<string>>(new Set());
   const waveformRequestedRef = useRef<Set<string>>(new Set());
+  const filmstripRequestedRef = useRef<Set<string>>(new Set());
   const importPathsRef = useRef<(paths: string[], place: boolean) => Promise<void>>(
     async () => {},
   );
@@ -531,12 +649,64 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     try {
       window.localStorage.setItem(
         EDITOR_PREFS_KEY,
-        JSON.stringify({ previewResolution, toolsMode }),
+        JSON.stringify({ previewResolution, toolsMode, clipLook }),
       );
     } catch {
       // Sin persistencia local disponible.
     }
-  }, [previewResolution, toolsMode]);
+  }, [clipLook, previewResolution, toolsMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        EDITOR_LAYOUT_KEY,
+        JSON.stringify({ timelineHeight, previewFocus }),
+      );
+    } catch {
+      // Sin persistencia local disponible.
+    }
+  }, [previewFocus, timelineHeight]);
+
+  // Divisor entre vista previa y timeline: arrastrar hacia abajo da más
+  // altura a la vista previa; doble clic vuelve al reparto por defecto.
+  const beginTimelineResize = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) {
+        return;
+      }
+      const view = editorViewRef.current;
+      const timeline = view?.querySelector<HTMLElement>(".editor-timeline");
+      const main = view?.querySelector<HTMLElement>(".editor-main");
+      if (!view || !timeline || !main) {
+        return;
+      }
+      event.preventDefault();
+      const startY = event.clientY;
+      const startHeight = timeline.getBoundingClientRect().height;
+      const available =
+        startHeight + main.getBoundingClientRect().height - PREVIEW_MIN_HEIGHT;
+      const maxHeight = Math.max(TIMELINE_MIN_HEIGHT, available);
+      view.classList.add("is-resizing-split");
+      const move = (moveEvent: PointerEvent) => {
+        const next = startHeight - (moveEvent.clientY - startY);
+        setTimelineHeight(
+          Math.round(
+            Math.min(maxHeight, Math.max(TIMELINE_MIN_HEIGHT, next)),
+          ),
+        );
+      };
+      const up = () => {
+        view.classList.remove("is-resizing-split");
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!settingsMenuOpen) {
@@ -811,7 +981,16 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [pausePlayback],
   );
 
-  const handlePlaybackTime = useCallback((time: number) => {
+  const handlePlaybackTime = useCallback((time: number, urgent?: boolean) => {
+    if (playingRef.current && !urgent) {
+      // Durante la reproducción el resto del editor (inspector, línea de
+      // tiempo) se actualiza como transición interrumpible: React cede el
+      // hilo principal y nunca bloquea un fotograma de la vista previa.
+      startTransition(() => {
+        setCurrentTime(time);
+      });
+      return;
+    }
     setCurrentTime(time);
   }, []);
 
@@ -3183,20 +3362,26 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [],
   );
 
-  // La app siempre arranca con un proyecto en blanco en el Editor: no se
-  // restaura el proyecto de la sesión anterior.
+  // La app arranca con un proyecto en blanco en el Editor; solo se recupera
+  // el de esta misma sesión si la ventana se recarga.
   useEffect(() => {
-    const next = createDefaultProject();
+    const session = loadEditorSession();
+    const next = session?.project ?? createDefaultProject();
     reset(next);
     setNameDraft(next.name);
     setLoaded(true);
     loadedRef.current = true;
-    setActiveTrackId(next.videoTracks[0]?.id ?? "V1");
-    setSelectedClipId(null);
+    const first = [...next.clips].sort(
+      (left, right) => left.startSec - right.startSec,
+    )[0];
+    setActiveTrackId(first?.trackId ?? next.videoTracks[0]?.id ?? "V1");
+    setSelectedClipId(first?.id ?? null);
     setSelectedAudioClipId(null);
     setSelectedTitleId(null);
     setSelectedGraphicId(null);
-    setCurrentTime(0);
+    const time = Math.min(session?.currentTime ?? 0, projectDuration(next));
+    currentTimeRef.current = time;
+    setCurrentTime(time);
 
     const pending = pendingPathsRef.current.splice(0);
     if (pending.length > 0) {
@@ -3208,6 +3393,39 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       void applyStudioAudioRef.current(pendingAudio);
     }
   }, [reset]);
+
+  // Guarda el proyecto de la sesión poco después de cada cambio, y también
+  // al recargar o cerrar la ventana para no perder el último.
+  const latestProjectRef = useRef(project);
+  latestProjectRef.current = project;
+  useEffect(() => {
+    if (!loaded) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      saveEditorSession({
+        project,
+        currentTime: currentTimeRef.current,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [loaded, project]);
+  useEffect(() => {
+    if (!loaded) {
+      return;
+    }
+    const flush = () =>
+      saveEditorSession({
+        project: latestProjectRef.current,
+        currentTime: currentTimeRef.current,
+      });
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      // El editor se desmonta (cambio de código, error): guardar ya.
+      flush();
+    };
+  }, [loaded]);
 
   useEffect(() => {
     if (!loaded) {
@@ -3281,6 +3499,49 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       disposed = true;
     };
   }, [loaded, project.assets, thumbnails]);
+
+  // Fotogramas de cada video para la pista de la timeline, de uno en uno
+  // para no competir con las miniaturas y los proxies.
+  useEffect(() => {
+    if (!loaded) {
+      return;
+    }
+    const pending = project.assets.filter(
+      (asset) =>
+        asset.kind === "video" &&
+        !missing.has(asset.id) &&
+        !filmstripRequestedRef.current.has(asset.id),
+    );
+    if (pending.length === 0) {
+      return;
+    }
+    for (const asset of pending) {
+      filmstripRequestedRef.current.add(asset.id);
+    }
+    let disposed = false;
+    void (async () => {
+      for (const asset of pending) {
+        if (disposed) {
+          filmstripRequestedRef.current.delete(asset.id);
+          continue;
+        }
+        try {
+          const frames = await invoke<string[]>("generate_filmstrip", {
+            path: asset.path,
+            count: 32,
+          });
+          if (Array.isArray(frames) && frames.length > 0) {
+            setFilmstrips((current) => ({ ...current, [asset.id]: frames }));
+          }
+        } catch {
+          filmstripRequestedRef.current.delete(asset.id);
+        }
+      }
+    })();
+    return () => {
+      disposed = true;
+    };
+  }, [loaded, missing, project.assets]);
 
   useEffect(() => {
     if (!loaded) {
@@ -3705,7 +3966,17 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   }
 
   return (
-    <div className={`editor-view ${dragging ? "is-drop-target" : ""}`}>
+    <div
+      ref={editorViewRef}
+      className={`editor-view ${dragging ? "is-drop-target" : ""} ${
+        previewFocus ? "is-preview-focus" : ""
+      }`}
+      style={
+        timelineHeight != null
+          ? ({ "--timeline-max-h": `${timelineHeight}px` } as CSSProperties)
+          : undefined
+      }
+    >
       <header className="editor-toolbar">
         <div className="editor-title-block">
           <span className="editor-eyebrow">Editor multipista</span>
@@ -3857,6 +4128,109 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
                 </div>
 
                 <div className="editor-settings-section">
+                  <div className="editor-settings-title">Pista de video</div>
+                  <div className="segmented editor-settings-segmented">
+                    <button
+                      type="button"
+                      className={clipLook.mode === "frames" ? "is-active" : ""}
+                      onClick={() =>
+                        setClipLook((look) => ({ ...look, mode: "frames" }))
+                      }
+                    >
+                      Fotogramas
+                    </button>
+                    <button
+                      type="button"
+                      className={clipLook.mode === "color" ? "is-active" : ""}
+                      onClick={() =>
+                        setClipLook((look) => ({ ...look, mode: "color" }))
+                      }
+                    >
+                      Color sólido
+                    </button>
+                  </div>
+                  {clipLook.mode === "frames" ? (
+                    <>
+                      <label className="editor-settings-row editor-clip-brightness">
+                        <span>Brillo</span>
+                        <input
+                          type="range"
+                          min={40}
+                          max={200}
+                          step={5}
+                          value={clipLook.brightness}
+                          onChange={(event) =>
+                            setClipLook((look) => ({
+                              ...look,
+                              brightness: Number(event.target.value),
+                            }))
+                          }
+                          aria-label="Brillo de los fotogramas de la pista"
+                        />
+                        <span>{clipLook.brightness} %</span>
+                      </label>
+                      <div className="editor-settings-row">
+                        <span className="field-note">
+                          Aclara u oscurece los fotogramas de los clips.
+                        </span>
+                        <button
+                          type="button"
+                          className="secondary-button compact"
+                          disabled={clipLook.brightness === 100}
+                          onClick={() =>
+                            setClipLook((look) => ({ ...look, brightness: 100 }))
+                          }
+                        >
+                          Normal
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="editor-clip-colors">
+                        {CLIP_COLORS.map((color) => (
+                          <button
+                            key={color}
+                            type="button"
+                            className={`editor-clip-swatch ${
+                              clipLook.color.toLowerCase() === color
+                                ? "is-selected"
+                                : ""
+                            }`}
+                            style={{ background: color }}
+                            aria-label={`Color ${color}`}
+                            aria-pressed={clipLook.color.toLowerCase() === color}
+                            onClick={() =>
+                              setClipLook((look) => ({ ...look, color }))
+                            }
+                          />
+                        ))}
+                        <label
+                          className="editor-clip-swatch is-custom"
+                          title="Elegir otro color"
+                        >
+                          <input
+                            type="color"
+                            value={clipLook.color}
+                            onChange={(event) =>
+                              setClipLook((look) => ({
+                                ...look,
+                                color: event.target.value,
+                              }))
+                            }
+                            aria-label="Elegir otro color"
+                          />
+                        </label>
+                      </div>
+                      <div className="field-note">
+                        Los clips se muestran con este color en lugar de los
+                        fotogramas.
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className="editor-settings-section">
                   <div className="editor-settings-title">Herramientas</div>
                   <div className="segmented editor-settings-segmented">
                     <button
@@ -3962,6 +4336,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           onEnded={handlePlaybackEnded}
           onError={handlePlaybackError}
           onEditCanvas={() => setCanvasOpen(true)}
+          previewFocus={previewFocus}
+          onTogglePreviewFocus={() => setPreviewFocus((value) => !value)}
           onPlaybackBlocked={handlePlaybackBlocked}
           onPlaybackReady={handlePlaybackReady}
           onProxyPlay={handleProxyPlay}
@@ -3996,6 +4372,15 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
 
       {leftSlot && createPortal(libraryPanel, leftSlot)}
       {rightSlot && createPortal(inspectorPanel, rightSlot)}
+      <div
+        className="editor-split-handle"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Cambiar el tamaño de la vista previa y la timeline"
+        title="Arrastra para repartir el espacio · doble clic para restablecer"
+        onPointerDown={beginTimelineResize}
+        onDoubleClick={() => setTimelineHeight(null)}
+      />
       <EditorTimeline
         project={project}
         selectedClipId={selectedClipId}
@@ -4010,6 +4395,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         fps={project.canvas.fps}
         thumbnails={thumbnails}
         waveforms={waveforms}
+        filmstrips={filmstrips}
+        clipLook={clipLook}
         missing={missing}
         onSelectClip={selectClip}
         onSelectAudioClip={selectAudioClip}

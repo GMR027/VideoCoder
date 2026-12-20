@@ -384,9 +384,10 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   arrastrar y redimensionar directamente sobre el canvas, manteniendo la
   relación de aspecto del video.
 - **Estirar y encoger**: arrastra cualquiera de los dos bordes de un clip de
-  video o audio. Al encogerlo se recorta; al estirarlo se reproduce más lento,
-  hasta **0.25×**. Con `Mayús`, estirar recupera el material recortado sin
-  cambiar la velocidad. En imágenes, títulos y gráficos cambia la duración.
+  video o audio. Al encogerlo se recorta; al estirarlo se recupera el material
+  recortado sin cambiar la velocidad, hasta el principio o el final del archivo.
+  Con `Mayús`, estirar reproduce más lento, hasta **0.25×**. En imágenes,
+  títulos y gráficos cambia la duración.
 - **Reacomodo automático**: al mover un clip de video sobre otro de la misma
   pista, se inserta antes o después y los demás le dejan sitio. Al estirarlo,
   los siguientes se desplazan. En un espacio libre no se mueve nada más, y los

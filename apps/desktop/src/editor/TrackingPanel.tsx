@@ -1,4 +1,4 @@
-import type { MouseEvent } from "react";
+import { useState, type MouseEvent } from "react";
 import {
   IconCheck,
   IconEye,
@@ -8,6 +8,7 @@ import {
 } from "../components/Icons";
 import { formatTimecode } from "../lib/format";
 import { TrackerContentControls } from "./TrackerContentControls";
+import { addKey, keyAt, neighbourKey, removeKey } from "./tracking";
 import type { TrackerEditMode } from "./TrackingOverlay";
 import type {
   EditorAsset,
@@ -76,6 +77,9 @@ export const TRACKER_SHAPES: Array<{
   { kind: "path", label: "Trazo libre", hint: "Dibuja el contorno sin soltar" },
 ];
 
+/** Saltos del cabezal para colocar la zona cada tantos fotogramas. */
+const FRAME_STEPS = [1, 2, 5, 10, 15, 30];
+
 const ISSUE_TEXT: Partial<Record<TrackStop, string>> = {
   lost: "Se perdió la zona: algo la tapa o cambió demasiado.",
   outOfFrame: "La zona salió de cuadro.",
@@ -100,6 +104,11 @@ export function TrackingPanel({
       : null;
   const freeform =
     tracker?.shape.kind === "polygon" || tracker?.shape.kind === "path";
+  const fps = Math.max(
+    1,
+    assets.find((asset) => asset.id === clip.assetId)?.fps || 30,
+  );
+  const [frameStep, setFrameStep] = useState(5);
   const drawHint = TRACKER_SHAPES.find(
     (shape) => shape.kind === controls.drawing,
   )?.hint;
@@ -152,9 +161,7 @@ export function TrackingPanel({
                   onClick={() => controls.onSelect(item.id)}
                 >
                   <strong>{item.name}</strong>
-                  <span>
-                    {item.samples.length > 0 ? "Con seguimiento" : "Fija"}
-                  </span>
+                  <span>{trackerStatus(item)}</span>
                 </button>
                 <button
                   type="button"
@@ -337,6 +344,19 @@ export function TrackingPanel({
             onSeek={controls.onSeekSource}
           />
 
+          <KeyControls
+            tracker={tracker}
+            sourceTime={sourceTime}
+            from={clip.trimStartSec}
+            to={clip.trimEndSec}
+            fps={fps}
+            frameStep={frameStep}
+            disabled={!playheadInside || working}
+            onFrameStep={setFrameStep}
+            onChange={controls.onChange}
+            onSeek={controls.onSeekSource}
+          />
+
           <div className="tracking-range">
             <button
               type="button"
@@ -395,6 +415,150 @@ export function TrackingPanel({
           onPickFile={controls.onPickFile}
         />
       )}
+    </div>
+  );
+}
+
+function trackerStatus(tracker: EditorTracker): string {
+  const { samples } = tracker;
+  if (samples.length === 0) {
+    return "Fija";
+  }
+  const keys = samples.filter((sample) => sample.manual).length;
+  if (keys === samples.length) {
+    return keys === 1 ? "1 clave" : `Animada · ${keys} claves`;
+  }
+  return keys > 1 ? `Con seguimiento · ${keys} claves` : "Con seguimiento";
+}
+
+/**
+ * Claves a mano: mover la zona en un fotograma crea una; entre dos claves la
+ * zona se anima sola. Los saltos de N fotogramas sirven para colocarla a
+ * intervalos regulares.
+ */
+function KeyControls({
+  tracker,
+  sourceTime,
+  from,
+  to,
+  fps,
+  frameStep,
+  disabled,
+  onFrameStep,
+  onChange,
+  onSeek,
+}: {
+  tracker: EditorTracker;
+  sourceTime: number;
+  from: number;
+  to: number;
+  fps: number;
+  frameStep: number;
+  disabled: boolean;
+  onFrameStep: (step: number) => void;
+  onChange: (tracker: EditorTracker) => void;
+  onSeek: (sourceSec: number) => void;
+}) {
+  const halfFrame = 0.5 / fps;
+  const current = keyAt(tracker, sourceTime, halfFrame);
+  const inRange = (time: number) => time >= from - 1e-4 && time <= to + 1e-4;
+  const previous = neighbourKey(
+    tracker.samples,
+    sourceTime - halfFrame,
+    "backward",
+  );
+  const next = neighbourKey(tracker.samples, sourceTime + halfFrame, "forward");
+  const keys = tracker.samples.filter(
+    (sample) => sample.manual && inRange(sample.timeSec),
+  ).length;
+  const frame = Math.round(sourceTime * fps);
+  const stepTo = (frames: number) =>
+    onSeek(
+      Math.max(from, Math.min(to - 1 / fps, (frame + frames) / fps)),
+    );
+
+  return (
+    <div className="tracking-keys">
+      <div className="tracking-keys-head">
+        <span>Fotogramas clave</span>
+        <span>{keys > 0 ? `${keys} en el clip` : "Ninguno"}</span>
+      </div>
+      <div className="tracking-range">
+        <button
+          type="button"
+          className="secondary-button compact"
+          disabled={disabled || !previous || !inRange(previous.timeSec)}
+          onClick={() => previous && onSeek(previous.timeSec)}
+          title="Ir a la clave anterior"
+        >
+          ◀ Clave
+        </button>
+        <button
+          type="button"
+          className={`${current ? "secondary-button" : "primary-button"} compact`}
+          disabled={disabled}
+          onClick={() =>
+            onChange(
+              current
+                ? removeKey(tracker, sourceTime, halfFrame)
+                : addKey(tracker, sourceTime),
+            )
+          }
+          title={
+            current
+              ? "Quitar la clave de este fotograma"
+              : "Fijar aquí la posición actual de la zona"
+          }
+        >
+          {current ? "Quitar clave" : "Añadir clave"}
+        </button>
+        <button
+          type="button"
+          className="secondary-button compact"
+          disabled={disabled || !next || !inRange(next.timeSec)}
+          onClick={() => next && onSeek(next.timeSec)}
+          title="Ir a la clave siguiente"
+        >
+          Clave ▶
+        </button>
+      </div>
+      <div className="tracking-range">
+        <button
+          type="button"
+          className="secondary-button compact"
+          disabled={disabled}
+          onClick={() => stepTo(-frameStep)}
+          title={`Retroceder ${frameStep} fotograma${frameStep === 1 ? "" : "s"}`}
+        >
+          − {frameStep}
+        </button>
+        <select
+          className="tracking-step"
+          value={frameStep}
+          aria-label="Fotogramas por salto"
+          onChange={(event) => onFrameStep(Number(event.target.value))}
+        >
+          {FRAME_STEPS.map((step) => (
+            <option key={step} value={step}>
+              {step === 1 ? "1 fotograma" : `${step} fotogramas`}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className="secondary-button compact"
+          disabled={disabled}
+          onClick={() => stepTo(frameStep)}
+          title={`Avanzar ${frameStep} fotograma${frameStep === 1 ? "" : "s"}`}
+        >
+          + {frameStep}
+        </button>
+      </div>
+      <p className="field-note">
+        {tracker.samples.length === 0
+          ? "Pulsa «Añadir clave» para animar la zona a mano: luego muévela en otro fotograma y se animará entre las dos posiciones."
+          : "Mueve o escala la zona sobre el video para crear una clave. Entre dos claves la zona se anima sola; «Adelante» desde una clave sigue el objeto hasta la siguiente."}
+      </p>
     </div>
   );
 }

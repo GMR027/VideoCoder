@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import type {
@@ -16,6 +17,8 @@ import type {
   WaveformData,
 } from "./types";
 import { AudioWaveform } from "./AudioWaveform";
+import { ClipFilmstrip } from "./ClipFilmstrip";
+import { playheadClock } from "./playheadClock";
 import {
   audioClipDuration,
   audioClipEnd,
@@ -70,6 +73,8 @@ type Props = {
   fps: number;
   thumbnails: Record<string, string>;
   waveforms: Record<string, WaveformData>;
+  filmstrips: Record<string, string[]>;
+  clipLook: ClipLook;
   missing: Set<string>;
   onSelectClip: (clipId: string) => void;
   onSelectAudioClip: (clipId: string) => void;
@@ -160,8 +165,34 @@ type FadeDragState = {
 
 const EPSILON_SEC = 0.001;
 const RESIZE_HINT =
-  "Encoge para recortar o estira para ralentizar. Con Mayús, estirar recupera lo recortado.";
+  "Encoge para recortar o estira para recuperar lo recortado. Con Mayús, estirar ralentiza.";
 const RULER_HEIGHT = 30;
+/** Cómo se ven los clips de la pista de video (Ajustes del editor). */
+export type ClipLook = {
+  mode: "frames" | "color";
+  /** Brillo de los fotogramas, en % (100 = normal). */
+  brightness: number;
+  color: string;
+};
+
+export const DEFAULT_CLIP_LOOK: ClipLook = {
+  mode: "frames",
+  brightness: 100,
+  color: "#3d6f8f",
+};
+
+/** Color claro: el nombre del clip pasa a texto oscuro. */
+function isLightColor(hex: string): boolean {
+  const value = /^#([0-9a-f]{6})$/i.exec(hex)?.[1];
+  if (!value) {
+    return false;
+  }
+  const [r, g, b] = [0, 2, 4].map(
+    (at) => parseInt(value.slice(at, at + 2), 16) / 255,
+  );
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.6;
+}
+
 const TRACK_HEIGHT = 48;
 // Más alta: los controles del clip van entre los tiradores de imagen y audio.
 const VIDEO_TRACK_HEIGHT = 62;
@@ -180,6 +211,8 @@ export function EditorTimeline({
   fps,
   thumbnails,
   waveforms,
+  filmstrips,
+  clipLook,
   missing,
   onSelectClip,
   onSelectAudioClip,
@@ -211,6 +244,12 @@ export function EditorTimeline({
   onToggleClipMuted,
   onZoomChange,
 }: Props) {
+  const solidClips = clipLook.mode === "color";
+  const lightClips = isLightColor(clipLook.color);
+  const mediaFilter =
+    Math.abs(clipLook.brightness - 100) > 0.5
+      ? `brightness(${clipLook.brightness / 100})`
+      : undefined;
   const projectRef = useRef(project);
   const currentTimeRef = useRef(currentTime);
   const sectionRef = useRef<HTMLElement>(null);
@@ -309,23 +348,54 @@ export function EditorTimeline({
     zoomAnchorRef.current = null;
   }, [pxPerSec]);
 
+  // Durante la reproducción el cabezal sigue al reloj del motor en cada
+  // fotograma, escribiendo el DOM directamente: React solo recibe el tiempo
+  // unas pocas veces por segundo y no hace falta re-renderizar la línea de
+  // tiempo para que el cabezal se mueva con fluidez.
+  const playheadRef = useRef<HTMLDivElement>(null);
+  const frozenPlayheadRef = useRef<number | null>(null);
+  if (playing) {
+    if (frozenPlayheadRef.current === null) {
+      frozenPlayheadRef.current = currentTime * pxPerSec;
+    }
+  } else {
+    frozenPlayheadRef.current = null;
+  }
+  const playheadLeft = playing
+    ? (frozenPlayheadRef.current ?? currentTime * pxPerSec)
+    : currentTime * pxPerSec;
+
   useEffect(() => {
     if (!playing) {
       return;
     }
-    const element = scrollRef.current;
-    if (!element) {
-      return;
+    const follow = (time: number) => {
+      const x = time * pxPerSec;
+      const head = playheadRef.current;
+      if (head) {
+        head.style.left = `${x}px`;
+      }
+      const element = scrollRef.current;
+      if (!element) {
+        return;
+      }
+      const margin = 40;
+      if (
+        x < element.scrollLeft + margin ||
+        x > element.scrollLeft + element.clientWidth - margin
+      ) {
+        element.scrollLeft = Math.max(0, x - element.clientWidth * 0.3);
+      }
+    };
+    if (playheadClock.playing()) {
+      follow(playheadClock.time());
     }
-    const x = currentTime * pxPerSec;
-    const margin = 40;
-    if (
-      x < element.scrollLeft + margin ||
-      x > element.scrollLeft + element.clientWidth - margin
-    ) {
-      element.scrollLeft = Math.max(0, x - element.clientWidth * 0.3);
-    }
-  }, [currentTime, playing, pxPerSec]);
+    return playheadClock.subscribe((time, clockPlaying) => {
+      if (clockPlaying) {
+        follow(time);
+      }
+    });
+  }, [playing, pxPerSec]);
 
   const totalSec = timelineWidthSec(project);
   const contentWidth = Math.max(240, totalSec * pxPerSec);
@@ -591,7 +661,7 @@ export function EditorTimeline({
         pxPerSec,
       );
       onArrangeClips(
-        resizeVideoClip(base, clip.id, side, edge, moveEvent.shiftKey),
+        resizeVideoClip(base, clip.id, side, edge, !moveEvent.shiftKey),
       );
     });
   };
@@ -615,7 +685,7 @@ export function EditorTimeline({
         clip.id,
         side,
         edge,
-        moveEvent.shiftKey,
+        !moveEvent.shiftKey,
       );
       if (resized) {
         onResizeAudioClip(resized);
@@ -943,6 +1013,11 @@ export function EditorTimeline({
         panning ? "is-panning" : ""
       }`}
       ref={sectionRef}
+      style={
+        mediaFilter
+          ? ({ "--clip-media-filter": mediaFilter } as CSSProperties)
+          : undefined
+      }
     >
       <div className="editor-timeline-toolbar">
         <div className="timeline-toolbar-left">
@@ -1265,11 +1340,16 @@ export function EditorTimeline({
                             missing.has(clip.assetId) ? "is-missing" : ""
                           } ${track.locked ? "is-locked" : ""} ${
                             clip.muted ? "is-muted" : ""
+                          } ${solidClips ? "is-solid" : ""} ${
+                            solidClips && lightClips ? "is-light" : ""
                           }`}
                           key={clip.id}
                           style={{
                             left: clip.startSec * pxPerSec,
                             width,
+                            ...(solidClips
+                              ? { background: clipLook.color }
+                              : {}),
                           }}
                           title={`${asset?.name ?? "Clip"} · ${formatTimecode(
                             clip.startSec,
@@ -1290,12 +1370,24 @@ export function EditorTimeline({
                           }}
                           onPointerDown={(event) => beginClipDrag(event, clip)}
                         >
-                          {thumbnails[clip.assetId] && (
-                            <img
-                              className="timeline-clip-thumb"
-                              src={thumbnails[clip.assetId]}
-                              alt=""
+                          {solidClips ? null : asset?.kind === "video" &&
+                            filmstrips[clip.assetId]?.length ? (
+                            <ClipFilmstrip
+                              clip={clip}
+                              asset={asset}
+                              frames={filmstrips[clip.assetId]}
+                              clipLengthSec={clipLength}
+                              widthPx={width}
+                              heightPx={VIDEO_TRACK_HEIGHT - 12}
                             />
+                          ) : (
+                            thumbnails[clip.assetId] && (
+                              <img
+                                className="timeline-clip-thumb"
+                                src={thumbnails[clip.assetId]}
+                                alt=""
+                              />
+                            )
                           )}
                           <div className="timeline-clip-shade" />
                           <div
@@ -1684,6 +1776,7 @@ export function EditorTimeline({
                             assetDurationSec={asset?.durationSec ?? clipLength}
                             trimStartSec={clip.trimStartSec}
                             trimEndSec={clip.trimEndSec}
+                            bars={Math.round(clipWidth / 3)}
                           />
                           <span className="timeline-audio-name">
                             {asset?.name ?? "Audio no encontrado"}
@@ -1831,8 +1924,9 @@ export function EditorTimeline({
               </div>
 
               <div
+                ref={playheadRef}
                 className="timeline-playhead"
-                style={{ left: currentTime * pxPerSec }}
+                style={{ left: playheadLeft }}
               >
                 <span className="timeline-playhead-handle" />
               </div>
