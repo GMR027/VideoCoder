@@ -269,7 +269,13 @@ pub fn build_preview_proxy_args(
             ]);
             push_timing(&mut args, spec);
             args.extend(["-i".into(), spec.path.to_string()]);
-            args.extend(["-vf".into(), format!("scale_vaapi=w=-2:h={height}")]);
+            // `format=nv12` fuerza 8 bits en la superficie VA-API: las fuentes
+            // AV1/HEVC de 10 bits decodifican en GPU a P010 y `h264_vaapi` no
+            // acepta ese formato, lo que hacía caer el proxy a decodificación CPU.
+            args.extend([
+                "-vf".into(),
+                format!("scale_vaapi=w=-2:h={height}:format=nv12"),
+            ]);
         }
         PreviewPipelineKind::AmdVaapiUpload => {
             let device = backend.device.as_deref().unwrap_or("/dev/dri/renderD128");
@@ -981,7 +987,7 @@ mod tests {
         assert!(contains_pair(&args, "-vaapi_device", "/dev/dri/renderD128"));
         assert!(contains_pair(&args, "-hwaccel", "vaapi"));
         assert!(contains_pair(&args, "-c:v", "h264_vaapi"));
-        assert!(args.iter().any(|arg| arg == "scale_vaapi=w=-2:h=1080"));
+        assert!(args.iter().any(|arg| arg == "scale_vaapi=w=-2:h=1080:format=nv12"));
     }
 
     #[test]
