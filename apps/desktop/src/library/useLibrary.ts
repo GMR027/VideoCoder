@@ -6,11 +6,12 @@ import {
 } from "./library";
 
 /**
- * Carga la biblioteca permanente y se mantiene al día cuando se importan o
- * eliminan recursos en cualquier parte de la app.
+ * Carga la biblioteca permanente y se mantiene al día cuando se importan,
+ * mueven o eliminan recursos en cualquier parte de la app.
  */
 export function useLibrary(active: boolean) {
   const [items, setItems] = useState<LibraryItem[]>([]);
+  const [folders, setFolders] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestRef = useRef(0);
@@ -22,7 +23,8 @@ export function useLibrary(active: boolean) {
     try {
       const next = await libraryScan();
       if (requestRef.current === requestId) {
-        setItems(next);
+        setItems(next.items);
+        setFolders(next.folders);
         setError(null);
       }
     } catch (reason) {
@@ -46,5 +48,5 @@ export function useLibrary(active: boolean) {
     });
   }, [active, reload]);
 
-  return { items, loading, error, reload };
+  return { items, folders, loading, error, reload };
 }

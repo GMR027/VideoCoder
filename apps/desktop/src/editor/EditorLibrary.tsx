@@ -26,9 +26,12 @@ import {
 import { formatBytes, formatTimecode } from "../lib/format";
 import { MIN_CLIP_SEC } from "./project";
 import { EditorLayers } from "./EditorLayers";
+import { TelegramStickerDialog } from "./TelegramStickerDialog";
 import {
+  LIBRARY_DEFAULT_FOLDER,
   isInsideLibrary,
   isSvgLibraryItem,
+  libraryFolderLabel,
   libraryKindLabel,
 } from "../library/library";
 import { useLibrary } from "../library/useLibrary";
@@ -103,6 +106,9 @@ export function EditorLibrary({
   const [libraryThumbs, setLibraryThumbs] = useState<Record<string, string>>(
     {},
   );
+  const [telegramOpen, setTelegramOpen] = useState(false);
+  const [convertingSticker, setConvertingSticker] = useState(false);
+  const [stickerError, setStickerError] = useState<string | null>(null);
   const libraryThumbAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!advanced && kind === "graphics") {
@@ -193,16 +199,47 @@ export function EditorLibrary({
           }`;
 
   const pickCustomSticker = async () => {
+    if (convertingSticker) {
+      return;
+    }
     const selected = await open({
       multiple: false,
       title: "Elegir sticker o imagen con transparencia",
       filters: [
-        { name: "Sticker", extensions: ["png", "webp", "svg", "gif", "apng", "jpg", "jpeg"] },
+        {
+          name: "Sticker (imagen, TGS, WebM)",
+          extensions: [
+            "png",
+            "webp",
+            "svg",
+            "gif",
+            "apng",
+            "jpg",
+            "jpeg",
+            "tgs",
+            "webm",
+          ],
+        },
       ],
     });
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (typeof path === "string" && path) {
-      onAddGraphic("sticker", { assetPath: path });
+      setStickerError(null);
+      if (/\.(tgs|webm)$/i.test(path)) {
+        setConvertingSticker(true);
+        try {
+          const converted = await invoke<string>("sticker_convert_file", {
+            path,
+          });
+          onAddGraphic("sticker", { assetPath: converted });
+        } catch (reason) {
+          setStickerError(String(reason));
+        } finally {
+          setConvertingSticker(false);
+        }
+      } else {
+        onAddGraphic("sticker", { assetPath: path });
+      }
     }
   };
 
@@ -312,10 +349,30 @@ export function EditorLibrary({
                   type="button"
                   className="secondary-button compact"
                   onClick={() => void pickCustomSticker()}
+                  disabled={convertingSticker}
                 >
-                  <IconImage size={14} /> Sticker propio…
+                  {convertingSticker ? (
+                    <IconLoader size={14} className="spin" />
+                  ) : (
+                    <IconImage size={14} />
+                  )}{" "}
+                  {convertingSticker ? "Convirtiendo…" : "Sticker propio…"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button compact"
+                  onClick={() => setTelegramOpen(true)}
+                  title="Importar stickers y emojis personalizados de Telegram"
+                >
+                  <IconSpark size={14} /> Telegram…
                 </button>
               </div>
+              {stickerError && (
+                <div className="telegram-error">
+                  <IconWarning size={13} />
+                  <span>{stickerError}</span>
+                </div>
+              )}
 
               <div className="graphics-library-section">
                 <span className="graphics-library-title">Stickers</span>
@@ -525,6 +582,9 @@ export function EditorLibrary({
                         <div className="asset-meta">
                           {libraryKindLabel(item.kind)} ·{" "}
                           {formatBytes(item.sizeBytes)}
+                          {item.folder !== LIBRARY_DEFAULT_FOLDER[item.kind]
+                            ? ` · ${libraryFolderLabel(item.folder)}`
+                            : ""}
                         </div>
                       </div>
                       <button
@@ -700,6 +760,9 @@ export function EditorLibrary({
           </>
           )}
         </>
+      )}
+      {telegramOpen && (
+        <TelegramStickerDialog onClose={() => setTelegramOpen(false)} />
       )}
     </section>
   );

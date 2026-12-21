@@ -3,7 +3,11 @@ import { createPortal } from "react-dom";
 import type { StudioAsset, WaveformData } from "./types";
 import { formatBytes, formatTimecode } from "../lib/format";
 import { IconFolder, IconMusic, IconPause, IconPlay, IconPlus, IconScissors, IconTrash, IconUpload, IconVideo, IconX } from "../components/Icons";
-import { isInsideLibrary } from "../library/library";
+import {
+  LIBRARY_DEFAULT_FOLDER,
+  isInsideLibrary,
+  libraryFolderLabel,
+} from "../library/library";
 import { useLibrary } from "../library/useLibrary";
 
 type Props = {
@@ -164,6 +168,9 @@ export function StudioLibrary({
                       <div className="studio-asset-meta">
                         {isVideo ? "Video · solo audio" : "Audio"} ·{" "}
                         {formatBytes(item.sizeBytes)}
+                        {item.folder !== LIBRARY_DEFAULT_FOLDER[item.kind]
+                          ? ` · ${libraryFolderLabel(item.folder)}`
+                          : ""}
                       </div>
                     </div>
                     <div className="studio-asset-actions">

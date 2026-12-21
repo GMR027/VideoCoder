@@ -526,6 +526,17 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   biblioteca. Se tratan como clips de imagen con su duración real y se repiten
   en bucle si se extienden; el MP4 exportado conserva la animación. En la
   vista previa se dibuja el fotograma animado del elemento.
+- **Stickers de Telegram**: en **Gráficos**, el botón **Telegram…** permite
+  pegar el enlace de un pack público (`t.me/addstickers/...` o
+  `t.me/addemoji/...` para emojis personalizados) y un token de bot de
+  @BotFather (se guarda solo en el `settings.json` del equipo). Muestra las
+  miniaturas del pack, deja elegir cuáles importar con barra de progreso y los
+  guarda en `Biblioteca/imagenes/Telegram/<pack>/` convertidos a **WebP
+  animado** con transparencia, disponibles como stickers en cualquier
+  proyecto. Los WebP estáticos se conservan tal cual; los `.tgs` (Lottie
+  comprimido con gzip) se rasterizan con rlottie y los `.webm` VP9 con alfa se
+  decodifican con `libvpx-vp9` antes de pasar por FFmpeg. **Sticker propio…**
+  también acepta `.tgs` y `.webm` sueltos y hace la misma conversión.
 - **Chroma key**: por clip se puede activar **Quitar fondo por color** con
   color clave (verde, azul o personalizado), similitud, suavizado y despill.
   La vista previa procesa el canal alfa por píxel y la exportación usa
@@ -575,14 +586,24 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
 
 La pestaña **Biblioteca** guarda recursos reutilizables entre proyectos en
 `~/Vídeos/VC/Biblioteca` (o `~/Videos/VC/Biblioteca` si no existe `~/Vídeos`),
-organizados en `videos/`, `imagenes/`, `audio/`, `luts/` y
-`fuentes/`.
+con carpetas base `videos/`, `imagenes/`, `audio/`, `luts/` y `fuentes/`.
 
+- **Carpetas y subcarpetas**: desde la pestaña Biblioteca se navega por la
+  carpeta raíz y sus subcarpetas con migas de pan. **Nueva carpeta** crea una
+  subcarpeta dentro de la carpeta actual; las carpetas de usuario se pueden
+  renombrar o eliminar cuando están vacías (las carpetas base de tipo están
+  reservadas). Un recurso se cambia de carpeta con el botón de carpeta de su
+  tarjeta (**Mover a…**). Se pueden mezclar tipos dentro de una misma carpeta
+  (por ejemplo `Biblioteca/Boda 2026/` con videos, fotos y audio).
 - **Importar archivos**, **Importar carpeta** o arrastrar archivos a la pestaña
-  copia los recursos a la biblioteca; los originales no se mueven ni se borran.
-  Si ya existe un archivo con el mismo nombre se guarda como `nombre-1.ext`.
-  Formatos: video y audio actuales, imágenes JPG/PNG/WebP/GIF/APNG/SVG y LUTs
-  `.cube`.
+  copia los recursos en la carpeta que estés viendo; en la raíz se reparten
+  automáticamente por tipo en las carpetas base. Los originales no se mueven ni
+  se borran. Si ya existe un archivo con el mismo nombre se guarda como
+  `nombre-1.ext`. Formatos: video y audio actuales, imágenes
+  JPG/PNG/WebP/GIF/APNG/SVG, LUTs `.cube` y fuentes `.ttf`/`.otf`.
+- Los filtros por tipo y la búsqueda muestran resultados de toda la biblioteca
+  (incluidas las subcarpetas) con la carpeta de cada recurso indicada en la
+  tarjeta.
 - Desde cada tarjeta se puede añadir el recurso al Editor o a Estudio, abrirlo
   con el sistema o quitarlo de la biblioteca. La carpeta se puede abrir desde
   la propia cabecera.
@@ -590,7 +611,8 @@ organizados en `videos/`, `imagenes/`, `audio/`, `luts/` y
   Permanente** permite añadir recursos permanentes a la timeline con + o doble
   clic (se referencia el archivo guardado en `Biblioteca`). Los recursos del
   proyecto se pueden guardar en la biblioteca permanente con el botón de
-  guardar.
+  guardar; si el recurso está en una subcarpeta, su ruta se muestra en los
+  metadatos.
 - Las fuentes `.ttf` y `.otf` se eligen en **Editor → Título → Estilo → Fuente**,
   grupo **Biblioteca**. Cada grosor es un archivo independiente.
 - En **Editor → Color** se pueden aplicar LUTs de la biblioteca y guardar la

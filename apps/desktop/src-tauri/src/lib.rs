@@ -3,7 +3,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +49,7 @@ use vc_core::{
     studio_single_track_project, validate_editor_files, validate_editor_project,
     validate_studio_files, validate_studio_project,
 };
+use vc_core::telegram::StickerFileKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +71,9 @@ struct Settings {
     /// Mejoras de imagen al exportar.
     #[serde(default)]
     enhance: vc_core::quality::EnhanceOptions,
+    /// Token de bot de Telegram para importar stickers. Solo se guarda local.
+    #[serde(default)]
+    telegram_bot_token: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -87,6 +91,7 @@ impl Default for Settings {
             speed: SpeedMode::default(),
             quality_search: true,
             enhance: vc_core::quality::EnhanceOptions::default(),
+            telegram_bot_token: None,
         }
     }
 }
@@ -115,6 +120,438 @@ fn list_builtin_stickers(app: AppHandle) -> Result<Vec<StickerInfo>, String> {
         });
     }
     Ok(stickers)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramStickerView {
+    index: usize,
+    emoji: String,
+    width: u32,
+    height: u32,
+    is_animated: bool,
+    is_video: bool,
+    thumbnail_path: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramPackView {
+    name: String,
+    title: String,
+    sticker_type: String,
+    stickers: Vec<TelegramStickerView>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramImportResult {
+    imported: usize,
+    failed: usize,
+    folder: String,
+    errors: Vec<String>,
+}
+
+fn saved_telegram_token(app: &AppHandle) -> Option<String> {
+    let state = app.state::<AppState>();
+    let guard = state.settings.lock().unwrap();
+    guard
+        .telegram_bot_token
+        .clone()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn telegram_cache_key(value: &str, fallback: usize) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        .take(48)
+        .collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    let suffix = if cleaned.is_empty() {
+        format!("s{fallback}")
+    } else {
+        cleaned
+    };
+    format!("{:016x}-{suffix}", hasher.finish())
+}
+
+fn thumbnail_remote_extension(remote_path: &str) -> String {
+    match vc_core::telegram::remote_extension(remote_path).as_deref() {
+        Some(extension @ ("webp" | "jpg" | "jpeg" | "png")) => extension.to_string(),
+        _ => "webp".to_string(),
+    }
+}
+
+fn cached_thumbnail(directory: &Path, file_unique_id: &str, position: usize) -> Option<PathBuf> {
+    let key = telegram_cache_key(file_unique_id, position);
+    for extension in ["webp", "jpg", "jpeg", "png"] {
+        let candidate = directory.join(format!("{key}.{extension}"));
+        if candidate.is_file()
+            && fs::metadata(&candidate)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+                > 0
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn fetch_thumbnail(
+    token: &str,
+    sticker: &vc_core::telegram::TelegramSticker,
+    directory: &Path,
+    position: usize,
+) -> Option<PathBuf> {
+    let file_id = sticker.thumbnail_file_id.as_deref()?;
+    let remote = vc_core::telegram::telegram_get_file_path(token, file_id).ok()?;
+    let extension = thumbnail_remote_extension(&remote);
+    let key = telegram_cache_key(&sticker.file_unique_id, position);
+    let destination = directory.join(format!("{key}.{extension}"));
+    if destination.is_file()
+        && fs::metadata(&destination)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+            > 0
+    {
+        return Some(destination);
+    }
+    vc_core::telegram::telegram_download_file(token, &remote, &destination).ok()?;
+    Some(destination)
+}
+
+/// Devuelve el token de Telegram guardado (o null si no hay).
+#[tauri::command]
+fn telegram_get_token(state: State<AppState>) -> Option<String> {
+    state
+        .settings
+        .lock()
+        .unwrap()
+        .telegram_bot_token
+        .clone()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// Borra el token de Telegram guardado en este equipo.
+#[tauri::command]
+fn telegram_forget_token(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let mut guard = state.settings.lock().unwrap();
+    guard.telegram_bot_token = None;
+    save_settings(&app, &guard)
+}
+
+/// Busca un pack de stickers o de emojis personalizados y descarga sus
+/// miniaturas en la caché local para mostrarlas en el selector.
+#[tauri::command]
+async fn telegram_list_stickers(
+    app: AppHandle,
+    link: String,
+    token: Option<String>,
+) -> Result<TelegramPackView, String> {
+    let provided = token
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let resolved = provided.clone().or_else(|| saved_telegram_token(&app)).ok_or_else(|| {
+        "Falta el token del bot de Telegram. Créalo con @BotFather y pégalo aquí.".to_string()
+    })?;
+    vc_core::telegram::validate_telegram_token(&resolved).map_err(|error| error.to_string())?;
+    let thumbs_dir = cache_dir(&app, "telegram-thumbs")?;
+    let pack = tauri::async_runtime::spawn_blocking(move || -> Result<TelegramPackView, String> {
+        let name = vc_core::telegram::parse_sticker_set_name(&link).map_err(|error| error.to_string())?;
+        let set = vc_core::telegram::telegram_get_sticker_set(&resolved, &name)
+            .map_err(|error| error.to_string())?;
+        if set.stickers.is_empty() {
+            return Err("Ese pack no tiene stickers.".to_string());
+        }
+        let results: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; set.stickers.len()]);
+        let next = AtomicUsize::new(0);
+        let workers = 4usize.min(set.stickers.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let token = &resolved;
+                let stickers = &set.stickers;
+                let thumbs_dir = thumbs_dir.as_path();
+                let results = &results;
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let position = next.fetch_add(1, Ordering::Relaxed);
+                        if position >= stickers.len() {
+                            break;
+                        }
+                        let sticker = &stickers[position];
+                        let thumbnail = cached_thumbnail(thumbs_dir, &sticker.file_unique_id, position)
+                            .or_else(|| fetch_thumbnail(token, sticker, thumbs_dir, position));
+                        results.lock().unwrap()[position] =
+                            thumbnail.map(|path| path.to_string_lossy().to_string());
+                    }
+                });
+            }
+        });
+        let thumbnails = results.into_inner().unwrap_or_default();
+        let stickers = set
+            .stickers
+            .iter()
+            .enumerate()
+            .map(|(position, sticker)| TelegramStickerView {
+                index: sticker.index,
+                emoji: sticker.emoji.clone(),
+                width: sticker.width,
+                height: sticker.height,
+                is_animated: sticker.is_animated,
+                is_video: sticker.is_video,
+                thumbnail_path: thumbnails.get(position).cloned().flatten(),
+            })
+            .collect();
+        Ok(TelegramPackView {
+            name: set.name,
+            title: if set.title.is_empty() {
+                name
+            } else {
+                set.title
+            },
+            sticker_type: set.sticker_type,
+            stickers,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if let Some(token_to_save) = provided {
+        let state = app.state::<AppState>();
+        let mut guard = state.settings.lock().unwrap();
+        guard.telegram_bot_token = Some(token_to_save);
+        save_settings(&app, &guard)?;
+    }
+    Ok(pack)
+}
+
+fn sanitize_filename_part(raw: &str) -> String {
+    let mut cleaned = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        let forbidden = ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        if forbidden || ch.is_whitespace() {
+            pending_space = !cleaned.is_empty();
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(ch);
+    }
+    cleaned.trim().trim_matches('.').trim().to_string()
+}
+
+fn sanitize_pack_folder(title: &str, name: &str) -> String {
+    let from_title = sanitize_filename_part(title);
+    let base = if from_title.is_empty() {
+        sanitize_filename_part(name)
+    } else {
+        from_title
+    };
+    let base = if base.is_empty() {
+        "Pack".to_string()
+    } else {
+        base
+    };
+    let shortened: String = base.chars().take(60).collect();
+    let shortened = shortened.trim().to_string();
+    if shortened.is_empty() {
+        "Pack".to_string()
+    } else {
+        shortened
+    }
+}
+
+fn telegram_sticker_file_name(index: usize, emoji: &str, extension: &str) -> String {
+    let clean_emoji = sanitize_filename_part(emoji);
+    let clean_emoji: String = clean_emoji.chars().take(16).collect();
+    let clean_emoji = clean_emoji.trim();
+    if clean_emoji.is_empty() {
+        format!("{:02}.{extension}", index + 1)
+    } else {
+        format!("{:02} {clean_emoji}.{extension}", index + 1)
+    }
+}
+
+fn telegram_replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if destination.exists() {
+        let _ = fs::remove_file(destination);
+    }
+    match fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(source, destination)?;
+            let _ = fs::remove_file(source);
+            Ok(())
+        }
+    }
+}
+
+fn import_telegram_sticker(
+    token: &str,
+    sticker: &vc_core::telegram::TelegramSticker,
+    temporary_dir: &Path,
+    destination_dir: &Path,
+) -> Result<PathBuf, String> {
+    let remote = vc_core::telegram::telegram_get_file_path(token, &sticker.file_id)
+        .map_err(|error| error.to_string())?;
+    let remote_extension = vc_core::telegram::remote_extension(&remote);
+    let temporary_extension = remote_extension.clone().unwrap_or_else(|| "bin".to_string());
+    let temporary_path =
+        temporary_dir.join(format!("sticker-{}.{temporary_extension}", sticker.index));
+    vc_core::telegram::telegram_download_file(token, &remote, &temporary_path)
+        .map_err(|error| error.to_string())?;
+    let kind = vc_core::telegram::sticker_file_kind(&temporary_path);
+    let (source_path, final_extension) = match kind {
+        StickerFileKind::Tgs | StickerFileKind::WebM => {
+            let converted = temporary_dir.join(format!("sticker-{}.webp", sticker.index));
+            vc_core::telegram::convert_sticker_to_webp(&temporary_path, &converted)
+                .map_err(|error| error.to_string())?;
+            (converted, "webp".to_string())
+        }
+        StickerFileKind::Image => {
+            let extension = match remote_extension.as_deref() {
+                Some(value) if matches!(value, "webp" | "png" | "jpg" | "jpeg" | "gif" | "apng") => {
+                    value.to_string()
+                }
+                _ => "webp".to_string(),
+            };
+            (temporary_path.clone(), extension)
+        }
+        StickerFileKind::Other => {
+            return Err("El archivo del sticker tiene un formato no admitido.".to_string());
+        }
+    };
+    let name = telegram_sticker_file_name(sticker.index, &sticker.emoji, &final_extension);
+    let destination = destination_dir.join(name);
+    telegram_replace_file(&source_path, &destination).map_err(|error| error.to_string())?;
+    Ok(destination)
+}
+
+fn telegram_import_blocking(
+    app: &AppHandle,
+    pack_name: &str,
+    indices: &[usize],
+) -> Result<TelegramImportResult, String> {
+    if indices.is_empty() {
+        return Err("No hay stickers seleccionados para importar.".to_string());
+    }
+    let token = saved_telegram_token(app)
+        .ok_or_else(|| "Falta el token del bot de Telegram.".to_string())?;
+    let set = vc_core::telegram::telegram_get_sticker_set(&token, pack_name)
+        .map_err(|error| error.to_string())?;
+    let mut selected: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|index| *index < set.stickers.len())
+        .collect();
+    selected.sort_unstable();
+    selected.dedup();
+    if selected.is_empty() {
+        return Err("Ninguno de los stickers elegidos existe en el pack.".to_string());
+    }
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    let folder_name = sanitize_pack_folder(&set.title, &set.name);
+    let relative_folder = format!("imagenes/Telegram/{folder_name}");
+    let destination_dir = root.join("imagenes").join("Telegram").join(&folder_name);
+    fs::create_dir_all(&destination_dir).map_err(|error| error.to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let temporary_dir =
+        std::env::temp_dir().join(format!("vc-telegram-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&temporary_dir).map_err(|error| error.to_string())?;
+    let total = selected.len();
+    let mut imported = 0usize;
+    let mut errors = Vec::new();
+    for (position, sticker_index) in selected.iter().enumerate() {
+        let sticker = &set.stickers[*sticker_index];
+        let label = if sticker.emoji.trim().is_empty() {
+            format!("Sticker {}", sticker_index + 1)
+        } else {
+            format!("{} #{}", sticker.emoji, sticker_index + 1)
+        };
+        match import_telegram_sticker(&token, sticker, &temporary_dir, &destination_dir) {
+            Ok(_) => imported += 1,
+            Err(error) => errors.push(format!("{label}: {error}")),
+        }
+        let _ = app.emit(
+            "telegram-import-progress",
+            serde_json::json!({
+                "current": position + 1,
+                "total": total,
+                "label": label,
+            }),
+        );
+    }
+    let _ = fs::remove_dir_all(&temporary_dir);
+    Ok(TelegramImportResult {
+        imported,
+        failed: errors.len(),
+        folder: relative_folder,
+        errors,
+    })
+}
+
+/// Descarga los stickers elegidos, los convierte a WebP animado y los guarda
+/// en la Biblioteca permanente (`imagenes/Telegram/<pack>/`).
+#[tauri::command]
+async fn telegram_import_stickers(
+    app: AppHandle,
+    pack_name: String,
+    indices: Vec<usize>,
+) -> Result<TelegramImportResult, String> {
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        telegram_import_blocking(&app_for_task, &pack_name, &indices)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Convierte un `.tgs` o `.webm` local a WebP animado (cacheado) para
+/// añadirlo como sticker propio. Las imágenes normales se devuelven intactas.
+#[tauri::command]
+async fn sticker_convert_file(app: AppHandle, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = PathBuf::from(&path);
+        if !source.is_file() {
+            return Err("El archivo del sticker no existe.".to_string());
+        }
+        let kind = vc_core::telegram::sticker_file_kind(&source);
+        if !matches!(kind, StickerFileKind::Tgs | StickerFileKind::WebM) {
+            return Ok(path);
+        }
+        let directory = cache_dir(&app, "stickers-converted")?;
+        let key = artifact_key(&path, "webp")?;
+        let output = directory.join(format!("{key}.webp"));
+        if output.is_file() && fs::metadata(&output).map(|value| value.len()).unwrap_or(0) > 0 {
+            return Ok(output.to_string_lossy().to_string());
+        }
+        let temporary = directory.join(format!("{key}.part"));
+        match vc_core::telegram::convert_sticker_to_webp(&source, &temporary) {
+            Ok(()) => {
+                telegram_replace_file(&temporary, &output).map_err(|error| error.to_string())?;
+                Ok(output.to_string_lossy().to_string())
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                Err(error.to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn apply_plan_watermark(plan: &mut EncodePlan, settings: &Settings) {
@@ -3004,7 +3441,14 @@ fn get_settings(state: State<AppState>) -> Settings {
 }
 
 #[tauri::command]
-fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<(), String> {
+fn set_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    mut settings: Settings,
+) -> Result<(), String> {
+    if settings.telegram_bot_token.is_none() {
+        settings.telegram_bot_token = state.settings.lock().unwrap().telegram_bot_token.clone();
+    }
     fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
     save_settings(&app, &settings)?;
     *state.settings.lock().unwrap() = settings;
@@ -3532,8 +3976,16 @@ struct LibraryItem {
     path: String,
     name: String,
     kind: String,
+    folder: String,
     size_bytes: u64,
     modified_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryScanResult {
+    items: Vec<LibraryItem>,
+    folders: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -3608,7 +4060,23 @@ fn file_modified_ms(metadata: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn library_item(path: &Path, kind: &str) -> Option<LibraryItem> {
+fn library_relative_folder(root: &Path, path: &Path) -> String {
+    path.parent()
+        .and_then(|parent| parent.strip_prefix(root).ok())
+        .map(|relative| {
+            relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(value) => value.to_str(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default()
+}
+
+fn library_item(root: &Path, path: &Path, kind: &str) -> Option<LibraryItem> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() {
         return None;
@@ -3621,39 +4089,265 @@ fn library_item(path: &Path, kind: &str) -> Option<LibraryItem> {
             .unwrap_or("Recurso")
             .to_string(),
         kind: kind.to_string(),
+        folder: library_relative_folder(root, path),
         size_bytes: metadata.len(),
         modified_ms: file_modified_ms(&metadata),
     })
 }
 
-fn library_scan_at(root: &Path) -> Result<Vec<LibraryItem>, String> {
-    let mut items = Vec::new();
-    for kind in LIBRARY_KINDS {
-        let directory = root.join(library_subdir(kind));
-        if !directory.is_dir() {
+const LIBRARY_SCAN_MAX_DEPTH: usize = 32;
+
+fn library_walk(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    items: &mut Vec<LibraryItem>,
+    folders: &mut Vec<String>,
+) -> Result<(), String> {
+    if depth > LIBRARY_SCAN_MAX_DEPTH {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
             continue;
         }
-        for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let path = entry.path();
-            let Some(item_kind) = library_kind_for_path(&path) else {
-                continue;
-            };
-            if item_kind != kind {
-                continue;
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let folder = library_relative_folder(root, &path.join("placeholder"));
+            if !folder.is_empty() {
+                folders.push(folder);
             }
-            if let Some(item) = library_item(&path, item_kind) {
-                items.push(item);
-            }
+            library_walk(root, &path, depth + 1, items, folders)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(kind) = library_kind_for_path(&path) else {
+            continue;
+        };
+        if let Some(item) = library_item(root, &path, kind) {
+            items.push(item);
         }
     }
+    Ok(())
+}
+
+fn library_scan_at(root: &Path) -> Result<Vec<LibraryItem>, String> {
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut folders = Vec::new();
+    library_walk(root, root, 0, &mut items, &mut folders)?;
     items.sort_by(|left, right| {
         left.name
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
+            .then_with(|| left.folder.cmp(&right.folder))
             .then_with(|| left.path.cmp(&right.path))
     });
     Ok(items)
+}
+
+fn library_folders_at(root: &Path) -> Result<Vec<String>, String> {
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut folders = Vec::new();
+    library_walk(root, root, 0, &mut items, &mut folders)?;
+    folders.sort_by(|left, right| {
+        left.to_lowercase()
+            .cmp(&right.to_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    folders.dedup();
+    Ok(folders)
+}
+
+fn library_reserved_folder(name: &str) -> bool {
+    LIBRARY_KINDS
+        .iter()
+        .any(|kind| library_subdir(kind) == name)
+}
+
+fn library_is_reserved_path(relative: &str) -> bool {
+    !relative.contains('/') && library_reserved_folder(relative)
+}
+
+fn validate_library_folder_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Escribe un nombre para la carpeta.".to_string());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("Ese nombre de carpeta no es válido.".to_string());
+    }
+    if trimmed.starts_with('.') {
+        return Err("El nombre de la carpeta no puede empezar por punto.".to_string());
+    }
+    if trimmed.chars().count() > 120 {
+        return Err("El nombre de la carpeta es demasiado largo.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|character| character == '/' || character == '\\' || character == '\0' || character.is_control())
+    {
+        return Err("El nombre de la carpeta no puede contener / ni \\.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_library_relative_path(relative: &str) -> Result<(), String> {
+    if relative.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(relative);
+    for component in path.components() {
+        match component {
+            Component::Normal(value) if !value.to_string_lossy().starts_with('.') => {}
+            _ => return Err("Ruta de carpeta no válida.".to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn resolve_library_dir(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let root_canonical =
+        fs::canonicalize(root).map_err(|_| "La biblioteca permanente no existe.".to_string())?;
+    validate_library_relative_path(relative)?;
+    let candidate = if relative.is_empty() {
+        root_canonical.clone()
+    } else {
+        fs::canonicalize(root_canonical.join(relative))
+            .map_err(|_| "La carpeta no existe.".to_string())?
+    };
+    if !candidate.starts_with(&root_canonical) {
+        return Err("La carpeta debe estar dentro de la biblioteca permanente.".to_string());
+    }
+    if !candidate.is_dir() {
+        return Err("La ruta indicada no es una carpeta.".to_string());
+    }
+    Ok(candidate)
+}
+
+fn relative_library_folder(root_canonical: &Path, directory: &Path) -> String {
+    directory
+        .strip_prefix(root_canonical)
+        .map(|relative| {
+            relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(value) => value.to_str(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default()
+}
+
+fn library_create_folder_in(root: &Path, parent: &str, name: &str) -> Result<String, String> {
+    let root_canonical =
+        fs::canonicalize(root).map_err(|_| "La biblioteca permanente no existe.".to_string())?;
+    let parent_dir = resolve_library_dir(&root_canonical, parent)?;
+    let name = validate_library_folder_name(name)?;
+    if parent.is_empty() && library_reserved_folder(&name) {
+        return Err(format!("Ya existe una carpeta reservada llamada {name}."));
+    }
+    let destination = parent_dir.join(&name);
+    if destination.exists() {
+        return Err(format!("Ya existe una carpeta llamada {name}."));
+    }
+    fs::create_dir(&destination).map_err(|error| error.to_string())?;
+    Ok(relative_library_folder(&root_canonical, &destination))
+}
+
+fn library_rename_folder_in(root: &Path, path: &str, new_name: &str) -> Result<String, String> {
+    let root_canonical =
+        fs::canonicalize(root).map_err(|_| "La biblioteca permanente no existe.".to_string())?;
+    let folder = resolve_library_dir(&root_canonical, path)?;
+    if folder == root_canonical {
+        return Err("No se puede renombrar la carpeta raíz de la biblioteca.".to_string());
+    }
+    let relative = relative_library_folder(&root_canonical, &folder);
+    if library_is_reserved_path(&relative) {
+        return Err("Las carpetas de tipo de la biblioteca no se pueden renombrar.".to_string());
+    }
+    let new_name = validate_library_folder_name(new_name)?;
+    let parent = folder
+        .parent()
+        .ok_or_else(|| "No se pudo resolver la carpeta padre.".to_string())?;
+    let destination = parent.join(&new_name);
+    if destination == folder {
+        return Ok(relative);
+    }
+    if destination.exists() {
+        return Err(format!("Ya existe una carpeta llamada {new_name}."));
+    }
+    fs::rename(&folder, &destination).map_err(|error| error.to_string())?;
+    Ok(relative_library_folder(&root_canonical, &destination))
+}
+
+fn library_delete_folder_in(root: &Path, path: &str) -> Result<(), String> {
+    let root_canonical =
+        fs::canonicalize(root).map_err(|_| "La biblioteca permanente no existe.".to_string())?;
+    let folder = resolve_library_dir(&root_canonical, path)?;
+    if folder == root_canonical {
+        return Err("No se puede eliminar la carpeta raíz de la biblioteca.".to_string());
+    }
+    let relative = relative_library_folder(&root_canonical, &folder);
+    if library_is_reserved_path(&relative) {
+        return Err("Las carpetas de tipo de la biblioteca no se pueden eliminar.".to_string());
+    }
+    let mut entries = fs::read_dir(&folder).map_err(|error| error.to_string())?;
+    if entries.next().is_some() {
+        return Err(
+            "La carpeta no está vacía. Mueve o elimina su contenido antes de borrarla.".to_string(),
+        );
+    }
+    fs::remove_dir(&folder).map_err(|error| error.to_string())
+}
+
+fn library_move_item_in(root: &Path, path: &str, folder: &str) -> Result<LibraryItem, String> {
+    let root_canonical =
+        fs::canonicalize(root).map_err(|_| "La biblioteca permanente no existe.".to_string())?;
+    let source = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    if !source.starts_with(&root_canonical) {
+        return Err("Solo se pueden mover archivos de la biblioteca permanente.".to_string());
+    }
+    let metadata = fs::metadata(&source).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Solo se pueden mover archivos de la biblioteca.".to_string());
+    }
+    let kind = library_kind_for_path(&source)
+        .ok_or_else(|| "Formato no admitido en la biblioteca.".to_string())?;
+    let destination_dir = resolve_library_dir(&root_canonical, folder)?;
+    if source.parent() == Some(destination_dir.as_path()) {
+        return library_item(&root_canonical, &source, kind)
+            .ok_or_else(|| "No se pudo leer el recurso.".to_string());
+    }
+    let name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "Nombre de archivo no válido.".to_string())?
+        .to_string();
+    let destination = unique_library_destination(&destination_dir, &name);
+    if fs::rename(&source, &destination).is_err() {
+        fs::copy(&source, &destination).map_err(|error| error.to_string())?;
+        fs::remove_file(&source).map_err(|error| error.to_string())?;
+    }
+    library_item(&root_canonical, &destination, kind)
+        .ok_or_else(|| "No se pudo leer el recurso movido.".to_string())
 }
 
 fn unique_library_destination(directory: &Path, file_name: &str) -> PathBuf {
@@ -3684,10 +4378,34 @@ fn unique_library_destination(directory: &Path, file_name: &str) -> PathBuf {
     candidate
 }
 
-fn library_import_into(root: &Path, paths: &[String]) -> LibraryImportResult {
+fn library_import_into(
+    root: &Path,
+    paths: &[String],
+    target_folder: Option<&str>,
+) -> LibraryImportResult {
     let mut items = Vec::new();
     let mut errors = Vec::new();
-    let canonical_root = fs::canonicalize(root).ok();
+    let canonical_root = match fs::canonicalize(root) {
+        Ok(value) => value,
+        Err(error) => {
+            return LibraryImportResult {
+                items,
+                errors: vec![error.to_string()],
+            };
+        }
+    };
+    let target_dir = match target_folder {
+        Some(folder) => match resolve_library_dir(&canonical_root, folder) {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                return LibraryImportResult {
+                    items,
+                    errors: vec![error],
+                };
+            }
+        },
+        None => None,
+    };
 
     for raw in paths {
         let source = PathBuf::from(raw);
@@ -3716,14 +4434,15 @@ fn library_import_into(root: &Path, paths: &[String]) -> LibraryImportResult {
                 continue;
             }
         }
-        if let (Some(root_canonical), Ok(source_canonical)) =
-            (canonical_root.as_ref(), fs::canonicalize(&source))
-            && source_canonical.starts_with(root_canonical)
+        if let Ok(source_canonical) = fs::canonicalize(&source)
+            && source_canonical.starts_with(&canonical_root)
         {
             errors.push(format!("{name}: ya está en la biblioteca"));
             continue;
         }
-        let directory = root.join(library_subdir(kind));
+        let directory = target_dir
+            .clone()
+            .unwrap_or_else(|| canonical_root.join(library_subdir(kind)));
         if let Err(error) = fs::create_dir_all(&directory) {
             errors.push(format!("{name}: {error}"));
             continue;
@@ -3731,7 +4450,7 @@ fn library_import_into(root: &Path, paths: &[String]) -> LibraryImportResult {
         let destination = unique_library_destination(&directory, &name);
         match fs::copy(&source, &destination) {
             Ok(_) => {
-                if let Some(item) = library_item(&destination, kind) {
+                if let Some(item) = library_item(&canonical_root, &destination, kind) {
                     items.push(item);
                 }
             }
@@ -3764,21 +4483,55 @@ fn library_dir() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn library_scan() -> Result<Vec<LibraryItem>, String> {
+fn library_scan() -> Result<LibraryScanResult, String> {
     let root = library_root();
     library_ensure_dirs(&root)?;
-    library_scan_at(&root)
+    Ok(LibraryScanResult {
+        items: library_scan_at(&root)?,
+        folders: library_folders_at(&root)?,
+    })
 }
 
 #[tauri::command]
-async fn library_import(paths: Vec<String>) -> Result<LibraryImportResult, String> {
+async fn library_import(
+    paths: Vec<String>,
+    folder: Option<String>,
+) -> Result<LibraryImportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = library_root();
         library_ensure_dirs(&root)?;
-        Ok(library_import_into(&root, &paths))
+        Ok(library_import_into(&root, &paths, folder.as_deref()))
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn library_create_folder(parent: String, name: String) -> Result<String, String> {
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    library_create_folder_in(&root, &parent, &name)
+}
+
+#[tauri::command]
+fn library_rename_folder(path: String, name: String) -> Result<String, String> {
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    library_rename_folder_in(&root, &path, &name)
+}
+
+#[tauri::command]
+fn library_delete_folder(path: String) -> Result<(), String> {
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    library_delete_folder_in(&root, &path)
+}
+
+#[tauri::command]
+fn library_move_item(path: String, folder: String) -> Result<LibraryItem, String> {
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    library_move_item_in(&root, &path, &folder)
 }
 
 #[tauri::command]
@@ -5429,6 +6182,10 @@ pub fn run() {
             library_scan,
             library_import,
             library_delete,
+            library_create_folder,
+            library_rename_folder,
+            library_delete_folder,
+            library_move_item,
             analyze_audio_loudness,
             analyze_voice_level,
             analyze_stabilization,
@@ -5439,6 +6196,11 @@ pub fn run() {
             track_zone,
             suggest_auto_color,
             list_builtin_stickers,
+            telegram_get_token,
+            telegram_forget_token,
+            telegram_list_stickers,
+            telegram_import_stickers,
+            sticker_convert_file,
             analyze_vmaf,
             start_editor_export
         ])
@@ -5618,6 +6380,7 @@ mod tests {
                 sources.join("notas.txt").to_string_lossy().to_string(),
                 sources.join("Titulo.otf").to_string_lossy().to_string(),
             ],
+            None,
         );
         assert_eq!(result.items.len(), 3);
         assert_eq!(result.errors.len(), 1);
@@ -5631,11 +6394,12 @@ mod tests {
         let second = library_import_into(
             &root,
             &[sources.join("clip.mp4").to_string_lossy().to_string()],
+            None,
         );
         assert_eq!(second.items.len(), 1);
         assert!(second.items[0].name.contains("clip-1"));
 
-        let inside = library_import_into(&root, &[second.items[0].path.clone()]);
+        let inside = library_import_into(&root, &[second.items[0].path.clone()], None);
         assert!(inside.items.is_empty());
         assert_eq!(inside.errors.len(), 1);
 
@@ -5647,6 +6411,80 @@ mod tests {
         );
         library_delete_in(&root, &result.items[0].path).unwrap();
         assert_eq!(library_scan_at(&root).unwrap().len(), 3);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sources);
+    }
+
+    #[test]
+    fn library_subfolders_import_move_and_scan() {
+        let root = std::env::temp_dir().join(format!("vc-library-folders-{}", std::process::id()));
+        let sources = std::env::temp_dir().join(format!("vc-library-folders-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sources);
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(sources.join("clip.mp4"), b"video").unwrap();
+        fs::write(sources.join("foto.png"), b"imagen").unwrap();
+        library_ensure_dirs(&root).unwrap();
+
+        let project = library_create_folder_in(&root, "", "Boda 2026").unwrap();
+        assert_eq!(project, "Boda 2026");
+        assert!(root.join("Boda 2026").is_dir());
+        assert!(library_create_folder_in(&root, "", "Boda 2026").is_err());
+        assert!(library_create_folder_in(&root, "", "videos").is_err());
+        assert!(library_create_folder_in(&root, "", "../fuera").is_err());
+
+        let sub = library_create_folder_in(&root, "Boda 2026", "Música").unwrap();
+        assert_eq!(sub, "Boda 2026/Música");
+
+        let imported = library_import_into(
+            &root,
+            &[
+                sources.join("clip.mp4").to_string_lossy().to_string(),
+                sources.join("foto.png").to_string_lossy().to_string(),
+            ],
+            Some("Boda 2026"),
+        );
+        assert_eq!(imported.items.len(), 2);
+        assert_eq!(imported.errors.len(), 0);
+        assert!(root.join("Boda 2026").join("clip.mp4").is_file());
+        assert!(root.join("Boda 2026").join("foto.png").is_file());
+        assert!(imported.items.iter().all(|item| item.folder == "Boda 2026"));
+
+        let moved = library_move_item_in(&root, &imported.items[0].path, "Boda 2026/Música").unwrap();
+        assert_eq!(moved.folder, "Boda 2026/Música");
+        assert_eq!(moved.kind, "video");
+        assert!(!root.join("Boda 2026").join("clip.mp4").exists());
+        assert!(root.join("Boda 2026").join("Música").join("clip.mp4").is_file());
+
+        let items = library_scan_at(&root).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|item| item.folder == "Boda 2026/Música"));
+        let folders = library_folders_at(&root).unwrap();
+        assert!(folders.contains(&"Boda 2026".to_string()));
+        assert!(folders.contains(&"Boda 2026/Música".to_string()));
+        assert!(folders.contains(&"videos".to_string()));
+
+        assert!(library_delete_folder_in(&root, "Boda 2026").is_err());
+        let renamed = library_rename_folder_in(&root, "Boda 2026/Música", "Audio").unwrap();
+        assert_eq!(renamed, "Boda 2026/Audio");
+        assert!(library_rename_folder_in(&root, "videos", "otra").is_err());
+        assert!(library_delete_folder_in(&root, "videos").is_err());
+        assert!(library_move_item_in(&root, &sources.join("clip.mp4").to_string_lossy(), "").is_err());
+
+        let foto = items.iter().find(|item| item.name == "foto.png").unwrap();
+        let to_root = library_move_item_in(&root, &foto.path, "").unwrap();
+        assert_eq!(to_root.folder, "");
+        assert!(library_delete_folder_in(&root, "Boda 2026/Audio").is_err());
+        let clip = library_scan_at(&root)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.name == "clip.mp4")
+            .unwrap();
+        assert!(library_move_item_in(&root, &clip.path, "../fuera").is_err());
+        library_delete_in(&root, &clip.path).unwrap();
+        assert!(library_delete_folder_in(&root, "Boda 2026/Audio").is_ok());
+        assert!(library_delete_folder_in(&root, "Boda 2026").is_ok());
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&sources);

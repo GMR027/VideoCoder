@@ -15,6 +15,7 @@ pub mod quality;
 pub mod reframe;
 pub mod stabilize;
 pub mod studio;
+pub mod telegram;
 pub mod tracking;
 pub mod util;
 pub mod vmaf;
