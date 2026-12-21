@@ -2479,7 +2479,6 @@
   user-select: none;
 }
 
-.timeline-clip.is-muted .timeline-clip-filmstrip,
 .timeline-clip.is-missing .timeline-clip-filmstrip {
   opacity: 0.4;
 }
@@ -2499,10 +2498,6 @@
     rgba(0, 0, 0, 0.14),
     rgba(0, 0, 0, 0) 45%
   );
-}
-
-.timeline-clip.is-solid.is-muted {
-  filter: saturate(0.45) brightness(0.8);
 }
 
 .timeline-clip.is-light .timeline-clip-name {
@@ -2581,14 +2576,6 @@
 .timeline-clip-mute:disabled {
   cursor: default;
   opacity: 0.45;
-}
-
-.timeline-clip.is-muted .timeline-clip-shade {
-  background: linear-gradient(
-    90deg,
-    rgba(10, 11, 13, 0.86),
-    rgba(74, 36, 36, 0.22)
-  );
 }
 
 .timeline-clip-meta {
