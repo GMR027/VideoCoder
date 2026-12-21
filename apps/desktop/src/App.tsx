@@ -151,6 +151,9 @@ export default function App() {
   const currentSettings: Settings = settings ?? {
     outputDir: "",
     encoderPreference: "auto",
+    speed: "quality",
+    qualitySearch: true,
+    enhance: { denoise: "auto", sharpen: "auto", deband: true, autoColor: false },
     watermark: {
       enabled: false,
       path: null,
@@ -306,6 +309,9 @@ export default function App() {
         setSettings({
           outputDir: "",
           encoderPreference: "auto",
+    speed: "quality",
+    qualitySearch: true,
+    enhance: { denoise: "auto", sharpen: "auto", deband: true, autoColor: false },
           watermark: {
             enabled: false,
             path: null,
@@ -811,6 +817,10 @@ export default function App() {
           encoderOverride: null,
         });
         if (!cancelled) {
+          // Aviso de proxy de cámara: el archivo abierto era la copia LRV.
+          if (media.sourceNote && !nextPlan.warnings.includes(media.sourceNote)) {
+            nextPlan.warnings = [media.sourceNote, ...nextPlan.warnings];
+          }
           setPlan(nextPlan);
           setPlanError(null);
         }

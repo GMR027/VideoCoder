@@ -4,6 +4,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   EncoderCatalog,
   EncoderPreference,
+  EnhanceLevel,
+  EnhanceOptions,
+  SpeedMode,
   Settings,
 } from "../types";
 import type { PreviewAcceleration } from "../editor/types";
@@ -13,6 +16,7 @@ import {
   normalizeStabilization,
 } from "../lib/stabilization";
 import { StabilizationControls } from "./StabilizationControls";
+import { AiToolsPanel } from "./AiToolsPanel";
 import {
   IconFolder,
   IconImage,
@@ -29,6 +33,42 @@ type Props = {
   onOpenFolder: (path: string) => void;
 };
 
+const speedOptions: Array<{
+  value: SpeedMode;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: "fast",
+    label: "Rápido",
+    desc: "Codifica con la GPU. Termina antes, pero necesita casi el doble de bitrate para la misma calidad.",
+  },
+  {
+    value: "quality",
+    label: "Calidad",
+    desc: "x264 / x265 / SVT-AV1 por CPU con presets lentos. Más nitidez con menos peso. Recomendado.",
+  },
+  {
+    value: "monster",
+    label: "Monstruo",
+    desc: "Los presets más lentos del encoder. Para el máster definitivo; puede tardar varias veces más.",
+  },
+];
+
+const defaultEnhance: EnhanceOptions = {
+  denoise: "auto",
+  sharpen: "auto",
+  deband: true,
+  autoColor: false,
+};
+
+const enhanceLevels: Array<{ value: EnhanceLevel; label: string }> = [
+  { value: "auto", label: "Automático" },
+  { value: "off", label: "No" },
+  { value: "light", label: "Suave" },
+  { value: "strong", label: "Fuerte" },
+];
+
 const encoderOptions: Array<{
   value: EncoderPreference;
   label: string;
@@ -37,7 +77,7 @@ const encoderOptions: Array<{
   {
     value: "auto",
     label: "Ambos (GPU + CPU)",
-    desc: "Usa la GPU (NVIDIA/AMD/Intel) si está disponible y la CPU como respaldo, también en la vista previa.",
+    desc: "Exporta por CPU en modo Calidad y por GPU en modo Rápido. La vista previa usa la GPU si está disponible.",
   },
   {
     value: "hardware",
@@ -256,6 +296,125 @@ export function SettingsPanel({
             Abrir carpeta de salida
           </button>
         </div>
+
+        <div className="field">
+          <div className="field-label">Motor de calidad</div>
+          <div className="encoder-choice">
+            {speedOptions.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`encoder-option ${
+                  (draft.speed ?? "quality") === option.value ? "is-selected" : ""
+                }`}
+                onClick={() => setDraft({ ...draft, speed: option.value })}
+                aria-pressed={(draft.speed ?? "quality") === option.value}
+              >
+                <span className="encoder-radio" />
+                <span className="encoder-option-text">
+                  <span className="encoder-option-name">{option.label}</span>
+                  <span className="encoder-option-desc">{option.desc}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+          <label className="field-row">
+            <input
+              type="checkbox"
+              checked={draft.qualitySearch ?? true}
+              onChange={(event) =>
+                setDraft({ ...draft, qualitySearch: event.target.checked })
+              }
+            />
+            <span>
+              Calidad por video (VMAF): prueba muestras con varios CRF y elige el
+              archivo más ligero que conserva la calidad. Añade ~1 min por video.
+            </span>
+          </label>
+        </div>
+
+        <div className="field">
+          <div className="field-label">Mejoras de imagen</div>
+          <label className="field-row">
+            <span>Limpieza de ruido</span>
+            <select
+              value={(draft.enhance ?? defaultEnhance).denoise}
+              onChange={(event) =>
+                setDraft({
+                  ...draft,
+                  enhance: {
+                    ...(draft.enhance ?? defaultEnhance),
+                    denoise: event.target.value as EnhanceLevel,
+                  },
+                })
+              }
+            >
+              {enhanceLevels.map((level) => (
+                <option key={level.value} value={level.value}>
+                  {level.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field-row">
+            <span>Nitidez adaptativa</span>
+            <select
+              value={(draft.enhance ?? defaultEnhance).sharpen}
+              onChange={(event) =>
+                setDraft({
+                  ...draft,
+                  enhance: {
+                    ...(draft.enhance ?? defaultEnhance),
+                    sharpen: event.target.value as EnhanceLevel,
+                  },
+                })
+              }
+            >
+              {enhanceLevels.map((level) => (
+                <option key={level.value} value={level.value}>
+                  {level.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field-row">
+            <input
+              type="checkbox"
+              checked={(draft.enhance ?? defaultEnhance).deband}
+              onChange={(event) =>
+                setDraft({
+                  ...draft,
+                  enhance: {
+                    ...(draft.enhance ?? defaultEnhance),
+                    deband: event.target.checked,
+                  },
+                })
+              }
+            />
+            <span>Quitar bandas en cielos y degradados (salidas de 8 bits)</span>
+          </label>
+          <label className="field-row">
+            <input
+              type="checkbox"
+              checked={(draft.enhance ?? defaultEnhance).autoColor}
+              onChange={(event) =>
+                setDraft({
+                  ...draft,
+                  enhance: {
+                    ...(draft.enhance ?? defaultEnhance),
+                    autoColor: event.target.checked,
+                  },
+                })
+              }
+            />
+            <span>Color y luz automáticos (suave, respeta el balance de blancos)</span>
+          </label>
+        </div>
+
+        <AiToolsPanel
+          enhance={draft.enhance ?? defaultEnhance}
+          onChange={(enhance) => setDraft({ ...draft, enhance })}
+        />
 
         <div className="field">
           <div className="field-label">CPU / GPU (encoder)</div>

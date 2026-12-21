@@ -736,6 +736,95 @@ pub fn editor_duration(project: &EditorProject) -> f64 {
     video_end.max(audio_end).max(title_end).max(graphics_end)
 }
 
+/// Proyecto de un solo clip de video para volver a codificar el intermedio ya
+/// compuesto (tras la IA): conserva el audio incrustado, sin títulos, gráficos
+/// ni pistas extra porque ya están quemados en el archivo.
+pub fn editor_project_for_rendered_video(
+    path: &str,
+    width: u32,
+    height: u32,
+    fps: f64,
+    duration_sec: f64,
+    has_audio: bool,
+) -> EditorProject {
+    let width = even(width.max(2));
+    let height = even(height.max(2));
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps.clamp(1.0, 240.0)
+    } else {
+        30.0
+    };
+    let asset_id = "intermediate-asset".to_string();
+    let track_id = "intermediate-track".to_string();
+    EditorProject {
+        version: EDITOR_SCHEMA_VERSION,
+        name: "Intermedio IA".to_string(),
+        canvas: EditorCanvas {
+            width,
+            height,
+            fps,
+        },
+        video_tracks: vec![EditorVideoTrack {
+            id: track_id.clone(),
+            hidden: false,
+            opacity: 1.0,
+        }],
+        clips: vec![EditorClip {
+            id: "intermediate-clip".to_string(),
+            asset_id: asset_id.clone(),
+            track_id,
+            start_sec: 0.0,
+            trim_start_sec: 0.0,
+            trim_end_sec: duration_sec.max(0.02),
+            fit: EditorFit::Fill,
+            transform: EditorTransform {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                opacity: 1.0,
+            },
+            transform_keyframes: Vec::new(),
+            crop: EditorCrop::default(),
+            flip_h: false,
+            flip_v: false,
+            rotation: 0,
+            color: EditorColor::default(),
+            chroma_key: EditorChromaKey::default(),
+            lut_path: None,
+            lut_intensity: default_lut_intensity(),
+            transition_in: None,
+            muted: false,
+            volume: 1.0,
+            video_fade_in_sec: 0.0,
+            video_fade_out_sec: 0.0,
+            audio_fade_in_sec: 0.0,
+            audio_fade_out_sec: 0.0,
+            volume_keyframes: Vec::new(),
+            audio_fx: AudioFx::default(),
+            speed: 1.0,
+            speed_keyframes: Vec::new(),
+            stabilization: StabilizationSettings::default(),
+            trackers: Vec::new(),
+        }],
+        audio_tracks: Vec::new(),
+        audio_clips: Vec::new(),
+        titles: Vec::new(),
+        graphics: Vec::new(),
+        assets: vec![EditorAsset {
+            id: asset_id,
+            path: path.to_string(),
+            kind: EditorAssetKind::Video,
+            has_audio,
+            is_hdr: false,
+            animated: false,
+            width,
+            height,
+            duration_sec: duration_sec.max(0.02),
+        }],
+    }
+}
+
 pub fn validate_editor_project(project: &EditorProject) -> Result<()> {
     if project.clips.is_empty() {
         return Err(Error::Other(
@@ -1248,6 +1337,23 @@ pub fn build_editor_args_with_encoder_format_and_stabilization(
     )
 }
 
+/// Motor de calidad aplicado a la exportación del Editor.
+#[derive(Debug, Clone, Default)]
+pub struct EditorEngine {
+    /// Preset de los encoders por software.
+    pub speed: crate::quality::SpeedMode,
+    /// Mejoras de imagen tras el escalado final (limpieza, nitidez, deband).
+    pub enhance: Option<String>,
+    /// CRF elegido por la búsqueda VMAF (sustituye al de la calidad).
+    pub crf: Option<u8>,
+    /// Solo muestras: renderiza estos tramos `(inicio, duración)` de la línea
+    /// de tiempo a FFV1 sin pérdidas y sin audio, como referencia de VMAF.
+    pub sample_windows: Option<Vec<(f64, f64)>>,
+    /// Compositor intermedio para la pasada de IA: FFV1 sin pérdidas en MKV
+    /// con el audio mezclado, sin codificar con el códec final.
+    pub intermediate: bool,
+}
+
 /// Capas de seguimiento ya escritas en disco, por clip.
 #[derive(Debug, Clone, Default)]
 pub struct TrackingLayers {
@@ -1270,6 +1376,38 @@ pub fn build_editor_args_with_tracking(
     tracking: &TrackingLayers,
     output: &Path,
 ) -> Result<Vec<String>> {
+    build_editor_args_with_engine(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        watermark,
+        encoder_name,
+        output_format,
+        stabilization_filters,
+        tracking,
+        &EditorEngine::default(),
+        output,
+    )
+}
+
+/// Como [`build_editor_args_with_tracking`], con el motor de calidad.
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_engine(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    encoder_name: &str,
+    output_format: EditorOutputFormat,
+    stabilization_filters: &HashMap<String, ClipStabilization>,
+    tracking: &TrackingLayers,
+    engine: &EditorEngine,
+    output: &Path,
+) -> Result<Vec<String>> {
     validate_editor_project(project)?;
     let output_format = output_format.normalized()?;
     let encoder_codec = if encoder_name.contains("265") || encoder_name.contains("hevc") {
@@ -1281,12 +1419,15 @@ pub fn build_editor_args_with_tracking(
     } else {
         EditorExportVideoCodec::H264
     };
-    if encoder_codec != output_format.video_codec {
+    if !engine.intermediate && encoder_codec != output_format.video_codec {
         return Err(Error::Other(format!(
             "El encoder {encoder_name} no corresponde al códec de vídeo {}.",
             output_format.video_codec_name()
         )));
     }
+    let sampling = engine.sample_windows.as_deref().filter(|windows| !windows.is_empty());
+    let lossless = sampling.is_some() || engine.intermediate;
+    let encoder_name: &str = if lossless { "ffv1" } else { encoder_name };
 
     let width = even(project.canvas.width);
     let height = even(project.canvas.height);
@@ -1416,6 +1557,8 @@ pub fn build_editor_args_with_tracking(
         stabilization_filters,
         tracking,
         tracking_input_base,
+        engine.enhance.as_deref(),
+        sampling.map(sample_select_filter),
         output,
     )?;
 
@@ -1479,7 +1622,11 @@ pub fn build_editor_args_with_tracking(
         }
     }
 
-    let audio_label = append_audio_graph(&audio_sources, duration, audio_options, &mut graph);
+    let audio_label = if sampling.is_some() {
+        None
+    } else {
+        append_audio_graph(&audio_sources, duration, audio_options, &mut graph)
+    };
 
     args.extend(["-filter_complex".into(), graph]);
     args.extend(["-map".into(), "[vout]".into()]);
@@ -1490,9 +1637,141 @@ pub fn build_editor_args_with_tracking(
     }
 
     let gop = (fps * 2.0).round().max(1.0) as u32;
-    let crf = quality.crf();
     let maxrate = target.and_then(|target| target.maxrate_kbps);
     let bufsize = target.and_then(|target| target.bufsize_kbps);
+    if lossless {
+        let pix_fmt = if output_format.ten_bit && output_format.video_codec != EditorExportVideoCodec::H264 {
+            "yuv420p10le"
+        } else {
+            "yuv420p"
+        };
+        args.extend([
+            "-c:v".into(),
+            "ffv1".into(),
+            "-level".into(),
+            "3".into(),
+            "-slices".into(),
+            "24".into(),
+            "-threads".into(),
+            "0".into(),
+            "-pix_fmt".into(),
+            pix_fmt.into(),
+        ]);
+    } else {
+        push_editor_video_codec(
+            &mut args,
+            encoder_name,
+            quality,
+            engine,
+            output_format,
+            gop,
+            maxrate,
+            bufsize,
+        )?;
+    }
+    if !lossless && encoder_name == "hevc_vaapi"
+        && let Some(filter) = crate::hardware::hevc_vaapi_crop_filter(output_width, output_height)
+    {
+        args.extend(["-bsf:v".into(), filter]);
+    }
+    args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps_arg]);
+    if !lossless
+        && output_format.video_codec == EditorExportVideoCodec::Hevc
+        && output_format.container == EditorExportContainer::Mp4
+    {
+        args.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+
+    if audio_label.is_some() {
+        let audio_bitrate = output_format.audio_bitrate_kbps.unwrap_or_else(|| {
+            target
+                .map(|target| target.audio_bitrate_kbps)
+                .unwrap_or(192)
+        });
+        let audio_codec = if engine.intermediate {
+            EditorExportAudioCodec::Flac
+        } else {
+            output_format.audio_codec
+        };
+        match audio_codec {
+            EditorExportAudioCodec::Aac => {
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{audio_bitrate}k"),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            }
+            EditorExportAudioCodec::Opus => {
+                args.extend([
+                    "-c:a".into(),
+                    "libopus".into(),
+                    "-b:a".into(),
+                    format!("{audio_bitrate}k"),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            }
+            EditorExportAudioCodec::Flac => {
+                args.extend([
+                    "-c:a".into(),
+                    "flac".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            }
+        }
+    }
+
+    args.extend([
+        "-map_metadata".into(),
+        "-1".into(),
+        "-color_primaries".into(),
+        "bt709".into(),
+        "-color_trc".into(),
+        "bt709".into(),
+        "-colorspace".into(),
+        "bt709".into(),
+        "-color_range".into(),
+        "tv".into(),
+    ]);
+    if !lossless && output_format.container == EditorExportContainer::Mp4 {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.extend([
+        "-t".into(),
+        format!("{duration:.3}"),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        output.to_string_lossy().to_string(),
+    ]);
+
+    Ok(args)
+}
+
+/// Argumentos del encoder de video del Editor (también para las pruebas de
+/// la búsqueda de calidad).
+#[allow(clippy::too_many_arguments)]
+fn push_editor_video_codec(
+    args: &mut Vec<String>,
+    encoder_name: &str,
+    quality: EditorExportQuality,
+    engine: &EditorEngine,
+    output_format: EditorOutputFormat,
+    gop: u32,
+    maxrate: Option<u32>,
+    bufsize: Option<u32>,
+) -> Result<()> {
+    let crf = engine.crf.unwrap_or_else(|| quality.crf());
     let profile = if output_format.video_codec == EditorExportVideoCodec::Hevc {
         "main"
     } else {
@@ -1504,7 +1783,7 @@ pub fn build_editor_args_with_tracking(
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
-                "medium".into(),
+                engine.speed.x264_preset().into(),
                 "-crf".into(),
                 crf.to_string(),
                 "-profile:v".into(),
@@ -1513,15 +1792,17 @@ pub fn build_editor_args_with_tracking(
                 "yuv420p".into(),
                 "-g".into(),
                 gop.to_string(),
+                "-x264-params".into(),
+                crate::encoder::X264_PSY_PARAMS.into(),
             ]);
-            push_editor_rate(&mut args, maxrate, bufsize);
+            push_editor_rate(args, maxrate, bufsize);
         }
         "libx265" => {
             args.extend([
                 "-c:v".into(),
                 "libx265".into(),
                 "-preset".into(),
-                "medium".into(),
+                engine.speed.x265_preset().into(),
                 "-crf".into(),
                 crf.to_string(),
                 "-profile:v".into(),
@@ -1529,9 +1810,9 @@ pub fn build_editor_args_with_tracking(
                 "-pix_fmt".into(),
                 if output_format.ten_bit { "yuv420p10le" } else { "yuv420p" }.into(),
                 "-x265-params".into(),
-                format!("keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0"),
+                format!("keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0:aq-mode=3"),
             ]);
-            push_editor_rate(&mut args, maxrate, bufsize);
+            push_editor_rate(args, maxrate, bufsize);
         }
         "libvpx-vp9" => {
             args.extend([
@@ -1564,13 +1845,18 @@ pub fn build_editor_args_with_tracking(
         }
         name if output_format.video_codec == EditorExportVideoCodec::Av1 => {
             // Equivalencias con los CRF 16/18/20 del Editor en la escala de AV1.
-            let crf = match quality {
-                EditorExportQuality::Ultra => 22,
-                EditorExportQuality::High => 26,
-                EditorExportQuality::Balanced => 32,
-            };
+            let crf = engine
+                .crf
+                .unwrap_or_else(|| editor_default_crf(quality, EditorExportVideoCodec::Av1));
             let pix_fmt = if output_format.ten_bit { "yuv420p10le" } else { "yuv420p" };
-            crate::encoder::push_av1_args(&mut args, name, crf, gop, pix_fmt);
+            crate::encoder::push_av1_args(
+                args,
+                name,
+                crf,
+                gop,
+                pix_fmt,
+                engine.speed.svtav1_preset(),
+            );
         }
         name if name.ends_with("_nvenc") => {
             let cq = (crf as i16 + 3).clamp(0, 51);
@@ -1594,7 +1880,7 @@ pub fn build_editor_args_with_tracking(
                 "-pix_fmt".into(),
                 "yuv420p".into(),
             ]);
-            push_editor_rate(&mut args, maxrate, bufsize);
+            push_editor_rate(args, maxrate, bufsize);
         }
         name if name.ends_with("_qsv") => {
             args.extend([
@@ -1695,87 +1981,67 @@ pub fn build_editor_args_with_tracking(
             return Err(Error::EncoderUnavailable(other.to_string()));
         }
     }
-    if encoder_name == "hevc_vaapi"
-        && let Some(filter) = crate::hardware::hevc_vaapi_crop_filter(output_width, output_height)
-    {
-        args.extend(["-bsf:v".into(), filter]);
-    }
-    args.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps_arg]);
-    if output_format.video_codec == EditorExportVideoCodec::Hevc
-        && output_format.container == EditorExportContainer::Mp4
-    {
-        args.extend(["-tag:v".into(), "hvc1".into()]);
-    }
+    Ok(())
+}
 
-    if audio_label.is_some() {
-        let audio_bitrate = output_format.audio_bitrate_kbps.unwrap_or_else(|| {
-            target
-                .map(|target| target.audio_bitrate_kbps)
-                .unwrap_or(192)
-        });
-        match output_format.audio_codec {
-            EditorExportAudioCodec::Aac => {
-                args.extend([
-                    "-c:a".into(),
-                    "aac".into(),
-                    "-b:a".into(),
-                    format!("{audio_bitrate}k"),
-                    "-ar".into(),
-                    "48000".into(),
-                    "-ac".into(),
-                    "2".into(),
-                ]);
-            }
-            EditorExportAudioCodec::Opus => {
-                args.extend([
-                    "-c:a".into(),
-                    "libopus".into(),
-                    "-b:a".into(),
-                    format!("{audio_bitrate}k"),
-                    "-ar".into(),
-                    "48000".into(),
-                    "-ac".into(),
-                    "2".into(),
-                ]);
-            }
-            EditorExportAudioCodec::Flac => {
-                args.extend([
-                    "-c:a".into(),
-                    "flac".into(),
-                    "-ar".into(),
-                    "48000".into(),
-                    "-ac".into(),
-                    "2".into(),
-                ]);
-            }
+/// CRF por defecto del Editor en la escala del códec (AV1 usa 0–63).
+pub fn editor_default_crf(quality: EditorExportQuality, codec: EditorExportVideoCodec) -> u8 {
+    if codec == EditorExportVideoCodec::Av1 {
+        match quality {
+            EditorExportQuality::Ultra => 22,
+            EditorExportQuality::High => 26,
+            EditorExportQuality::Balanced => 32,
         }
+    } else {
+        quality.crf()
     }
+}
 
-    args.extend([
-        "-map_metadata".into(),
-        "-1".into(),
-        "-color_primaries".into(),
-        "bt709".into(),
-        "-color_trc".into(),
-        "bt709".into(),
-        "-colorspace".into(),
-        "bt709".into(),
-        "-color_range".into(),
-        "tv".into(),
-    ]);
-    if output_format.container == EditorExportContainer::Mp4 {
-        args.extend(["-movflags".into(), "+faststart".into()]);
-    }
-    args.extend([
-        "-t".into(),
-        format!("{duration:.3}"),
-        "-progress".into(),
-        "pipe:1".into(),
-        "-nostats".into(),
-        output.to_string_lossy().to_string(),
-    ]);
-
+/// Prueba de la búsqueda de calidad: codifica la referencia de muestras con
+/// el encoder y el CRF indicados.
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_trial_args(
+    reference: &Path,
+    encoder_name: &str,
+    quality: EditorExportQuality,
+    engine: &EditorEngine,
+    output_format: EditorOutputFormat,
+    target: Option<EditorExportTarget>,
+    fps: f64,
+    output: &Path,
+) -> Result<Vec<String>> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        reference.to_string_lossy().to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-an".into(),
+    ];
+    push_editor_video_codec(
+        &mut args,
+        encoder_name,
+        quality,
+        engine,
+        output_format,
+        (fps * 2.0).round().max(1.0) as u32,
+        target.and_then(|target| target.maxrate_kbps),
+        target.and_then(|target| target.bufsize_kbps),
+    )?;
+    args.push(output.to_string_lossy().to_string());
     Ok(args)
+}
+
+/// `select` que deja solo los tramos de muestra y renumera los fotogramas.
+fn sample_select_filter(windows: &[(f64, f64)]) -> String {
+    let terms: Vec<String> = windows
+        .iter()
+        .map(|(start, duration)| format!("between(t,{start:.3},{:.3})", start + duration))
+        .collect();
+    format!(",select='{}',setpts=N/FRAME_RATE/TB", terms.join("+"))
 }
 
 #[derive(Clone, Copy)]
@@ -2367,6 +2633,8 @@ fn build_video_graph(
     stabilization_filters: &HashMap<String, ClipStabilization>,
     tracking: &TrackingLayers,
     tracking_input_base: usize,
+    enhance: Option<&str>,
+    sample_select: Option<String>,
     output: &Path,
 ) -> Result<String> {
     let mut graph =
@@ -2791,11 +3059,15 @@ fn build_video_graph(
             )),
         }
     }
-    let upload = if hardware_upload {
-        ",format=nv12,hwupload"
-    } else {
-        ""
-    };
+    if let Some(enhance) = enhance.map(str::trim).filter(|filter| !filter.is_empty()) {
+        video_chain.push_str(&format!(",{enhance}"));
+    }
+    // La selección de muestras va al final: los títulos usan la marca de tiempo.
+    let upload = format!(
+        "{}{}",
+        sample_select.as_deref().unwrap_or(""),
+        if hardware_upload { ",format=nv12,hwupload" } else { "" }
+    );
     if let Some((overlay, watermark_input)) = watermark {
         video_chain.push_str("[vpre]");
         graph.push_str(&format!(";{video_chain}"));
@@ -2806,7 +3078,7 @@ fn build_video_graph(
             overlay.overlay_y()
         ));
     } else {
-        video_chain.push_str(upload);
+        video_chain.push_str(&upload);
         video_chain.push_str("[vout]");
         graph.push_str(&format!(";{video_chain}"));
     }
@@ -5062,6 +5334,73 @@ mod tests {
     }
 
     #[test]
+    fn motor_de_calidad_en_el_editor() {
+        let format = EditorOutputFormat {
+            container: EditorExportContainer::Mp4,
+            video_codec: EditorExportVideoCodec::Av1,
+            audio_codec: EditorExportAudioCodec::Aac,
+            audio_bitrate_kbps: None,
+            ten_bit: true,
+        };
+        let engine = EditorEngine {
+            speed: crate::quality::SpeedMode::Fast,
+            enhance: Some("cas=strength=0.3".to_string()),
+            crf: Some(37),
+            sample_windows: None,
+            intermediate: false,
+        };
+        let build = |engine: &EditorEngine| {
+            build_editor_args_with_engine(
+                &project(),
+                EditorExportQuality::High,
+                None,
+                EditorAudioExportOptions::default(),
+                EditorTonemap::default(),
+                None,
+                "libsvtav1",
+                format,
+                &HashMap::new(),
+                &TrackingLayers::default(),
+                engine,
+                Path::new("/tmp/salida.mp4"),
+            )
+            .unwrap()
+        };
+        let args = build(&engine);
+        let graph = args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1].clone();
+        assert!(graph.contains(",cas=strength=0.3"));
+        assert!(args.windows(2).any(|pair| pair == ["-crf", "37"]));
+        assert!(args.windows(2).any(|pair| pair == ["-preset", "8"]));
+
+        // Muestras: referencia FFV1 sin audio, solo los tramos pedidos.
+        let sample = build(&EditorEngine {
+            sample_windows: Some(vec![(0.5, 1.0), (3.0, 1.0)]),
+            ..engine.clone()
+        });
+        let graph = sample[sample.iter().position(|a| a == "-filter_complex").unwrap() + 1].clone();
+        assert!(graph.contains("select='between(t,0.500,1.500)+between(t,3.000,4.000)'"));
+        assert!(sample.windows(2).any(|pair| pair == ["-c:v", "ffv1"]));
+        assert!(sample.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p10le"]));
+        assert!(sample.contains(&"-an".to_string()));
+        assert!(!sample.contains(&"-movflags".to_string()));
+
+        let trial = build_editor_trial_args(
+            Path::new("/tmp/ref.nut"),
+            "libsvtav1",
+            EditorExportQuality::High,
+            &EditorEngine { crf: Some(40), ..engine },
+            format,
+            None,
+            30.0,
+            Path::new("/tmp/prueba.mp4"),
+        )
+        .unwrap();
+        assert!(trial.windows(2).any(|pair| pair == ["-i", "/tmp/ref.nut"]));
+        assert!(trial.windows(2).any(|pair| pair == ["-crf", "40"]));
+        assert_eq!(trial.last().unwrap(), "/tmp/prueba.mp4");
+    }
+
+    #[test]
     fn av1_funciona_en_los_tres_contenedores_y_respeta_10_bits() {
         for (container, audio_codec) in [
             (EditorExportContainer::Mp4, EditorExportAudioCodec::Aac),
@@ -5331,5 +5670,67 @@ mod tests {
         assert!(graph.contains("geq=r='r(X,Y)'"));
         assert!(graph.contains("[vpre][wm]overlay=W-w-11:H-h-11"));
         assert!(args.windows(2).any(|pair| pair == ["-loop", "1"]));
+    }
+
+    #[test]
+    fn intermedio_de_ia_es_ffv1_con_audio_y_sin_faststart() {
+        let p = project();
+        let format = EditorOutputFormat {
+            container: EditorExportContainer::Mkv,
+            video_codec: EditorExportVideoCodec::H264,
+            audio_codec: EditorExportAudioCodec::Flac,
+            audio_bitrate_kbps: None,
+            ten_bit: false,
+        };
+        let args = build_editor_args_with_engine(
+            &p,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "ffv1",
+            format,
+            &HashMap::new(),
+            &TrackingLayers::default(),
+            &EditorEngine {
+                intermediate: true,
+                ..Default::default()
+            },
+            &PathBuf::from("/tmp/composicion.mkv"),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "ffv1"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "flac"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "[aout]"]));
+        assert!(!args.iter().any(|arg| arg == "-an"));
+        assert!(!args.iter().any(|arg| arg == "+faststart"));
+    }
+
+    #[test]
+    fn proyecto_intermedio_conserva_audio_y_se_puede_recodificar() {
+        let synthetic =
+            editor_project_for_rendered_video("/tmp/ia.mkv", 1920, 1080, 60.0, 2.5, true);
+        assert_eq!(synthetic.clips.len(), 1);
+        assert_eq!(synthetic.assets.len(), 1);
+        let args = build_editor_args_with_engine(
+            &synthetic,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx264",
+            EditorOutputFormat::default(),
+            &HashMap::new(),
+            &TrackingLayers::default(),
+            &EditorEngine::default(),
+            &PathBuf::from("/tmp/final.mp4"),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "aac"]));
+        assert!(args.windows(2).any(|pair| pair == ["-r", "60"]));
+        assert!(args.contains(&"/tmp/ia.mkv".to_string()));
     }
 }

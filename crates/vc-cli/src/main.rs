@@ -12,7 +12,7 @@ use vc_core::{
     StabilizationPreset, StabilizationSettings, build_vidstab_detect_args,
     build_vidstab_transform_filter, plan_stabilization_geometry, scale_trf,
     EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, FillMode, MediaInfo, Orientation,
-    PlanOptions, Preset, PresetKind, QualityMode, TrimRange, VoiceLevelPreset, analyze_voice_level,
+    PlanOptions, Preset, PresetKind, QualityMode, SpeedMode, TrimRange, VoiceLevelPreset, analyze_voice_level,
     build_ffmpeg_args, build_level_audio_args, build_mastering_filter, detect_encoders,
     final_gain_db, level_audio_temp_path, leveling_filter, load_builtin_presets,
     measure_loudness_range, plan_encode, probe_media, resolve_preset,
@@ -59,6 +59,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Herramientas de IA local (Real-ESRGAN, RIFE).
+    Ai {
+        #[command(subcommand)]
+        action: AiAction,
+    },
     /// Lista los presets incluidos.
     Presets {
         #[arg(long)]
@@ -85,6 +90,8 @@ enum Commands {
         out: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        engine: EngineArgs,
     },
     /// Codifica un video con el preset indicado.
     Encode {
@@ -110,6 +117,8 @@ enum Commands {
         /// Estabiliza la imagen antes de codificar.
         #[arg(long, value_enum)]
         stabilize: Option<StabilizeArg>,
+        #[command(flatten)]
+        engine: EngineArgs,
     },
     /// Analiza la variación de voz de un archivo.
     VoiceAnalyze {
@@ -142,6 +151,254 @@ impl From<StabilizeArg> for StabilizationPreset {
             StabilizeArg::Tripod => Self::Tripod,
         }
     }
+}
+
+/// Opciones del motor de calidad.
+#[derive(clap::Args, Clone, Copy, Debug)]
+struct EngineArgs {
+    /// Velocidad frente a calidad por bit.
+    #[arg(long, value_enum, default_value = "quality")]
+    speed: SpeedArg,
+    /// Desactiva la búsqueda de calidad por VMAF.
+    #[arg(long)]
+    no_vmaf_search: bool,
+    /// Desactiva las mejoras de imagen (limpieza, nitidez, deband).
+    #[arg(long)]
+    no_enhance: bool,
+    /// Corrección suave de exposición, contraste y saturación.
+    #[arg(long)]
+    auto_color: bool,
+    /// Superresolución con IA (Real-ESRGAN) si la fuente es menor que el destino.
+    #[arg(long)]
+    ai_upscale: bool,
+    /// Interpola con IA (RIFE) hasta estos fps (60 o 120).
+    #[arg(long)]
+    fps: Option<u32>,
+}
+
+#[derive(Subcommand, Clone, Copy, Debug)]
+enum AiAction {
+    /// Muestra qué herramientas están instaladas.
+    Status,
+    /// Descarga e instala una herramienta (verificada con SHA-256).
+    Install {
+        #[arg(value_enum)]
+        tool: AiToolArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AiToolArg {
+    /// Real-ESRGAN.
+    Upscale,
+    /// RIFE.
+    Interpolate,
+    /// Aceleración NVIDIA (TensorRT/CUDA, ~3 GB).
+    Nvidia,
+}
+
+fn cmd_ai(action: AiAction) -> Result<()> {
+    use vc_core::quality::ai;
+    match action {
+        AiAction::Status => {
+            for status in ai::ai_status() {
+                println!(
+                    "{}: {}",
+                    status.label,
+                    match &status.path {
+                        Some(path) => format!("instalado ({path})"),
+                        None => format!("no instalado ({:.0} MB de descarga)", status.download_mb),
+                    }
+                );
+            }
+            println!("GPU: {:?}", ai::detect_gpu_vendor());
+            Ok(())
+        }
+        AiAction::Install { tool } => {
+            let tool = match tool {
+                AiToolArg::Upscale => ai::AiTool::Upscale,
+                AiToolArg::Interpolate => ai::AiTool::Interpolate,
+                AiToolArg::Nvidia => ai::AiTool::Nvidia,
+            };
+            let mut run = |step: &ai::InstallStep| -> vc_core::Result<()> {
+                println!("{}", step.message);
+                let status = std::process::Command::new(step.program)
+                    .args(&step.args)
+                    .status()
+                    .map_err(|error| vc_core::Error::Other(error.to_string()))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(vc_core::Error::Other(format!("{} falló", step.program)))
+                }
+            };
+            let path = ai::install_package(tool, &mut run)?;
+            println!("Instalado: {}", path.display());
+            Ok(())
+        }
+    }
+}
+
+/// Pasada de IA: si hace falta, crea el video intermedio y devuelve el plan
+/// rehecho sobre él (con su `MediaInfo`).
+fn ai_prepass_cli(
+    plan: EncodePlan,
+    info: MediaInfo,
+    preset: &Preset,
+    options: &PlanOptions,
+    catalog: &EncoderCatalog,
+) -> Result<(EncodePlan, MediaInfo, PlanOptions, Option<PathBuf>)> {
+    use vc_core::quality::ai;
+    let Some(prepass) = ai::plan_prepass(
+        &info,
+        Some(plan.width.min(plan.height)),
+        options.enhance.upscale_ai,
+        options.enhance.fps_target,
+    ) else {
+        return Ok((plan, info, options.clone(), None));
+    };
+    let work_dir = std::env::temp_dir().join(format!("vc-ia-{}", std::process::id()));
+    eprintln!("{}", prepass.describe());
+    let mut run = |tool: ai::PrepassTool, args: &[String]| -> vc_core::Result<()> {
+        let program = match tool {
+            ai::PrepassTool::Ffmpeg => PathBuf::from(&catalog.ffmpeg_path),
+            ai::PrepassTool::Upscale => ai::binary_path(ai::AiTool::Upscale)
+                .ok_or_else(|| vc_core::Error::Other("Real-ESRGAN no está instalado".into()))?,
+            ai::PrepassTool::Interpolate => ai::binary_path(ai::AiTool::Interpolate)
+                .ok_or_else(|| vc_core::Error::Other("RIFE no está instalado".into()))?,
+        };
+        let output = std::process::Command::new(&program)
+            .args(args)
+            .output()
+            .map_err(|error| vc_core::Error::Other(error.to_string()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(vc_core::Error::Other(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ))
+        }
+    };
+    let mut progress = |fraction: f64, message: String| {
+        eprintln!("{:>5.1}% {message}", fraction * 100.0);
+    };
+    let start = plan.trim_start_sec.unwrap_or(0.0);
+    // NVIDIA con el backend TensorRT/CUDA instalado: en memoria, sin PNG.
+    let nvidia = if ai::nvidia::ready() {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        match ai::nvidia::run_prepass(
+            &prepass,
+            &info,
+            start,
+            plan.duration_sec,
+            &work_dir,
+            Path::new(&catalog.ffmpeg_path),
+            &cancelled,
+            &mut |_| {},
+            &mut progress,
+        ) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("IA NVIDIA falló ({error}); se intenta con Vulkan.");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let result = match nvidia {
+        Some(path) => Ok(path),
+        None => ai::run_prepass(
+            &prepass,
+            &info,
+            start,
+            plan.duration_sec,
+            &work_dir,
+            ai::detect_gpu_vendor(),
+            &mut run,
+            &mut progress,
+        ),
+    };
+    let intermediate = match result {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            eprintln!("IA omitida: {error}");
+            return Ok((plan, info, options.clone(), None));
+        }
+    };
+    let new_info = probe_media(&intermediate)?;
+    let mut new_options = options.clone();
+    new_options.trim = None;
+    let mut new_plan = plan_encode(&new_info, preset, &new_options, catalog)?;
+    new_plan.warnings.insert(0, prepass.describe());
+    Ok((new_plan, new_info, new_options, Some(work_dir)))
+}
+
+impl EngineArgs {
+    fn enhance(&self) -> vc_core::quality::EnhanceOptions {
+        let mut options = if self.no_enhance {
+            vc_core::quality::EnhanceOptions::off()
+        } else {
+            vc_core::quality::EnhanceOptions {
+                auto_color: self.auto_color,
+                ..Default::default()
+            }
+        };
+        // La IA se pide aparte: `--no-enhance` solo apaga limpieza/nitidez/color.
+        options.upscale_ai = self.ai_upscale;
+        options.fps_target = self.fps;
+        options
+    }
+}
+
+fn cli_source_profile(
+    info: &MediaInfo,
+    catalog: &EncoderCatalog,
+    enhance: &vc_core::quality::EnhanceOptions,
+) -> vc_core::quality::SourceProfile {
+    let profile = vc_core::quality::analyze_source(
+        Path::new(&catalog.ffmpeg_path),
+        &info.path,
+        info.display_width,
+        info.display_height,
+        0.0,
+        info.duration_sec,
+        enhance,
+    );
+    if let Some(sigma) = profile.noise_sigma {
+        eprintln!("Ruido de la fuente: σ {sigma:.2}");
+    }
+    profile
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SpeedArg {
+    /// Encoder por GPU si existe.
+    Fast,
+    /// Encoder por CPU con presets lentos.
+    Quality,
+    /// Presets más lentos y objetivo de calidad más alto.
+    Monster,
+}
+
+impl From<SpeedArg> for SpeedMode {
+    fn from(value: SpeedArg) -> Self {
+        match value {
+            SpeedArg::Fast => Self::Fast,
+            SpeedArg::Quality => Self::Quality,
+            SpeedArg::Monster => Self::Monster,
+        }
+    }
+}
+
+/// Cambia un proxy de cámara (LRV/LRF) por su original y lo avisa.
+fn resolve_input(input: &std::path::Path) -> PathBuf {
+    let resolution = vc_core::resolve_master(input);
+    if let Some(note) = vc_core::quality::resolution_note(&resolution, None) {
+        eprintln!("Aviso: {note}");
+    }
+    resolution.master
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -252,6 +509,7 @@ fn main() -> Result<()> {
         } => cmd_track(input, &zone, from, to, surface, json),
         Commands::Encoders { json } => cmd_encoders(json),
         Commands::Presets { json } => cmd_presets(json),
+        Commands::Ai { action } => cmd_ai(action),
         Commands::Plan {
             input,
             preset,
@@ -263,6 +521,7 @@ fn main() -> Result<()> {
             encoder,
             out,
             json,
+            engine,
         } => cmd_plan(
             input,
             preset,
@@ -274,6 +533,7 @@ fn main() -> Result<()> {
             encoder,
             out,
             json,
+            engine,
         ),
         Commands::Encode {
             input,
@@ -287,6 +547,7 @@ fn main() -> Result<()> {
             encoder,
             voice_level,
             stabilize,
+            engine,
         } => cmd_encode(
             input,
             preset,
@@ -299,6 +560,7 @@ fn main() -> Result<()> {
             encoder,
             voice_level,
             stabilize,
+            engine,
         ),
         Commands::VoiceAnalyze {
             input,
@@ -468,7 +730,9 @@ fn cmd_plan(
     encoder: Option<String>,
     out: Option<PathBuf>,
     json: bool,
+    engine: EngineArgs,
 ) -> Result<()> {
+    let input = resolve_input(&input);
     let output = out.unwrap_or_else(|| default_output(&input, &preset_id));
     let plan = build_plan(
         &input,
@@ -480,6 +744,7 @@ fn cmd_plan(
         trim_end,
         encoder,
         output,
+        engine,
     )?;
     if json {
         println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -592,7 +857,9 @@ fn cmd_encode(
     encoder: Option<String>,
     voice_level: VoiceLevelArg,
     stabilize: Option<StabilizeArg>,
+    engine: EngineArgs,
 ) -> Result<()> {
+    let input = resolve_input(&input);
     let info = probe_media(&input)?;
     let preset = vc_core::preset_by_id(&preset_id)?;
     let catalog = detect_encoders()?;
@@ -604,14 +871,22 @@ fn cmd_encode(
         encoder_preference: EncoderPreference::Auto,
         encoder_override: encoder,
         output: out.clone(),
+        speed: engine.speed.into(),
+        enhance: engine.enhance(),
+        source_profile: Some(cli_source_profile(&info, &catalog, &engine.enhance())),
     };
-    let mut plan = plan_encode(&info, &preset, &options, &catalog)?;
+    let plan = plan_encode(&info, &preset, &options, &catalog)?;
+    let (mut plan, info, options, ai_dir) = ai_prepass_cli(plan, info, &preset, &options, &catalog)?;
     let prepared = prepare_voice_cli(&mut plan, &preset, voice_level.into(), &catalog)?;
 
     let trf = match stabilize {
         Some(preset) => prepare_stabilization_cli(&mut plan, &info, &options, preset, &catalog)?,
         None => None,
     };
+
+    if !engine.no_vmaf_search {
+        quality_search_cli(&mut plan, &preset, options.quality, &catalog);
+    }
 
     println!(
         "{}: {}×{} @ {:.2} fps, {}, CRF {}, maxrate {} kbps",
@@ -636,6 +911,9 @@ fn cmd_encode(
     let result = encode_with_fallback(&plan, &info, &preset, &options, &catalog);
     cleanup_prepared(prepared.as_deref());
     cleanup_prepared(trf.as_deref());
+    if let Some(dir) = ai_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     result?;
     println!(
         "Listo: {} (codificación {:.1} s)",
@@ -643,6 +921,63 @@ fn cmd_encode(
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// Busca el CRF por VMAF. Si no se puede, sigue con el CRF del preset.
+fn quality_search_cli(
+    plan: &mut EncodePlan,
+    preset: &Preset,
+    quality: QualityMode,
+    catalog: &EncoderCatalog,
+) {
+    if let Err(reason) = vc_core::search_supported(plan) {
+        eprintln!("Búsqueda de calidad omitida: {reason}.");
+        return;
+    }
+    let Some(vmaf_ffmpeg) = vc_core::util::ffmpeg_with_filter("libvmaf") else {
+        eprintln!("Búsqueda de calidad omitida: ningún FFmpeg incluye libvmaf.");
+        return;
+    };
+    let work_dir = std::env::temp_dir().join(format!("vc-calidad-{}", std::process::id()));
+    let started = Instant::now();
+    let encode_ffmpeg = vc_core::util::software_ffmpeg(&plan.encoder)
+        .unwrap_or_else(|| PathBuf::from(&catalog.ffmpeg_path));
+    let mut run = |tool: vc_core::SearchTool, args: &[String]| -> vc_core::Result<()> {
+        let binary = match tool {
+            vc_core::SearchTool::Encode => encode_ffmpeg.as_path(),
+            vc_core::SearchTool::Vmaf => vmaf_ffmpeg.as_path(),
+        };
+        let output = std::process::Command::new(binary)
+            .args(args)
+            .output()
+            .map_err(|error| vc_core::Error::Other(error.to_string()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(vc_core::Error::Other(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ))
+        }
+    };
+    let mut note = |message: String| eprintln!("{message}");
+    let result = vc_core::run_quality_search(plan, preset.kind, quality, &work_dir, &mut run, &mut note);
+    let _ = std::fs::remove_dir_all(&work_dir);
+    match result {
+        Ok(result) => {
+            for trial in &result.trials {
+                eprintln!(
+                    "  CRF {:>2}: VMAF {:.2} (p5 {:.2}) {:.1} Mbps",
+                    trial.crf,
+                    trial.score.mean,
+                    trial.score.p5,
+                    trial.score.kbps / 1000.0
+                );
+            }
+            eprintln!("({:.1} s)", started.elapsed().as_secs_f64());
+            vc_core::apply_quality_search(plan, result);
+        }
+        Err(error) => eprintln!("Búsqueda de calidad omitida: {error}"),
+    }
 }
 
 fn encode_with_fallback(
@@ -789,6 +1124,7 @@ fn build_plan(
     trim_end: Option<f64>,
     encoder: Option<String>,
     output: PathBuf,
+    engine: EngineArgs,
 ) -> Result<EncodePlan> {
     let info = probe_media(input)?;
     let preset = vc_core::preset_by_id(preset_id)?;
@@ -801,6 +1137,9 @@ fn build_plan(
         encoder_preference: EncoderPreference::Auto,
         encoder_override: encoder,
         output,
+        speed: engine.speed.into(),
+        enhance: engine.enhance(),
+        source_profile: Some(cli_source_profile(&info, &catalog, &engine.enhance())),
     };
     Ok(plan_encode(&info, &preset, &options, &catalog)?)
 }
@@ -893,12 +1232,16 @@ fn run_plan(plan: &EncodePlan, catalog: &EncoderCatalog) -> Result<bool> {
     let _ = std::fs::remove_file(&partial);
 
     let args = build_ffmpeg_args(&partial_plan)?;
-    let mut child = Command::new(&catalog.ffmpeg_path)
+    // Por software, el FFmpeg con las bibliotecas más nuevas (SVT-AV1 4.x es
+    // mucho más rápido que el del sistema).
+    let ffmpeg = vc_core::util::software_ffmpeg(&plan.encoder)
+        .unwrap_or_else(|| PathBuf::from(&catalog.ffmpeg_path));
+    let mut child = Command::new(&ffmpeg)
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("no se pudo lanzar {}", catalog.ffmpeg_path))?;
+        .with_context(|| format!("no se pudo lanzar {}", ffmpeg.display()))?;
 
     let stderr = child.stderr.take().context("ffmpeg no expuso stderr")?;
     let tail = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -998,5 +1341,29 @@ fn kind_label(kind: EncoderKind) -> &'static str {
         EncoderKind::Amf => "AMF",
         EncoderKind::Vaapi => "VAAPI",
         EncoderKind::Software => "SW",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_enhance_no_apaga_la_ia() {
+        let args = EngineArgs {
+            speed: SpeedArg::Quality,
+            no_vmaf_search: true,
+            no_enhance: true,
+            auto_color: true,
+            ai_upscale: true,
+            fps: Some(60),
+        };
+        let enhance = args.enhance();
+        assert!(enhance.upscale_ai);
+        assert_eq!(enhance.fps_target, Some(60));
+        assert_eq!(enhance.denoise, vc_core::quality::EnhanceLevel::Off);
+        assert_eq!(enhance.sharpen, vc_core::quality::EnhanceLevel::Off);
+        assert!(!enhance.deband);
+        assert!(!enhance.auto_color);
     }
 }

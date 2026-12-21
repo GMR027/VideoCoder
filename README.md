@@ -54,6 +54,14 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Interfaz de escritorio afinada con el sistema de diseño de Google Stitch
 - [x] Paquete `.deb` para Ubuntu/Debian
 - [x] VMAF integrado en la UI (análisis bajo demanda)
+- [x] Motor de calidad: usa el original aunque se abra el proxy LRV/LRF de la cámara, YouTube en 4K con fuentes ≥1440p, escalado al destino, x264/x265/SVT-AV1 con presets lentos y ajustes psicovisuales
+- [x] Calidad por video (VMAF): prueba muestras con varios CRF y elige el archivo más ligero que cumple el objetivo
+- [x] Mejoras de imagen: limpieza de ruido según el ruido medido, nitidez adaptativa (CAS), deband y color suave
+- [x] IA local (ncnn-Vulkan, AMD/NVIDIA/Intel): superresolución Real-ESRGAN e interpolación RIFE a 60/120 fps, descarga bajo demanda verificada con SHA-256
+- [x] Editor: la exportación usa el mismo motor (preset por velocidad, mejoras de imagen, búsqueda VMAF sobre muestras de la composición e IA local sobre la composición montada)
+- [x] Lote: dos trabajos a la vez con reparto GPU/CPU; en modo Rápido, si la GPU está ocupada el siguiente video va por CPU
+- [x] Codificación por software con el FFmpeg más nuevo disponible (SVT-AV1 4.x en `~/.local/bin`: 2.2× más rápido que el del sistema)
+- [x] IA en NVIDIA con TensorRT/CUDA (ONNX Runtime en un entorno Python aislado, sin pasar fotogramas por disco)
 - [ ] Presets remotos firmados
 - [ ] App móvil nativa
 

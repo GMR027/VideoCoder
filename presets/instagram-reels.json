@@ -32,5 +32,5 @@
   "faststart": true,
   "defaultFill": true,
   "allowHdr": false,
-  "allowUpscale": false
+  "allowUpscale": true
 }

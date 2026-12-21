@@ -120,6 +120,28 @@ fn ffmpeg_has_encoder(path: &Path, encoder: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// FFmpeg para un encoder por software (x264, x265, SVT-AV1, FFV1).
+///
+/// Los builds locales del usuario (`~/.local/bin`) suelen traer bibliotecas
+/// mucho más nuevas que el FFmpeg del sistema: SVT-AV1 4.x codifica 2.2× más
+/// rápido que la 1.7 de Ubuntu 24.04. Solo se usa sin VA-API, así que la libva
+/// del build estático no importa. Para encoders por hardware devuelve `None`.
+pub fn software_ffmpeg(encoder: &str) -> Option<PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const SOFTWARE: [&str; 6] = ["libx264", "libx265", "libsvtav1", "libaom-av1", "libvpx-vp9", "ffv1"];
+    if !SOFTWARE.contains(&encoder) || std::env::var_os("VC_FFMPEG").is_some() {
+        return None;
+    }
+    static CACHE: Mutex<Option<HashMap<String, Option<PathBuf>>>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    cache
+        .get_or_insert_with(HashMap::new)
+        .entry(encoder.to_string())
+        .or_insert_with(|| ffmpeg_with_encoder(encoder))
+        .clone()
+}
+
 /// Busca un FFmpeg que incluya un decoder concreto (por ejemplo `webp_anim`).
 pub fn ffmpeg_with_decoder(decoder: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();

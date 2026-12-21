@@ -11,6 +11,7 @@ pub mod presets;
 pub mod preview;
 pub mod probe;
 pub mod progress;
+pub mod quality;
 pub mod reframe;
 pub mod stabilize;
 pub mod studio;
@@ -38,8 +39,8 @@ pub use editor::{
     ClipStabilization, clip_stabilization_geometry,
     build_editor_args_with_encoder_format_and_stabilization,
     build_editor_args_with_render_options, build_editor_args_with_target,
-    TrackingLayers, build_editor_args_with_tracking,
-    build_editor_audio_premix_args, editor_duration, editor_titles_fonts_dir, editor_titles_path,
+    TrackingLayers, build_editor_args_with_tracking, build_editor_args_with_engine, build_editor_trial_args, editor_default_crf, EditorEngine,
+    build_editor_audio_premix_args, editor_duration, editor_project_for_rendered_video, editor_titles_fonts_dir, editor_titles_path,
     validate_editor_files, validate_editor_project,
 };
 pub use fonts::font_family_name;
@@ -55,7 +56,7 @@ pub use planner::{
     plan_stabilization_geometry,
 };
 pub use presets::{
-    AudioPreset, HdrPreset, Limits, Preset, PresetKind, VideoPreset, load_builtin_presets,
+    AudioPreset, HdrPreset, Limits, Preset, PresetKind, PresetUpgrade, VideoPreset, load_builtin_presets,
     preset_by_id, social_presets,
 };
 pub use preview::{
@@ -67,6 +68,10 @@ pub use probe::{
     AudioFileInfo, AudioInfo, HdrInfo, MediaInfo, VideoInfo, probe_audio, probe_media,
 };
 pub use progress::{EncodeProgress, ProgressParser};
+pub use quality::{
+    QualitySearchResult, SearchTool, SourceResolution, SpeedMode, apply_quality_search,
+    resolve_master, run_quality_search, search_supported,
+};
 pub use reframe::{
     REFRAME_FPS, ReframeAnalysis, ReframeSample, analyze_reframe,
     build_reframe_args as build_reframe_extract_args,

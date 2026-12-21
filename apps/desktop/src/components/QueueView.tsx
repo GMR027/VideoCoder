@@ -87,6 +87,8 @@ type Props = {
   setToast: (message: string) => void;
 };
 
+const MAX_PARALLEL_JOBS = 2;
+
 export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
   {
     presets,
@@ -139,7 +141,8 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
   const itemsRef = useRef<QueueItem[]>([]);
   const pausedRef = useRef(true);
   const activeRef = useRef(false);
-  const activeJobRef = useRef<{ jobId: string; itemId: string } | null>(null);
+  /** Trabajos en marcha: jobId → itemId. */
+  const activeJobsRef = useRef<Map<string, string>>(new Map());
   const startItemRef = useRef<(item: QueueItem) => void>(() => {});
 
   const socialPresets = useMemo(
@@ -188,14 +191,19 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
       return;
     }
 
-    const next = itemsRef.current.find((item) => item.status === "pending");
-    if (!next) {
-      setActiveBoth(false);
-      setPausedBoth(false);
-      return;
+    // Hasta dos trabajos a la vez: el backend reparte GPU y CPU y espera si
+    // ambos necesitan el mismo recurso.
+    while (activeJobsRef.current.size < MAX_PARALLEL_JOBS) {
+      const next = itemsRef.current.find((item) => item.status === "pending");
+      if (!next) {
+        if (activeJobsRef.current.size === 0) {
+          setActiveBoth(false);
+          setPausedBoth(false);
+        }
+        return;
+      }
+      startItemRef.current(next);
     }
-
-    startItemRef.current(next);
   }, [setActiveBoth, setPausedBoth]);
 
   const startItem = useCallback(
@@ -209,7 +217,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
       void persist(itemsRef.current, pausedRef.current);
 
       const jobId = newJobId();
-      activeJobRef.current = { jobId, itemId: item.id };
+      activeJobsRef.current.set(jobId, item.id);
       setRunning(true);
 
       try {
@@ -237,8 +245,8 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         }
       } catch (error) {
         updateItem(item.id, { status: "error", error: String(error) });
-        activeJobRef.current = null;
-        setRunning(false);
+        activeJobsRef.current.delete(jobId);
+        setRunning(activeJobsRef.current.size > 0);
         void persist(itemsRef.current, pausedRef.current);
         processNext();
       }
@@ -312,10 +320,11 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         const progressUnlisten = await listen<EncodeProgress>(
           "encode-progress",
           (event) => {
-            const activeJob = activeJobRef.current;
-            if (!activeJob || event.payload.jobId !== activeJob.jobId) {
+            const itemId = activeJobsRef.current.get(event.payload.jobId);
+            if (!itemId) {
               return;
             }
+            const activeJob = { jobId: event.payload.jobId, itemId };
             updateItem(activeJob.itemId, { progress: event.payload });
           },
         );
@@ -323,10 +332,11 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         const doneUnlisten = await listen<DonePayload>(
           "encode-done",
           (event) => {
-            const activeJob = activeJobRef.current;
-            if (!activeJob || event.payload.jobId !== activeJob.jobId) {
+            const itemId = activeJobsRef.current.get(event.payload.jobId);
+            if (!itemId) {
               return;
             }
+            const activeJob = { jobId: event.payload.jobId, itemId };
 
             updateItem(activeJob.itemId, {
               status: "done",
@@ -335,8 +345,8 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               elapsedSec: event.payload.elapsedSec,
               progress: null,
             });
-            activeJobRef.current = null;
-            setRunning(false);
+            activeJobsRef.current.delete(activeJob.jobId);
+            setRunning(activeJobsRef.current.size > 0);
             void persist(itemsRef.current, pausedRef.current);
             processNext();
           },
@@ -345,10 +355,11 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         const errorUnlisten = await listen<EncodeErrorPayload>(
           "encode-error",
           (event) => {
-            const activeJob = activeJobRef.current;
-            if (!activeJob || event.payload.jobId !== activeJob.jobId) {
+            const itemId = activeJobsRef.current.get(event.payload.jobId);
+            if (!itemId) {
               return;
             }
+            const activeJob = { jobId: event.payload.jobId, itemId };
 
             updateItem(activeJob.itemId, {
               status: "error",
@@ -356,8 +367,8 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               progress: null,
               note: undefined,
             });
-            activeJobRef.current = null;
-            setRunning(false);
+            activeJobsRef.current.delete(activeJob.jobId);
+            setRunning(activeJobsRef.current.size > 0);
             void persist(itemsRef.current, pausedRef.current);
             processNext();
           },
@@ -366,17 +377,18 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         const cancelledUnlisten = await listen<{ jobId: string }>(
           "encode-cancelled",
           (event) => {
-            const activeJob = activeJobRef.current;
-            if (!activeJob || event.payload.jobId !== activeJob.jobId) {
+            const itemId = activeJobsRef.current.get(event.payload.jobId);
+            if (!itemId) {
               return;
             }
+            const activeJob = { jobId: event.payload.jobId, itemId };
 
             updateItem(activeJob.itemId, {
               status: "cancelled",
               progress: null,
             });
-            activeJobRef.current = null;
-            setRunning(false);
+            activeJobsRef.current.delete(activeJob.jobId);
+            setRunning(activeJobsRef.current.size > 0);
             setActiveBoth(false);
             setPausedBoth(true);
             void persist(itemsRef.current, true);
@@ -386,10 +398,11 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         const noteUnlisten = await listen<EncodeNotePayload>(
           "encode-note",
           (event) => {
-            const activeJob = activeJobRef.current;
-            if (!activeJob || event.payload.jobId !== activeJob.jobId) {
+            const itemId = activeJobsRef.current.get(event.payload.jobId);
+            if (!itemId) {
               return;
             }
+            const activeJob = { jobId: event.payload.jobId, itemId };
             updateItem(activeJob.itemId, { note: event.payload.message });
             void persist(itemsRef.current, pausedRef.current);
           },
@@ -483,9 +496,14 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
             continue;
           }
 
+          if (info.sourceNote) {
+            setToast(info.sourceNote);
+          }
+          // Si se abrió un proxy de cámara, `info.path` es el original.
+          const source = info.path;
           const duplicate = itemsRef.current.some(
             (item) =>
-              item.inputPath === path && item.presetId === preset.id,
+              item.inputPath === source && item.presetId === preset.id,
           );
           if (duplicate) {
             skipped += 1;
@@ -501,8 +519,8 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               : orientationMode;
           newItems.push({
             id: newJobId(),
-            inputPath: path,
-            inputName: fileName(path),
+            inputPath: source,
+            inputName: fileName(source),
             presetId: preset.id,
             presetLabel: preset.label,
             platform: preset.platform,
@@ -774,29 +792,30 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
 
   const cancelCurrent = useCallback(async () => {
     setPausedBoth(true);
-    const activeJob = activeJobRef.current;
-    if (!activeJob) {
+    const jobIds = [...activeJobsRef.current.keys()];
+    if (jobIds.length === 0) {
       setActiveBoth(false);
       return;
     }
-    try {
-      await invoke("cancel_encode", { jobId: activeJob.jobId });
-    } catch (error) {
-      setToast(`No se pudo cancelar: ${String(error)}`);
+    for (const jobId of jobIds) {
+      try {
+        await invoke("cancel_encode", { jobId });
+      } catch (error) {
+        setToast(`No se pudo cancelar: ${String(error)}`);
+      }
     }
   }, [setActiveBoth, setPausedBoth, setToast]);
 
   const cancelAll = useCallback(async () => {
-    const activeJob = activeJobRef.current;
-    if (activeJob) {
+    for (const jobId of activeJobsRef.current.keys()) {
       try {
-        await invoke("cancel_encode", { jobId: activeJob.jobId });
+        await invoke("cancel_encode", { jobId });
       } catch {
         // El proceso pudo haber terminado.
       }
     }
 
-    activeJobRef.current = null;
+    activeJobsRef.current.clear();
     setRunning(false);
     setActiveBoth(false);
     setPausedBoth(false);
@@ -817,7 +836,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
     (id: string) => {
       updateItem(id, { status: "pending", error: undefined, progress: null });
       void persist(itemsRef.current, pausedRef.current);
-      if (activeRef.current && !pausedRef.current && !activeJobRef.current) {
+      if (activeRef.current && !pausedRef.current) {
         processNext();
       }
     },
@@ -833,7 +852,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
     itemsRef.current = next;
     setItems(next);
     void persist(next, pausedRef.current);
-    if (activeRef.current && !pausedRef.current && !activeJobRef.current) {
+    if (activeRef.current && !pausedRef.current) {
       processNext();
     }
   }, [persist, processNext]);

@@ -22,25 +22,25 @@ use vc_core::{
     EditorGraphicKind, graphic_svg,
     TrackingLayers,
     AudioFileInfo, AudioFx, AudioLoudness, AutoColorSuggestion, EditorAssetKind,
-    EditorAudioExportOptions,
+    EditorAudioExportOptions, EditorEngine,
     EditorExportAudioCodec, EditorExportContainer, EditorExportFill, EditorExportQuality,
     EditorExportTarget, EditorExportVideoCodec, EditorOutputFormat, EditorProject, EditorTonemap,
     EditorTonemapAlgorithm, EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, FillMode,
     MediaInfo, Orientation, PlanOptions, PreviewAcceleration, PreviewBackend, PreviewPipelineKind,
-    PreviewProxySpec, QualityMode, ReframeAnalysis, StabilizationAnalysis, StabilizationEngine, StabilizationGeometry, ClipStabilization,
+    PreviewProxySpec, QualityMode, SpeedMode, ReframeAnalysis, StabilizationAnalysis, StabilizationEngine, StabilizationGeometry, ClipStabilization,
     clip_stabilization_geometry, plan_stabilization_geometry, EncodeProgress,
     StabilizationSettings, StudioExportFormat, StudioExportOptions, StudioProject, TrimRange,
     VoiceLevelAnalysis, VoiceLevelPreset, WatermarkOverlay, WatermarkSettings, WaveformData,
     analyze_auto_color as analyze_auto_color_core,
     analyze_reframe as analyze_reframe_core, analyze_trf_bytes,
     analyze_voice_level as analyze_voice_level_core, build_audio_preview_args,
-    build_deshake_filter, build_editor_args_with_tracking,
+    build_deshake_filter,
     build_editor_audio_premix_args, build_ffmpeg_args, build_level_audio_args,
     build_mastering_filter, build_preview_proxy_args, build_studio_export_args,
     build_studio_premix_args, build_studio_preview_args, build_studio_track_preview_args,
     build_vidstab_detect_args, build_vidstab_transform_filter, build_vmaf_args, builtin_stickers,
     compute_waveform_peaks, detect_encoders as detect_encoders_core, detect_preview_backends,
-    editor_duration, editor_titles_fonts_dir, editor_titles_path, ffmpeg_with_filter, final_gain_db,
+    editor_duration, editor_project_for_rendered_video, editor_titles_fonts_dir, editor_titles_path, ffmpeg_with_filter, final_gain_db,
     level_audio_temp_path, leveling_filter, load_builtin_presets, measure_loudness,
     measure_loudness_range, parse_vmaf_log, plan_encode as plan_encode_core, preset_by_id,
     preview_acceleration_summary, preview_proxy_height, probe_audio as probe_audio_core,
@@ -61,6 +61,19 @@ struct Settings {
     voice_leveling: VoiceLevelPreset,
     #[serde(default)]
     stabilization: StabilizationSettings,
+    /// Velocidad frente a calidad del motor (por defecto, calidad).
+    #[serde(default)]
+    speed: SpeedMode,
+    /// Búsqueda de calidad por VMAF antes de exportar (por defecto, activa).
+    #[serde(default = "default_true")]
+    quality_search: bool,
+    /// Mejoras de imagen al exportar.
+    #[serde(default)]
+    enhance: vc_core::quality::EnhanceOptions,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -71,6 +84,9 @@ impl Default for Settings {
             watermark: WatermarkSettings::default(),
             voice_leveling: VoiceLevelPreset::Off,
             stabilization: StabilizationSettings::default(),
+            speed: SpeedMode::default(),
+            quality_search: true,
+            enhance: vc_core::quality::EnhanceOptions::default(),
         }
     }
 }
@@ -163,6 +179,97 @@ struct AppState {
     jobs: Mutex<HashMap<String, JobHandle>>,
     settings: Mutex<Settings>,
     preview: Arc<PreviewState>,
+    /// Análisis de ruido/color por archivo, para no repetirlo en cada plan.
+    source_profiles: Mutex<HashMap<String, vc_core::quality::SourceProfile>>,
+    /// Reparto de GPU y CPU entre trabajos simultáneos.
+    lanes: Arc<Lanes>,
+}
+
+/// Recurso que ocupa la codificación de un trabajo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Gpu = 0,
+    Cpu = 1,
+}
+
+impl Lane {
+    fn for_encoder(encoder: &str) -> Self {
+        if encoder.starts_with("lib") || encoder == "ffv1" {
+            Lane::Cpu
+        } else {
+            Lane::Gpu
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Lane::Gpu => "la GPU",
+            Lane::Cpu => "la CPU",
+        }
+    }
+}
+
+/// Un trabajo por recurso: dos codificaciones por CPU a la vez se reparten los
+/// mismos núcleos y no terminan antes; una por GPU y otra por CPU, sí.
+#[derive(Default)]
+struct Lanes {
+    busy: Mutex<[bool; 2]>,
+    freed: std::sync::Condvar,
+}
+
+struct LaneGuard {
+    lanes: Arc<Lanes>,
+    lane: Lane,
+}
+
+impl Drop for LaneGuard {
+    fn drop(&mut self) {
+        self.lanes.busy.lock().unwrap()[self.lane as usize] = false;
+        self.lanes.freed.notify_all();
+    }
+}
+
+impl Lanes {
+    fn is_busy(&self, lane: Lane) -> bool {
+        self.busy.lock().unwrap()[lane as usize]
+    }
+
+    /// Espera a que el recurso quede libre (o a que se cancele el trabajo).
+    fn acquire(
+        self: &Arc<Self>,
+        lane: Lane,
+        cancelled: &AtomicBool,
+        on_wait: impl FnOnce(),
+    ) -> Result<LaneGuard, JobError> {
+        let mut on_wait = Some(on_wait);
+        let mut busy = self.busy.lock().unwrap();
+        while busy[lane as usize] {
+            if let Some(notify) = on_wait.take() {
+                notify();
+            }
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(JobError::Cancelled);
+            }
+            busy = self
+                .freed
+                .wait_timeout(busy, std::time::Duration::from_millis(250))
+                .unwrap()
+                .0;
+        }
+        busy[lane as usize] = true;
+        Ok(LaneGuard {
+            lanes: self.clone(),
+            lane,
+        })
+    }
+}
+
+/// FFmpeg para un encoder: por software, el build con bibliotecas más nuevas
+/// (SVT-AV1 4.x es 2.2× más rápido que el del sistema).
+fn encode_binary(default: &str, encoder: &str) -> String {
+    vc_core::util::software_ffmpeg(encoder)
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| default.to_string())
 }
 
 enum JobError {
@@ -1169,6 +1276,46 @@ fn write_json_cache<T: Serialize>(path: &Path, value: &T) -> Result<(), String> 
     fs::rename(temporary, path).map_err(|error| error.to_string())
 }
 
+/// Estado de las herramientas de IA local.
+#[tauri::command]
+fn ai_tools_status() -> Vec<vc_core::quality::ai::AiToolStatus> {
+    vc_core::quality::ai::ai_status()
+}
+
+/// Descarga e instala una herramienta de IA (verificada con SHA-256). Emite
+/// `ai-install-note` con el avance.
+#[tauri::command]
+async fn ai_install(
+    app: AppHandle,
+    tool: vc_core::quality::ai::AiTool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut run = |step: &vc_core::quality::ai::InstallStep| -> vc_core::Result<()> {
+            let _ = app.emit(
+                "ai-install-note",
+                serde_json::json!({ "tool": tool, "message": step.message }),
+            );
+            let output = Command::new(step.program)
+                .args(&step.args)
+                .output()
+                .map_err(|error| vc_core::Error::Other(format!("{}: {error}", step.program)))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(vc_core::Error::Other(truncate_error(
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                    240,
+                )))
+            }
+        };
+        vc_core::quality::ai::install_package(tool, &mut run)
+            .map(|path| path.to_string_lossy().to_string())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn suggest_auto_color(
     app: AppHandle,
@@ -1504,9 +1651,51 @@ fn render_audio_preview_blocking(
     Ok(output.to_string_lossy().to_string())
 }
 
+/// Analiza un video. Si es un proxy de cámara (LRV/LRF) y el original está al
+/// lado, devuelve el original: la app nunca convierte desde la copia de baja
+/// resolución.
 #[tauri::command]
 fn probe_media(path: String) -> Result<MediaInfo, String> {
-    probe_media_core(path).map_err(|error| error.to_string())
+    let resolution = vc_core::resolve_master(&path);
+    let mut info = probe_media_core(&resolution.master).map_err(|error| error.to_string())?;
+    info.source_note = vc_core::quality::resolution_note(&resolution, Some(&info));
+    Ok(info)
+}
+
+/// Análisis de la fuente para las mejoras automáticas (en caché por archivo).
+fn source_profile_for(
+    state: &AppState,
+    catalog: &EncoderCatalog,
+    info: &MediaInfo,
+    enhance: &vc_core::quality::EnhanceOptions,
+) -> vc_core::quality::SourceProfile {
+    let key = format!("{}|{}", info.path, enhance.auto_color);
+    if let Some(profile) = state.source_profiles.lock().unwrap().get(&key) {
+        return profile.clone();
+    }
+    let profile = vc_core::quality::analyze_source(
+        Path::new(&catalog.ffmpeg_path),
+        &info.path,
+        info.display_width,
+        info.display_height,
+        0.0,
+        info.duration_sec,
+        enhance,
+    );
+    state
+        .source_profiles
+        .lock()
+        .unwrap()
+        .insert(key, profile.clone());
+    profile
+}
+
+/// Fuente real de una conversión (el original si `input` es un proxy).
+fn resolve_input(input: &str) -> String {
+    vc_core::resolve_master(input)
+        .master
+        .to_string_lossy()
+        .to_string()
 }
 
 #[tauri::command]
@@ -2003,7 +2192,10 @@ fn plan_encode(
     orientation: Option<Orientation>,
     trim: Option<TrimRange>,
     encoder_override: Option<String>,
+    speed: Option<SpeedMode>,
 ) -> Result<EncodePlan, String> {
+    let resolution = vc_core::resolve_master(&input);
+    let input = resolution.master.to_string_lossy().to_string();
     let info = probe_media_core(&input).map_err(|error| error.to_string())?;
     let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
     let catalog = catalog_for(state.inner())?;
@@ -2028,11 +2220,17 @@ fn plan_encode(
             encoder_override
         },
         output,
+        speed: speed.unwrap_or(settings.speed),
+        enhance: settings.enhance,
+        source_profile: Some(source_profile_for(state.inner(), &catalog, &info, &settings.enhance)),
     };
 
     let mut plan =
         plan_encode_core(&info, &preset, &options, &catalog).map_err(|error| error.to_string())?;
     apply_plan_watermark(&mut plan, &settings);
+    if let Some(note) = vc_core::quality::resolution_note(&resolution, Some(&info)) {
+        plan.warnings.insert(0, note);
+    }
     Ok(plan)
 }
 
@@ -2073,12 +2271,22 @@ fn run_audio_ffmpeg(
     cancelled: &Arc<AtomicBool>,
     pid_slot: &Arc<Mutex<Option<u32>>>,
 ) -> Result<(), JobError> {
-    let mut child = Command::new(ffmpeg)
+    run_cancellable_process(args, ffmpeg, cancelled, pid_slot)
+}
+
+/// Ejecuta un proceso que se puede cancelar desde la cola de trabajos.
+fn run_cancellable_process(
+    args: &[String],
+    program: &str,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<(), JobError> {
+    let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| JobError::Failed(format!("no se pudo procesar el audio: {error}")))?;
+        .map_err(|error| JobError::Failed(format!("no se pudo ejecutar {program}: {error}")))?;
     *pid_slot.lock().unwrap() = Some(child.id());
 
     let stderr = child.stderr.take();
@@ -2106,7 +2314,7 @@ fn run_audio_ffmpeg(
                 *pid_slot.lock().unwrap() = None;
                 let _ = stderr_thread.join();
                 return Err(JobError::Failed(format!(
-                    "error esperando al procesado de audio: {error}"
+                    "error esperando a {program}: {error}"
                 )));
             }
         }
@@ -2114,18 +2322,281 @@ fn run_audio_ffmpeg(
 
     let status = child
         .wait()
-        .map_err(|error| JobError::Failed(format!("error esperando al audio: {error}")))?;
+        .map_err(|error| JobError::Failed(format!("error esperando a {program}: {error}")))?;
     *pid_slot.lock().unwrap() = None;
     let log = stderr_thread.join().unwrap_or_default();
     if status.success() {
         Ok(())
     } else {
         Err(JobError::Failed(if log.trim().is_empty() {
-            "FFmpeg no pudo nivelar el audio.".to_string()
+            format!("{program} terminó con error.")
         } else {
             log.trim().to_string()
         }))
     }
+}
+
+/// Borra una carpeta temporal al terminar el trabajo, también si falla.
+struct TempDirGuard(Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Herramientas que hacen falta para la pasada de IA: `(nvidia_lista, faltan)`.
+fn ai_prepass_missing(
+    prepass: &vc_core::quality::ai::AiPrepass,
+) -> (bool, Vec<&'static str>) {
+    use vc_core::quality::ai;
+    let nvidia = ai::nvidia::ready();
+    let missing = [
+        (prepass.upscale, ai::AiTool::Upscale, "Real-ESRGAN"),
+        (prepass.fps_multiplier > 1, ai::AiTool::Interpolate, "RIFE"),
+    ]
+    .into_iter()
+    .filter(|(needed, tool, _)| *needed && ai::binary_path(*tool).is_none())
+    .map(|(_, _, name)| name)
+    .collect::<Vec<_>>();
+    (nvidia, missing)
+}
+
+/// Ejecuta la pasada de IA en la GPU: NVIDIA (TensorRT/CUDA) si está lista y,
+/// si falla, ncnn-Vulkan. Ocupa el carril GPU mientras procesa. Devuelve
+/// `Ok(None)` con un aviso si falta una herramienta o la pasada falla.
+#[allow(clippy::too_many_arguments)]
+fn run_ai_engine_prepass(
+    emit_note: &dyn Fn(String),
+    prepass: &vc_core::quality::ai::AiPrepass,
+    info: &MediaInfo,
+    start_sec: f64,
+    duration_sec: f64,
+    work_dir: &Path,
+    ffmpeg: &str,
+    lanes: &Arc<Lanes>,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<Option<PathBuf>, JobError> {
+    use vc_core::quality::ai;
+    let (nvidia, missing) = ai_prepass_missing(prepass);
+    if !nvidia && !missing.is_empty() {
+        emit_note(format!(
+            "{} no está instalado (Ajustes → IA local); se exporta sin IA.",
+            missing.join(" y ")
+        ));
+        return Ok(None);
+    }
+    let _lane = lanes.acquire(Lane::Gpu, cancelled, || {
+        emit_note("En espera: la GPU está procesando IA en otro video…".to_string())
+    })?;
+    // NVIDIA: TensorRT/CUDA en memoria. Si falla, ncnn-Vulkan (si está).
+    let mut nvidia_result = None;
+    if nvidia {
+        let mut on_pid = |pid: Option<u32>| *pid_slot.lock().unwrap() = pid;
+        let mut progress = |_fraction: f64, message: String| emit_note(message);
+        let result = ai::nvidia::run_prepass(
+            prepass,
+            info,
+            start_sec,
+            duration_sec,
+            work_dir,
+            Path::new(ffmpeg),
+            cancelled,
+            &mut on_pid,
+            &mut progress,
+        );
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(JobError::Cancelled);
+        }
+        match result {
+            Ok(path) => nvidia_result = Some(path),
+            Err(error) => {
+                let message = truncate_error(&error.to_string(), 200);
+                if missing.is_empty() {
+                    emit_note(format!(
+                        "La IA NVIDIA falló ({message}); se reintenta con Vulkan."
+                    ));
+                } else {
+                    emit_note(format!("La IA NVIDIA falló ({message}); se exporta sin IA."));
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let mut was_cancelled = false;
+    let mut run = |tool: ai::PrepassTool, args: &[String]| -> vc_core::Result<()> {
+        let program = match tool {
+            ai::PrepassTool::Ffmpeg => ffmpeg.to_string(),
+            ai::PrepassTool::Upscale => ai::binary_path(ai::AiTool::Upscale)
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            ai::PrepassTool::Interpolate => ai::binary_path(ai::AiTool::Interpolate)
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        };
+        match run_cancellable_process(args, &program, cancelled, pid_slot) {
+            Ok(()) => Ok(()),
+            Err(JobError::Cancelled) => {
+                was_cancelled = true;
+                Err(vc_core::Error::Other("cancelado".into()))
+            }
+            Err(JobError::Failed(message)) => Err(vc_core::Error::Other(message)),
+        }
+    };
+    let mut progress = |_fraction: f64, message: String| emit_note(message);
+    let result = match nvidia_result {
+        Some(path) => Ok(path),
+        None => ai::run_prepass(
+            prepass,
+            info,
+            start_sec,
+            duration_sec,
+            work_dir,
+            ai::detect_gpu_vendor(),
+            &mut run,
+            &mut progress,
+        ),
+    };
+    if was_cancelled || cancelled.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    match result {
+        Ok(path) => Ok(Some(path)),
+        Err(error) => {
+            emit_note(format!(
+                "La IA no pudo procesar el video ({}); se exporta sin IA.",
+                truncate_error(&error.to_string(), 160)
+            ));
+            Ok(None)
+        }
+    }
+}
+
+/// Pasada de IA (superresolución / interpolación). Si se hace, devuelve el plan
+/// rehecho sobre el video intermedio.
+#[allow(clippy::too_many_arguments)]
+fn run_ai_prepass_job(
+    app: &AppHandle,
+    job_id: &str,
+    plan: &EncodePlan,
+    info: &MediaInfo,
+    preset: &vc_core::Preset,
+    options: &PlanOptions,
+    catalog: &EncoderCatalog,
+    settings: &Settings,
+    work_dir: &Path,
+    lanes: &Arc<Lanes>,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<Option<(EncodePlan, MediaInfo, PlanOptions)>, JobError> {
+    use vc_core::quality::ai;
+    let emit_note = |message: String| {
+        let _ = app.emit(
+            "encode-note",
+            serde_json::json!({ "jobId": job_id, "message": message }),
+        );
+    };
+    let Some(prepass) = ai::plan_prepass(
+        info,
+        Some(plan.width.min(plan.height)),
+        options.enhance.upscale_ai,
+        options.enhance.fps_target,
+    ) else {
+        return Ok(None);
+    };
+    let ffmpeg = catalog.ffmpeg_path.clone();
+    let start_sec = plan.trim_start_sec.unwrap_or(0.0);
+    let Some(intermediate) = run_ai_engine_prepass(
+        &emit_note,
+        &prepass,
+        info,
+        start_sec,
+        plan.duration_sec,
+        work_dir,
+        &ffmpeg,
+        lanes,
+        cancelled,
+        pid_slot,
+    )?
+    else {
+        return Ok(None);
+    };
+    let new_info = probe_media_core(&intermediate).map_err(|error| JobError::Failed(error.to_string()))?;
+    let mut new_options = options.clone();
+    new_options.trim = None;
+    let mut new_plan = plan_encode_core(&new_info, preset, &new_options, catalog)
+        .map_err(|error| JobError::Failed(error.to_string()))?;
+    apply_plan_watermark(&mut new_plan, settings);
+    new_plan.warnings.insert(0, prepass.describe());
+    Ok(Some((new_plan, new_info, new_options)))
+}
+
+/// Busca el CRF de este video por VMAF y lo aplica al plan. Si no se puede
+/// (encoder por hardware, HDR, sin libvmaf…), avisa y sigue con el preset.
+#[allow(clippy::too_many_arguments)]
+fn run_quality_search_job(
+    app: &AppHandle,
+    job_id: &str,
+    plan: &mut EncodePlan,
+    preset_kind: vc_core::PresetKind,
+    quality: QualityMode,
+    ffmpeg: &str,
+    work_dir: &Path,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<(), JobError> {
+    let emit_note = |message: String| {
+        let _ = app.emit(
+            "encode-note",
+            serde_json::json!({ "jobId": job_id, "message": message }),
+        );
+    };
+    if vc_core::search_supported(plan).is_err() {
+        return Ok(());
+    }
+    let Some(vmaf_ffmpeg) = ffmpeg_with_filter("libvmaf") else {
+        emit_note(
+            "Este FFmpeg no incluye libvmaf; se usa la calidad fija del preset.".to_string(),
+        );
+        return Ok(());
+    };
+    let vmaf_ffmpeg = vmaf_ffmpeg.to_string_lossy().to_string();
+    let encode_ffmpeg = encode_binary(ffmpeg, &plan.encoder);
+    let mut cancelled_during = false;
+    let mut run = |tool: vc_core::SearchTool, args: &[String]| -> vc_core::Result<()> {
+        let binary = match tool {
+            vc_core::SearchTool::Encode => encode_ffmpeg.as_str(),
+            vc_core::SearchTool::Vmaf => vmaf_ffmpeg.as_str(),
+        };
+        match run_audio_ffmpeg(args, binary, cancelled, pid_slot) {
+            Ok(()) => Ok(()),
+            Err(JobError::Cancelled) => {
+                cancelled_during = true;
+                Err(vc_core::Error::Other("cancelado".to_string()))
+            }
+            Err(JobError::Failed(message)) => Err(vc_core::Error::Other(message)),
+        }
+    };
+    let mut note = |message: String| emit_note(message);
+    let result = vc_core::run_quality_search(plan, preset_kind, quality, work_dir, &mut run, &mut note);
+    let _ = fs::remove_dir_all(work_dir);
+    if cancelled_during || cancelled.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    match result {
+        Ok(result) => {
+            emit_note(result.summary());
+            vc_core::apply_quality_search(plan, result);
+        }
+        Err(error) => emit_note(format!(
+            "No se pudo analizar la calidad ({}); se usa la del preset.",
+            truncate_error(&error.to_string(), 160)
+        )),
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2246,7 +2717,10 @@ fn start_encode(
     encoder_override: Option<String>,
     voice_leveling: Option<VoiceLevelPreset>,
     stabilization: Option<StabilizationSettings>,
+    speed: Option<SpeedMode>,
+    quality_search: Option<bool>,
 ) -> Result<(), String> {
+    let input = resolve_input(&input);
     let info = probe_media_core(&input).map_err(|error| error.to_string())?;
     let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
     let catalog = catalog_for(state.inner())?;
@@ -2271,6 +2745,9 @@ fn start_encode(
             encoder_override
         },
         output,
+        speed: speed.unwrap_or(settings.speed),
+        enhance: settings.enhance,
+        source_profile: Some(source_profile_for(state.inner(), &catalog, &info, &settings.enhance)),
     };
     let mut plan =
         plan_encode_core(&info, &preset, &options, &catalog).map_err(|error| error.to_string())?;
@@ -2328,6 +2805,23 @@ fn start_encode(
     );
 
     let ffmpeg_path = catalog.ffmpeg_path.clone();
+    let search_enabled = quality_search.unwrap_or(settings.quality_search);
+    let preset_kind = preset.kind;
+    let lanes = state.lanes.clone();
+    // Modo Rápido en automático: si la GPU ya está ocupada, este video puede
+    // ir por CPU para usar los dos recursos a la vez.
+    let balance = options.speed == SpeedMode::Fast
+        && options.encoder_preference == EncoderPreference::Auto
+        && options.encoder_override.is_none();
+    let search_dir = cache_dir(&app, "calidad")?;
+    let ai_dir = cache_dir(&app, "ia")?.join(&job_id);
+    let ai_context = (
+        info.clone(),
+        preset.clone(),
+        options.clone(),
+        catalog.clone(),
+        settings.clone(),
+    );
     spawn_job(
         app.clone(),
         job_id,
@@ -2337,6 +2831,37 @@ fn start_encode(
         move |app, job_id, cancelled, pid_slot| {
             let mut plan = plan;
             let mut fallback = fallback;
+            let mut stabilization_request = stabilization_request;
+            let mut input_for_audio = input_for_audio;
+            let mut audio_start = audio_start;
+            let _ai_guard = TempDirGuard(Some(ai_dir.clone()));
+            let (ai_info, ai_preset, ai_options, ai_catalog, ai_settings) = &ai_context;
+            if let Some((new_plan, new_info, new_options)) = run_ai_prepass_job(
+                app,
+                job_id,
+                &plan,
+                ai_info,
+                ai_preset,
+                ai_options,
+                ai_catalog,
+                ai_settings,
+                &ai_dir,
+                &lanes,
+                cancelled,
+                pid_slot,
+            )? {
+                stabilization_request = StabilizationRequest {
+                    input: new_info.path.clone(),
+                    start_sec: 0.0,
+                    duration_sec: new_plan.duration_sec,
+                    geometry: plan_stabilization_geometry(&new_info, &new_plan, &new_options),
+                };
+                input_for_audio = new_info.path.clone();
+                audio_start = 0.0;
+                plan = new_plan;
+                // El respaldo por software se rehace solo si hacía falta.
+                fallback = None;
+            }
             let stabilization_filter = prepare_stabilization_filter(
                 app,
                 job_id,
@@ -2356,6 +2881,38 @@ fn start_encode(
                 }
                 plan.source_filter = stabilization.source_filter;
                 plan.pre_filter = Some(stabilization.filter);
+            }
+            let note = |message: &str| {
+                let _ = app.emit(
+                    "encode-note",
+                    serde_json::json!({ "jobId": job_id, "message": message }),
+                );
+            };
+            if balance
+                && plan.encoder_kind != EncoderKind::Software
+                && lanes.is_busy(Lane::Gpu)
+                && !lanes.is_busy(Lane::Cpu)
+                && let Some(software) = fallback.take()
+            {
+                plan = software;
+                note("La GPU está codificando otro video: este va por CPU para usar las dos a la vez.");
+            }
+            let lane = Lane::for_encoder(&plan.encoder);
+            let _lane = lanes.acquire(lane, cancelled, || {
+                note(&format!("En espera: {} está codificando otro video…", lane.label()))
+            })?;
+            if search_enabled {
+                run_quality_search_job(
+                    app,
+                    job_id,
+                    &mut plan,
+                    preset_kind,
+                    quality,
+                    &ffmpeg_path,
+                    &search_dir.join(job_id),
+                    cancelled,
+                    pid_slot,
+                )?;
             }
             let prep = if plan.audio.is_some() {
                 prepare_voice_leveling(
@@ -2595,6 +3152,7 @@ fn run_encode_plan(
     partial_plan.output = partial;
     let args =
         build_ffmpeg_args(&partial_plan).map_err(|error| JobError::Failed(error.to_string()))?;
+    let binary = encode_binary(ffmpeg, &plan.encoder);
     run_ffmpeg_job(
         app,
         job_id,
@@ -2604,7 +3162,7 @@ fn run_encode_plan(
         "encode-progress",
         cancelled,
         pid_slot,
-        ffmpeg,
+        &binary,
         &[],
     )
 }
@@ -3686,6 +4244,7 @@ fn analyze_vmaf(
             return Err("Análisis de calidad cancelado.".to_string());
         }
 
+        let input = resolve_input(&input);
         let info = probe_media_core(&input).map_err(|error| error.to_string())?;
         let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
         let catalog = catalog_for(state.inner())?;
@@ -3698,6 +4257,9 @@ fn analyze_vmaf(
             encoder_preference: settings.encoder_preference,
             encoder_override: None,
             output: PathBuf::from(&output),
+            speed: settings.speed,
+            enhance: settings.enhance,
+            source_profile: Some(source_profile_for(state.inner(), &catalog, &info, &settings.enhance)),
         };
         let plan = plan_encode_core(&info, &preset, &options, &catalog)
             .map_err(|error| error.to_string())?;
@@ -3838,6 +4400,203 @@ fn run_vmaf(
     })
 }
 
+/// Resultado de la pasada de IA del Editor: proyecto de un solo clip sobre el
+/// intermedio ya compuesto, listo para la búsqueda de calidad y la codificación final.
+struct EditorAiWork {
+    project: EditorProject,
+}
+
+fn editor_ai_fps_target(
+    target: Option<EditorExportTarget>,
+    requested: Option<u32>,
+) -> Option<u32> {
+    requested.map(|fps| match target {
+        Some(target) => fps.min(target.fps_max.floor().max(1.0) as u32),
+        None => fps,
+    })
+}
+
+/// Decide si la composición necesita superresolución/interpolación con IA.
+fn editor_ai_plan(
+    project: &EditorProject,
+    target: Option<EditorExportTarget>,
+    options: &vc_core::quality::EnhanceOptions,
+) -> Option<vc_core::quality::ai::AiPrepass> {
+    let short = project.canvas.width.min(project.canvas.height).max(1);
+    let target_short = target
+        .map(|target| target.width.min(target.height))
+        .unwrap_or(short);
+    vc_core::quality::ai::plan_prepass_dims(
+        project.canvas.width,
+        project.canvas.height,
+        project.canvas.fps,
+        Some(target_short),
+        options.upscale_ai,
+        editor_ai_fps_target(target, options.fps_target),
+    )
+}
+
+/// Renderiza la composición del Editor con pérdidas mínimas, le aplica la IA
+/// (si hace falta y hay herramientas) y devuelve el proyecto sobre el resultado.
+/// Devuelve `Ok(None)` si no se aplica IA (se sigue con la exportación normal).
+#[allow(clippy::too_many_arguments)]
+fn run_editor_ai_prepass(
+    app: &AppHandle,
+    job_id: &str,
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    stabilization_filters: &HashMap<String, ClipStabilization>,
+    tracking_layers: &TrackingLayers,
+    options: &vc_core::quality::EnhanceOptions,
+    output_format: EditorOutputFormat,
+    ffmpeg: &str,
+    work_dir: &Path,
+    duration: f64,
+    lanes: &Arc<Lanes>,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<Option<EditorAiWork>, JobError> {
+    use vc_core::quality::ai;
+    let emit_note = |message: String| {
+        let _ = app.emit(
+            "editor-note",
+            serde_json::json!({ "jobId": job_id, "message": message }),
+        );
+    };
+    let Some(prepass) = editor_ai_plan(project, target, options) else {
+        return Ok(None);
+    };
+    if output_format.ten_bit {
+        emit_note(
+            "La IA local trabaja en 8 bits; se exporta sin IA para no perder precisión."
+                .to_string(),
+        );
+        return Ok(None);
+    }
+    let (nvidia, missing) = ai_prepass_missing(&prepass);
+    if !nvidia && !missing.is_empty() {
+        emit_note(format!(
+            "{} no está instalado (Ajustes → IA local); se exporta sin IA.",
+            missing.join(" y ")
+        ));
+        return Ok(None);
+    }
+    fs::create_dir_all(work_dir)
+        .map_err(|error| JobError::Failed(format!("no se pudo crear la carpeta de IA: {error}")))?;
+
+    // 1) Composición completa a FFV1 + FLAC (títulos, efectos y audio mezclados).
+    let intermediate = work_dir.join("composicion.mkv");
+    emit_note(format!(
+        "{} · preparando la composición del Editor…",
+        prepass.describe()
+    ));
+    let intermediate_format = EditorOutputFormat {
+        container: EditorExportContainer::Mkv,
+        video_codec: EditorExportVideoCodec::H264,
+        audio_codec: EditorExportAudioCodec::Flac,
+        audio_bitrate_kbps: None,
+        ten_bit: false,
+    };
+    let intermediate_partial = PathBuf::from(partial_path(
+        intermediate.to_string_lossy().as_ref(),
+    ));
+    let intermediate_args = prepare_editor_export_args(
+        project,
+        quality,
+        None,
+        audio_options,
+        tonemap,
+        None,
+        &intermediate_partial,
+        job_id,
+        ffmpeg,
+        "ffv1",
+        intermediate_format,
+        stabilization_filters,
+        tracking_layers,
+        &EditorEngine {
+            intermediate: true,
+            ..Default::default()
+        },
+        cancelled,
+    )?;
+    run_ffmpeg_job(
+        app,
+        job_id,
+        &intermediate_args,
+        intermediate.to_string_lossy().as_ref(),
+        duration,
+        "editor-progress",
+        cancelled,
+        pid_slot,
+        ffmpeg,
+        &[],
+    )?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+
+    // 2) IA sobre el intermedio ya compuesto.
+    let info = probe_media_core(intermediate.to_string_lossy().as_ref())
+        .map_err(|error| JobError::Failed(error.to_string()))?;
+    let target_short = target
+        .map(|target| target.width.min(target.height))
+        .unwrap_or(info.display_width.min(info.display_height));
+    let actual = ai::plan_prepass(
+        &info,
+        Some(target_short),
+        options.upscale_ai,
+        editor_ai_fps_target(target, options.fps_target),
+    );
+    let Some(actual) = actual else {
+        return Ok(None);
+    };
+    let ai_dir = work_dir.join("ia");
+    fs::create_dir_all(&ai_dir)
+        .map_err(|error| JobError::Failed(format!("no se pudo crear la carpeta de IA: {error}")))?;
+    let note_ref = |message: String| emit_note(message);
+    let Some(ai_path) = run_ai_engine_prepass(
+        &note_ref,
+        &actual,
+        &info,
+        0.0,
+        duration,
+        &ai_dir,
+        ffmpeg,
+        lanes,
+        cancelled,
+        pid_slot,
+    )?
+    else {
+        return Ok(None);
+    };
+    let ai_info = probe_media_core(ai_path.to_string_lossy().as_ref())
+        .map_err(|error| JobError::Failed(error.to_string()))?;
+    // El compositor ya no hace falta: libera disco antes de la codificación final.
+    let _ = fs::remove_file(&intermediate);
+    let synthetic = editor_project_for_rendered_video(
+        ai_path.to_string_lossy().as_ref(),
+        actual.output_width,
+        actual.output_height,
+        actual.output_fps(),
+        duration,
+        ai_info.audio.is_some(),
+    );
+    emit_note(format!(
+        "{} · composición lista ({}×{}, {:.0} fps).",
+        actual.describe(),
+        actual.output_width,
+        actual.output_height,
+        actual.output_fps()
+    ));
+    Ok(Some(EditorAiWork {
+        project: synthetic,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn start_editor_export(
@@ -3869,10 +4628,12 @@ fn start_editor_export(
     .map_err(|error| error.to_string())?;
 
     let mut preset_slug: Option<String> = None;
+    let mut preset_kind = vc_core::PresetKind::Archive;
     let target = match preset_id.as_deref() {
         Some(id) => {
             let preset = preset_by_id(id).map_err(|error| error.to_string())?;
             preset_slug = Some(preset.id.clone());
+            preset_kind = preset.kind;
             Some(EditorExportTarget {
                 width: preset.video.width.unwrap_or(project.canvas.width),
                 height: preset.video.height.unwrap_or(project.canvas.height),
@@ -3936,13 +4697,30 @@ fn start_editor_export(
     let encoder_name = choose_editor_encoder(
         &catalog,
         output_format.video_codec,
-        // La composición por GPU sube fotogramas de 8 bits.
-        if output_format.ten_bit {
+        // La composición por GPU sube fotogramas de 8 bits. En automático,
+        // el modo Calidad/Monstruo codifica por CPU como la conversión.
+        if output_format.ten_bit
+            || (settings.encoder_preference == EncoderPreference::Auto
+                && settings.speed.prefers_software())
+        {
             EncoderPreference::Software
         } else {
             settings.encoder_preference
         },
     );
+    let lanes = state.lanes.clone();
+    let speed = settings.speed;
+    let enhance_options = settings.enhance.clone();
+    let search_enabled = settings.quality_search;
+    let search_dir = cache_dir(&app, "calidad")?.join(format!("editor-{job_id}"));
+    let editor_ai_dir = cache_dir(&app, "ia")?.join(format!("editor-{job_id}"));
+    let (output_width, output_height) = (watermark_width, watermark_height);
+    // SVT-AV1 del build local: mucho más rápido que el del sistema.
+    let primary_ffmpeg = if !needs_webp_anim && encoder_name == "libsvtav1" {
+        encode_binary(&ffmpeg_path, &encoder_name)
+    } else {
+        ffmpeg_path.clone()
+    };
     let fallback_encoder = match output_format.video_codec {
         EditorExportVideoCodec::H264 if encoder_name != "libx264" => Some("libx264".to_string()),
         EditorExportVideoCodec::Hevc if encoder_name != "libx265" => Some("libx265".to_string()),
@@ -3999,20 +4777,130 @@ fn start_editor_export(
                 cleanup_editor_title_files(&titles_path);
                 error
             })?;
+            let note = |message: &str| {
+                let _ = app.emit(
+                    "editor-note",
+                    serde_json::json!({ "jobId": job_id, "message": message }),
+                );
+            };
+            let _ai_guard = TempDirGuard(Some(editor_ai_dir.clone()));
+            let ai_work = if enhance_options.upscale_ai || enhance_options.fps_target.is_some() {
+                run_editor_ai_prepass(
+                    app,
+                    job_id,
+                    &project_for_worker,
+                    quality,
+                    target,
+                    audio_options,
+                    tonemap,
+                    &stabilization_filters,
+                    &tracking_layers,
+                    &enhance_options,
+                    output_format,
+                    &ffmpeg_path,
+                    &editor_ai_dir,
+                    duration,
+                    &lanes,
+                    cancelled,
+                    pid_slot,
+                )
+                .inspect_err(|_| cleanup_editor_title_files(&titles_path))?
+            } else {
+                None
+            };
+            let empty_stabilization: HashMap<String, ClipStabilization> = HashMap::new();
+            let empty_tracking = TrackingLayers::default();
+            let final_audio_options = EditorAudioExportOptions {
+                normalize_loudness: false,
+                target_lufs: audio_options.target_lufs,
+                true_peak_dbtp: audio_options.true_peak_dbtp,
+                linear_gain_db: None,
+            };
+            let (
+                render_project,
+                render_tonemap,
+                render_watermark,
+                render_stabilization,
+                render_tracking,
+                render_audio_options,
+            ) = match &ai_work {
+                Some(work) => (
+                    &work.project,
+                    EditorTonemap::default(),
+                    watermark.clone(),
+                    &empty_stabilization,
+                    &empty_tracking,
+                    final_audio_options,
+                ),
+                None => (
+                    &project_for_worker,
+                    tonemap,
+                    watermark.clone(),
+                    &stabilization_filters,
+                    &tracking_layers,
+                    audio_options,
+                ),
+            };
+
+            let lane = Lane::for_encoder(&encoder_name);
+            let _lane = lanes
+                .acquire(lane, cancelled, || {
+                    note(&format!("En espera: {} está codificando otro video…", lane.label()))
+                })
+                .inspect_err(|_| cleanup_editor_title_files(&titles_path))?;
+            let mut engine = EditorEngine {
+                speed,
+                enhance: editor_enhance_filter(
+                    &project_for_worker,
+                    &ffmpeg_path,
+                    &enhance_options,
+                    output_width,
+                    output_height,
+                    output_format.ten_bit,
+                ),
+                ..Default::default()
+            };
+            if search_enabled {
+                run_editor_quality_search(
+                    app,
+                    job_id,
+                    &EditorSearchInput {
+                        project: render_project,
+                        quality,
+                        target,
+                        tonemap: render_tonemap,
+                        watermark: render_watermark.clone(),
+                        encoder_name: &encoder_name,
+                        output_format,
+                        stabilization_filters: render_stabilization,
+                        tracking_layers: render_tracking,
+                        preset_kind,
+                        output_width,
+                        output_height,
+                    },
+                    &mut engine,
+                    &ffmpeg_path,
+                    &search_dir,
+                    cancelled,
+                    pid_slot,
+                )
+                .inspect_err(|_| cleanup_editor_title_files(&titles_path))?;
+            }
             let primary_args = prepare_editor_export_args(
-                &project_for_worker,
+                render_project,
                 quality,
                 target,
-                audio_options,
-                tonemap,
-                watermark.clone(),
+                render_audio_options,
+                render_tonemap,
+                render_watermark.clone(),
                 Path::new(&partial_for_worker),
                 job_id,
                 &ffmpeg_path,
                 &encoder_name,
                 output_format,
-                &stabilization_filters,
-                &tracking_layers,
+                render_stabilization,
+                render_tracking,
+                &engine,
                 cancelled,
             )
             .map_err(|error| {
@@ -4028,7 +4916,7 @@ fn start_editor_export(
                 "editor-progress",
                 cancelled,
                 pid_slot,
-                &ffmpeg_path,
+                &primary_ffmpeg,
                 &[],
             );
             let primary_error = match primary_result {
@@ -4059,19 +4947,23 @@ fn start_editor_export(
                 }),
             );
             let fallback_args = match prepare_editor_export_args(
-                &project_for_worker,
+                render_project,
                 quality,
                 target,
-                audio_options,
-                tonemap,
-                watermark,
+                render_audio_options,
+                render_tonemap,
+                render_watermark,
                 Path::new(&partial_for_worker),
                 job_id,
                 &ffmpeg_path,
                 &fallback_encoder,
                 output_format,
-                &stabilization_filters,
-                &tracking_layers,
+                render_stabilization,
+                render_tracking,
+                &EditorEngine {
+                    crf: None,
+                    ..engine.clone()
+                },
                 cancelled,
             ) {
                 Ok(args) => args,
@@ -4129,6 +5021,7 @@ fn prepare_editor_export_args(
     output_format: EditorOutputFormat,
     stabilization_filters: &HashMap<String, ClipStabilization>,
     tracking_layers: &TrackingLayers,
+    engine: &EditorEngine,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Vec<String>, JobError> {
     if audio_options.normalize_loudness {
@@ -4173,7 +5066,7 @@ fn prepare_editor_export_args(
             audio_options.normalize_loudness = false;
         }
     }
-    build_editor_args_with_tracking(
+    vc_core::build_editor_args_with_engine(
         project,
         quality,
         target,
@@ -4184,9 +5077,229 @@ fn prepare_editor_export_args(
         output_format,
         stabilization_filters,
         tracking_layers,
+        engine,
         partial,
     )
     .map_err(|error| JobError::Failed(error.to_string()))
+}
+
+/// Mejoras de imagen para la exportación del Editor, medidas sobre el clip
+/// de video más largo. El color se deja a las herramientas del Editor.
+fn editor_enhance_filter(
+    project: &EditorProject,
+    ffmpeg: &str,
+    options: &vc_core::quality::EnhanceOptions,
+    output_width: u32,
+    output_height: u32,
+    ten_bit: bool,
+) -> Option<String> {
+    let mut options = options.clone();
+    options.auto_color = false;
+    options.upscale_ai = false;
+    options.fps_target = None;
+    let (clip, asset) = project
+        .clips
+        .iter()
+        .filter_map(|clip| {
+            let asset = project.assets.iter().find(|asset| {
+                asset.id == clip.asset_id && asset.kind == vc_core::EditorAssetKind::Video
+            })?;
+            Some((clip, asset))
+        })
+        .max_by(|a, b| {
+            (a.0.trim_end_sec - a.0.trim_start_sec).total_cmp(&(b.0.trim_end_sec - b.0.trim_start_sec))
+        })?;
+    let profile = vc_core::quality::analyze_source(
+        Path::new(ffmpeg),
+        &asset.path,
+        asset.width,
+        asset.height,
+        clip.trim_start_sec,
+        (clip.trim_end_sec - clip.trim_start_sec).max(0.1),
+        &options,
+    );
+    let factor = (output_width as f64 / asset.width.max(1) as f64)
+        .min(output_height as f64 / asset.height.max(1) as f64);
+    let chain = vc_core::quality::enhancement_chain(&options, &profile, factor, ten_bit);
+    let filters: Vec<String> = chain.before_scale.into_iter().chain(chain.after_scale).collect();
+    (!filters.is_empty()).then(|| filters.join(","))
+}
+
+/// Lo que la búsqueda de calidad del Editor necesita para renderizar muestras.
+struct EditorSearchInput<'a> {
+    project: &'a EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    encoder_name: &'a str,
+    output_format: EditorOutputFormat,
+    stabilization_filters: &'a HashMap<String, ClipStabilization>,
+    tracking_layers: &'a TrackingLayers,
+    preset_kind: vc_core::PresetKind,
+    output_width: u32,
+    output_height: u32,
+}
+
+/// Búsqueda VMAF sobre la composición: renderiza unos tramos de la línea de
+/// tiempo sin pérdidas y prueba CRF sobre ellos. Si falla, se exporta con la
+/// calidad elegida.
+#[allow(clippy::too_many_arguments)]
+fn run_editor_quality_search(
+    app: &AppHandle,
+    job_id: &str,
+    input: &EditorSearchInput,
+    engine: &mut EditorEngine,
+    ffmpeg: &str,
+    work_dir: &Path,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<(), JobError> {
+    let emit_note = |message: String| {
+        let _ = app.emit(
+            "editor-note",
+            serde_json::json!({ "jobId": job_id, "message": message }),
+        );
+    };
+    let codec = match input.output_format.video_codec {
+        EditorExportVideoCodec::H264 => "h264",
+        EditorExportVideoCodec::Hevc => "hevc",
+        EditorExportVideoCodec::Av1 => "av1",
+        EditorExportVideoCodec::Vp9 => return Ok(()),
+    };
+    if !matches!(input.encoder_name, "libx264" | "libx265" | "libsvtav1") {
+        return Ok(());
+    }
+    let duration = vc_core::editor_duration(input.project);
+    if duration < 1.0 {
+        return Ok(());
+    }
+    let Some(vmaf_ffmpeg) = ffmpeg_with_filter("libvmaf") else {
+        emit_note("Este FFmpeg no incluye libvmaf; se usa la calidad elegida.".to_string());
+        return Ok(());
+    };
+    let vmaf_ffmpeg = vmaf_ffmpeg.to_string_lossy().to_string();
+    let encode_ffmpeg = encode_binary(ffmpeg, input.encoder_name);
+    let (width, height) = (input.output_width, input.output_height);
+    let windows = vc_core::quality::sample_windows(
+        0.0,
+        duration,
+        vc_core::quality::sample_seconds(width, height),
+    );
+    let sample_duration: f64 = windows.iter().map(|(_, length)| length).sum();
+    let quality_mode = match input.quality {
+        EditorExportQuality::Ultra => QualityMode::Ultra,
+        EditorExportQuality::High => QualityMode::Max,
+        EditorExportQuality::Balanced => QualityMode::Balanced,
+    };
+    let spec = vc_core::quality::SearchSpec {
+        target: vc_core::quality::QualityTarget::for_plan(input.preset_kind, quality_mode, engine.speed),
+        scale: vc_core::quality::CrfScale::for_codec(codec),
+        start_crf: vc_core::editor_default_crf(input.quality, input.output_format.video_codec),
+        duration: sample_duration,
+        width,
+        height,
+        ext: "mkv",
+    };
+    // En 4K las pruebas usan un preset más rápido (curva prudente).
+    let large = width as u64 * height as u64 > 2_300_000;
+    let trial_engine = EditorEngine {
+        speed: match (large, engine.speed) {
+            (false, speed) => speed,
+            (true, SpeedMode::Monster) => SpeedMode::Quality,
+            (true, _) => SpeedMode::Fast,
+        },
+        ..Default::default()
+    };
+    let fps = input
+        .target
+        .map(|target| target.fps_max.min(input.project.canvas.fps))
+        .unwrap_or(input.project.canvas.fps);
+    let reference = work_dir.join("referencia.nut");
+    let mut cancelled_during = false;
+
+    let result = (|| -> vc_core::Result<vc_core::QualitySearchResult> {
+        fs::create_dir_all(work_dir)?;
+        emit_note(format!(
+            "Analizando calidad: renderizando {} muestra{} de la composición…",
+            windows.len(),
+            if windows.len() == 1 { "" } else { "s" }
+        ));
+        let sample_engine = EditorEngine {
+            sample_windows: Some(windows.clone()),
+            ..engine.clone()
+        };
+        let args = vc_core::build_editor_args_with_engine(
+            input.project,
+            input.quality,
+            input.target,
+            EditorAudioExportOptions::default(),
+            input.tonemap,
+            input.watermark.clone(),
+            input.encoder_name,
+            input.output_format,
+            input.stabilization_filters,
+            input.tracking_layers,
+            &sample_engine,
+            &reference,
+        )?;
+        let mut run = |tool: vc_core::SearchTool, args: &[String]| -> vc_core::Result<()> {
+            let binary = match tool {
+                vc_core::SearchTool::Encode => encode_ffmpeg.as_str(),
+                vc_core::SearchTool::Vmaf => vmaf_ffmpeg.as_str(),
+            };
+            match run_cancellable_process(args, binary, cancelled, pid_slot) {
+                Ok(()) => Ok(()),
+                Err(JobError::Cancelled) => {
+                    cancelled_during = true;
+                    Err(vc_core::Error::Other("cancelado".to_string()))
+                }
+                Err(JobError::Failed(message)) => Err(vc_core::Error::Other(message)),
+            }
+        };
+        // La composición se renderiza con el FFmpeg del Editor (filtros,
+        // fuentes, webp animado).
+        match run_cancellable_process(&args, ffmpeg, cancelled, pid_slot) {
+            Ok(()) => {}
+            Err(JobError::Cancelled) => {
+                cancelled_during = true;
+                return Err(vc_core::Error::Other("cancelado".to_string()));
+            }
+            Err(JobError::Failed(message)) => return Err(vc_core::Error::Other(message)),
+        }
+        let trial_args = |crf: u8, output: &Path| {
+            vc_core::build_editor_trial_args(
+                &reference,
+                input.encoder_name,
+                input.quality,
+                &EditorEngine {
+                    crf: Some(crf),
+                    ..trial_engine.clone()
+                },
+                input.output_format,
+                input.target,
+                fps,
+                output,
+            )
+        };
+        let mut note = |message: String| emit_note(message);
+        vc_core::quality::search_crf(&spec, &reference, work_dir, &trial_args, &mut run, &mut note)
+    })();
+    let _ = fs::remove_dir_all(work_dir);
+    if cancelled_during || cancelled.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    match result {
+        Ok(result) => {
+            emit_note(result.summary());
+            engine.crf = Some(result.crf);
+        }
+        Err(error) => emit_note(format!(
+            "No se pudo analizar la calidad ({}); se usa la elegida.",
+            truncate_error(&error.to_string(), 160)
+        )),
+    }
+    Ok(())
 }
 
 fn kill_all_jobs(state: &AppState) {
@@ -4269,11 +5382,15 @@ pub fn run() {
                 jobs: Mutex::new(HashMap::new()),
                 settings: Mutex::new(settings),
                 preview: Arc::new(PreviewState::default()),
+                source_profiles: Mutex::new(HashMap::new()),
+                lanes: Arc::new(Lanes::default()),
             });
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ai_tools_status,
+            ai_install,
             media_base_url,
             probe_media,
             probe_audio,
@@ -4340,6 +5457,40 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carriles_reparten_gpu_y_cpu() {
+        let lanes = Arc::new(Lanes::default());
+        let cancelled = AtomicBool::new(false);
+        let gpu = lanes.acquire(Lane::Gpu, &cancelled, || {}).ok().unwrap();
+        assert!(lanes.is_busy(Lane::Gpu));
+        assert!(!lanes.is_busy(Lane::Cpu));
+        // La CPU sigue libre mientras la GPU trabaja.
+        let cpu = lanes.acquire(Lane::Cpu, &cancelled, || {}).ok().unwrap();
+        // Un segundo trabajo de GPU espera hasta que se libere.
+        let waiter = {
+            let lanes = lanes.clone();
+            std::thread::spawn(move || {
+                let cancelled = AtomicBool::new(false);
+                let mut waited = false;
+                let guard = lanes.acquire(Lane::Gpu, &cancelled, || waited = true).ok();
+                (guard.is_some(), waited)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(gpu);
+        assert_eq!(waiter.join().unwrap(), (true, true));
+        drop(cpu);
+        // Cancelar mientras espera.
+        let _busy = lanes.acquire(Lane::Cpu, &cancelled, || {}).ok().unwrap();
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            lanes.acquire(Lane::Cpu, &cancelled, || {}),
+            Err(JobError::Cancelled)
+        ));
+        assert_eq!(Lane::for_encoder("libsvtav1"), Lane::Cpu);
+        assert_eq!(Lane::for_encoder("h264_vaapi"), Lane::Gpu);
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vc-queue-{}-{name}.json", std::process::id()))

@@ -158,6 +158,7 @@ mod tests {
             bufsize_kbps: None,
             gop: 60,
             scene_cut: false,
+            speed: crate::quality::SpeedMode::Fast,
             pix_fmt: "yuv420p".into(),
             filters: vec![
                 "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920"
@@ -187,6 +188,7 @@ mod tests {
             estimated_size_bytes: 0,
             warnings: vec![],
             watermark: None,
+            quality_search: None,
         }
     }
 

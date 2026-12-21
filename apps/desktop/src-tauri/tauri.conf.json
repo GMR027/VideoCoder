@@ -54,7 +54,9 @@
     "linux": {
       "deb": {
         "depends": [
-          "ffmpeg"
+          "ffmpeg",
+          "curl",
+          "unzip"
         ]
       }
     }

@@ -21,6 +21,10 @@ pub struct MediaInfo {
     pub rotation: i32,
     pub display_width: u32,
     pub display_height: u32,
+    /// Aviso cuando el archivo abierto era un proxy de cámara y se cambió por
+    /// el original (o no se encontró).
+    #[serde(default)]
+    pub source_note: Option<String>,
 }
 
 impl MediaInfo {
@@ -333,6 +337,7 @@ fn parse_probe(path: &Path, root: &Value) -> Result<MediaInfo> {
         rotation,
         display_width,
         display_height,
+        source_note: None,
     })
 }
 

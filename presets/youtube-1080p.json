@@ -2,7 +2,7 @@
   "id": "youtube-1080p",
   "platform": "youtube",
   "label": "YouTube 1080p",
-  "description": "Máster SDR para YouTube. H.264 High, 12–20 Mbps.",
+  "description": "Máster SDR para YouTube. H.264 High; con fuentes de 1440p o más se sube en 4K.",
   "kind": "social",
   "container": "mp4",
   "video": {
@@ -32,7 +32,7 @@
   "faststart": true,
   "defaultFill": false,
   "allowHdr": true,
-  "allowUpscale": false,
+  "allowUpscale": true,
   "hdr": {
     "codec": "hevc",
     "profile": "main10",
@@ -42,5 +42,9 @@
     "maxrateMbps": 15,
     "bufsizeMbps": 30,
     "preferSoftware": false
+  },
+  "upgradeTo": {
+    "presetId": "youtube-4k",
+    "minShortSide": 1440
   }
 }

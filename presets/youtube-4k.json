@@ -32,7 +32,7 @@
   "faststart": true,
   "defaultFill": false,
   "allowHdr": true,
-  "allowUpscale": false,
+  "allowUpscale": true,
   "hdr": {
     "codec": "hevc",
     "profile": "main10",

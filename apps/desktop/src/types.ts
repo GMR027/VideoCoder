@@ -1,4 +1,28 @@
 export type EncoderPreference = "auto" | "hardware" | "software";
+/** Velocidad frente a calidad por bit del motor de calidad. */
+export type SpeedMode = "fast" | "quality" | "monster";
+export type EnhanceLevel = "off" | "auto" | "light" | "strong";
+/** Mejoras de imagen que aplica el motor de calidad al exportar. */
+export interface EnhanceOptions {
+  denoise: EnhanceLevel;
+  sharpen: EnhanceLevel;
+  deband: boolean;
+  autoColor: boolean;
+  /** Superresolución con IA (Real-ESRGAN). */
+  upscaleAi?: boolean;
+  /** Interpolación con IA (RIFE) hasta estos fps. */
+  fpsTarget?: number | null;
+}
+
+export type AiTool = "upscale" | "interpolate" | "nvidia";
+
+export interface AiToolStatus {
+  tool: AiTool;
+  label: string;
+  installed: boolean;
+  path: string | null;
+  downloadMb: number;
+}
 export type QualityMode = "ultra" | "max" | "balanced";
 export type QualityChoice = QualityMode | "archive";
 export type ArchiveCodec = "av1" | "hevc";
@@ -85,6 +109,8 @@ export interface MediaInfo {
   rotation: number;
   displayWidth: number;
   displayHeight: number;
+  /** Aviso si el archivo abierto era un proxy de cámara (LRV/LRF). */
+  sourceNote?: string | null;
 }
 
 export interface HdrInfo {
@@ -258,6 +284,10 @@ export interface WatermarkSettings {
 export interface Settings {
   outputDir: string;
   encoderPreference: EncoderPreference;
+  speed: SpeedMode;
+  /** Busca el CRF de cada video por VMAF antes de exportar. */
+  qualitySearch: boolean;
+  enhance: EnhanceOptions;
   watermark: WatermarkSettings;
   voiceLeveling: VoiceLevelPreset;
   stabilization: StabilizationSettings;

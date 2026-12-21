@@ -202,7 +202,7 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
-                "slow".into(),
+                plan.speed.x264_preset().into(),
                 "-crf".into(),
                 plan.crf.to_string(),
                 "-profile:v".into(),
@@ -213,19 +213,29 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
                 plan.pix_fmt.clone(),
                 "-g".into(),
                 plan.gop.to_string(),
-                "-keyint_min".into(),
-                plan.gop.to_string(),
-                "-sc_threshold".into(),
-                "0".into(),
+            ]);
+            if !plan.scene_cut {
+                args.extend([
+                    "-keyint_min".into(),
+                    plan.gop.to_string(),
+                    "-sc_threshold".into(),
+                    "0".into(),
+                ]);
+            }
+            // AQ por varianza con sesgo a zonas oscuras (cielos, sombras) y
+            // psicovisual: conserva textura en vez de emborronarla.
+            args.extend([
+                "-x264-params".into(),
+                X264_PSY_PARAMS.into(),
             ]);
             push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
         }
         "libx265" => {
             let mut params = if plan.scene_cut {
-                format!("keyint={}:open-gop=0", plan.gop)
+                format!("keyint={}:open-gop=0:aq-mode=3", plan.gop)
             } else {
                 format!(
-                    "keyint={}:min-keyint={}:scenecut=0:open-gop=0",
+                    "keyint={}:min-keyint={}:scenecut=0:open-gop=0:aq-mode=3",
                     plan.gop, plan.gop
                 )
             };
@@ -240,7 +250,7 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
                 "-c:v".into(),
                 "libx265".into(),
                 "-preset".into(),
-                "slow".into(),
+                plan.speed.x265_preset().into(),
                 "-crf".into(),
                 plan.crf.to_string(),
                 "-profile:v".into(),
@@ -252,8 +262,30 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
             ]);
             push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
         }
+        // Referencia sin pérdidas para medir calidad (búsqueda por VMAF).
+        "ffv1" => {
+            args.extend([
+                "-c:v".into(),
+                "ffv1".into(),
+                "-level".into(),
+                "3".into(),
+                "-slices".into(),
+                "24".into(),
+                "-threads".into(),
+                "0".into(),
+                "-pix_fmt".into(),
+                plan.pix_fmt.clone(),
+            ]);
+        }
         encoder if plan.codec == "av1" => {
-            push_av1_args(&mut args, encoder, plan.crf, plan.gop, &plan.pix_fmt);
+            push_av1_args(
+                &mut args,
+                encoder,
+                plan.crf,
+                plan.gop,
+                &plan.pix_fmt,
+                plan.speed.svtav1_preset(),
+            );
             if plan.encoder == "libsvtav1" {
                 push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
             }
@@ -389,7 +421,7 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
         args.extend(["-bsf:v".into(), filter]);
     }
 
-    if plan.codec == "hevc" {
+    if plan.codec == "hevc" && plan.encoder != "ffv1" {
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
 
@@ -445,6 +477,7 @@ pub(crate) fn push_av1_args(
     crf: u8,
     gop: u32,
     pix_fmt: &str,
+    svt_preset: &str,
 ) {
     let qindex = (crf as u32 * 4).min(255).to_string();
     args.extend(["-c:v".into(), encoder.into(), "-g".into(), gop.to_string()]);
@@ -483,9 +516,12 @@ pub(crate) fn push_av1_args(
     } else {
         vec![
             "-preset".into(),
-            "8".into(),
+            svt_preset.into(),
             "-crf".into(),
             crf.to_string(),
+            // Matrices de cuantización: más detalle fino al mismo tamaño.
+            "-svtav1-params".into(),
+            "enable-qm=1:qm-min=0".into(),
         ]
     };
     args.extend(options);
@@ -499,6 +535,9 @@ pub(crate) fn push_av1_args(
         args.extend(["-pix_fmt".into(), pix_fmt.into()]);
     }
 }
+
+/// Parámetros psicovisuales de x264 medidos con VMAF en el laboratorio.
+pub(crate) const X264_PSY_PARAMS: &str = "aq-mode=3:psy-rd=1.0,0.15:rc-lookahead=60";
 
 fn push_rate(args: &mut Vec<String>, maxrate: Option<u32>, bufsize: Option<u32>) {
     if let Some(maxrate) = maxrate {
@@ -542,6 +581,7 @@ mod tests {
             bufsize_kbps: None,
             gop: 60,
             scene_cut: false,
+            speed: crate::quality::SpeedMode::Fast,
             pix_fmt: "yuv420p".into(),
             filters: vec![],
             filter_complex: None,
@@ -571,6 +611,7 @@ mod tests {
             estimated_size_bytes: 0,
             warnings: vec![],
             watermark: None,
+            quality_search: None,
         }
     }
 

@@ -1,6 +1,7 @@
 use crate::error::{Error, Result};
 use crate::hardware::{EncoderCatalog, EncoderKind, EncoderPreference};
-use crate::presets::{Preset, PresetKind};
+use crate::presets::{Preset, PresetKind, preset_by_id};
+use crate::quality::{EnhanceOptions, SourceProfile, SpeedMode, enhancement_chain};
 use crate::probe::{HdrInfo, MediaInfo};
 use crate::stabilize::StabilizationGeometry;
 use crate::util::{even, format_duration};
@@ -63,6 +64,15 @@ pub struct PlanOptions {
     pub encoder_preference: EncoderPreference,
     pub encoder_override: Option<String>,
     pub output: PathBuf,
+    /// Velocidad frente a calidad por bit. Por defecto, calidad.
+    #[serde(default)]
+    pub speed: SpeedMode,
+    /// Mejoras de imagen (limpieza, nitidez, deband, color).
+    #[serde(default)]
+    pub enhance: EnhanceOptions,
+    /// Análisis de la fuente para las mejoras automáticas.
+    #[serde(default)]
+    pub source_profile: Option<SourceProfile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -109,6 +119,9 @@ pub struct EncodePlan {
     /// Permite fotogramas clave en los cambios de escena (Archivo).
     #[serde(default)]
     pub scene_cut: bool,
+    /// Velocidad del encoder por software (preset de x264/x265/SVT-AV1).
+    #[serde(default)]
+    pub speed: SpeedMode,
     pub pix_fmt: String,
     pub filters: Vec<String>,
     pub filter_complex: Option<String>,
@@ -147,6 +160,9 @@ pub struct EncodePlan {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub watermark: Option<crate::watermark::WatermarkOverlay>,
+    /// Resultado de la búsqueda de calidad por VMAF, si se hizo.
+    #[serde(default)]
+    pub quality_search: Option<crate::quality::QualitySearchResult>,
 }
 
 pub fn plan_encode(
@@ -160,6 +176,9 @@ pub fn plan_encode(
     }
 
     let mut warnings = Vec::new();
+
+    let upgraded = upgraded_preset(info, preset, options.orientation, &mut warnings);
+    let preset = upgraded.as_ref().unwrap_or(preset);
 
     let (trim_start, trim_end, trim_sec, trim_warning) = resolve_trim(
         info.duration_sec,
@@ -180,7 +199,7 @@ pub fn plan_encode(
         &mut warnings,
     );
     let (width, height) = (dimensions.width, dimensions.height);
-    let (fps, fps_arg) = compute_fps(info, preset, &mut warnings);
+    let (fps, fps_arg) = compute_fps(info, preset, options.enhance.fps_target, &mut warnings);
     let gop = ((preset.video.gop_seconds * fps).round() as u32).max(1);
 
     let source_full_range = info.is_full_range_sdr();
@@ -318,6 +337,16 @@ pub fn plan_encode(
     let mut filter_complex = None;
     let mut blur = false;
 
+    // Mejoras de imagen: cuánto se escala decide dónde va cada filtro.
+    let scale_factor = (width as f64 / info.display_width.max(1) as f64)
+        .min(height as f64 / info.display_height.max(1) as f64);
+    let enhance = enhancement_chain(
+        &options.enhance,
+        options.source_profile.as_ref().unwrap_or(&SourceProfile::default()),
+        scale_factor,
+        pix_fmt.contains("10"),
+    );
+
     if dimensions.blur {
         blur = true;
         filter_complex = Some(build_blur_filter_complex(
@@ -330,20 +359,34 @@ pub fn plan_encode(
             height,
             &pix_fmt,
             &encoder,
+            &enhance,
         ));
     } else {
         if tonemap {
             filters.push(TONEMAP_FILTER.to_string());
         }
+        filters.extend(enhance.before_scale.iter().cloned());
 
-        if let Some(filter) = dimensions.filter {
-            filters.push(filter);
+        // Los FFmpeg recientes conservan el rango completo si no se pide el
+        // cambio. Si hay escalado, el cambio de rango va en la misma pasada
+        // para redondear una sola vez (evita bandas en cielos y degradados).
+        match dimensions.filter {
+            Some(filter) if source_full_range && !tonemap => {
+                filters.push(merge_range_into_scale(&filter));
+            }
+            Some(filter) => {
+                filters.push(filter);
+                if source_full_range && !tonemap {
+                    filters.push("scale=out_range=tv".to_string());
+                }
+            }
+            None => {
+                if source_full_range && !tonemap {
+                    filters.push("scale=out_range=tv".to_string());
+                }
+            }
         }
-
-        // Los FFmpeg recientes conservan el rango completo si no se pide el cambio.
-        if source_full_range {
-            filters.push("scale=out_range=tv".to_string());
-        }
+        filters.extend(enhance.after_scale.iter().cloned());
         filters.push(format!("format={pix_fmt}"));
     }
 
@@ -394,7 +437,10 @@ pub fn plan_encode(
         maxrate_kbps,
         bufsize_kbps,
         gop,
-        scene_cut: preset.kind == PresetKind::Archive,
+        // Fotogramas clave en los cambios de escena: mejor calidad por bit y
+        // las plataformas lo aceptan; el GOP máximo sigue fijo.
+        scene_cut: true,
+        speed: options.speed,
         pix_fmt,
         filters,
         filter_complex,
@@ -420,6 +466,7 @@ pub fn plan_encode(
         estimated_size_bytes,
         warnings,
         watermark: None,
+        quality_search: None,
     })
 }
 
@@ -481,6 +528,49 @@ fn build_x265_hdr_params(hdr: &HdrInfo) -> Option<String> {
 }
 
 pub(crate) const TONEMAP_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+/// Escalado de máxima precisión de swscale: Lanczos con redondeo exacto y
+/// croma interpolado a resolución completa (menos bordes de color y bandas).
+pub(crate) const SCALE_FLAGS: &str = "lanczos+accurate_rnd+full_chroma_int+full_chroma_inp";
+
+/// Añade la conversión de rango completo a limitado al primer `scale=` del
+/// filtro, para hacer escalado y rango en una sola pasada.
+fn merge_range_into_scale(filter: &str) -> String {
+    let Some(start) = filter.find("scale=") else {
+        return format!("{filter},scale=out_range=tv");
+    };
+    let end = filter[start..]
+        .find(',')
+        .map(|offset| start + offset)
+        .unwrap_or(filter.len());
+    format!(
+        "{}:in_range=pc:out_range=tv{}",
+        &filter[..end],
+        &filter[end..]
+    )
+}
+
+/// Cambia a un preset superior de la misma plataforma cuando la fuente lo
+/// merece (YouTube 1080p → 4K con fuentes de 1440p o más: YouTube da VP9/AV1
+/// y más bitrate a las subidas 4K aunque se vean en 1080p).
+fn upgraded_preset(
+    info: &MediaInfo,
+    preset: &Preset,
+    _orientation: Option<Orientation>,
+    warnings: &mut Vec<String>,
+) -> Option<Preset> {
+    let upgrade = preset.upgrade_to.as_ref()?;
+    let short_side = info.display_width.min(info.display_height);
+    if short_side < upgrade.min_short_side {
+        return None;
+    }
+    let target = preset_by_id(&upgrade.preset_id).ok()?;
+    warnings.push(format!(
+        "La fuente es de {}×{}; se exportará como {} para que la plataforma conserve más calidad.",
+        info.display_width, info.display_height, target.label
+    ));
+    Some(target)
+}
+
 pub(crate) const LIMITED_RANGE_FILTER: &str = "scale=out_range=tv,format=yuv420p";
 const MIN_TRIM_SEC: f64 = 0.5;
 
@@ -605,7 +695,7 @@ fn compute_dimensions(
         let width = even(source_width);
         let height = even(source_height);
         let filter = if width != source_width || height != source_height {
-            Some(format!("scale={width}:{height}:flags=lanczos"))
+            Some(format!("scale={width}:{height}:flags={SCALE_FLAGS}"))
         } else {
             None
         };
@@ -630,7 +720,7 @@ fn compute_dimensions(
         let width = even(source_width);
         let height = even(source_height);
         let filter = if width != source_width || height != source_height {
-            Some(format!("scale={width}:{height}:flags=lanczos"))
+            Some(format!("scale={width}:{height}:flags={SCALE_FLAGS}"))
         } else {
             None
         };
@@ -668,7 +758,7 @@ fn compute_dimensions(
             width: target_width,
             height: target_height,
             filter: Some(format!(
-                "scale={target_width}:{target_height}:flags=lanczos"
+                "scale={target_width}:{target_height}:flags={SCALE_FLAGS}"
             )),
             blur: false,
         };
@@ -694,7 +784,7 @@ fn compute_dimensions(
                 width: target_width,
                 height: target_height,
                 filter: Some(format!(
-                    "scale={target_width}:{target_height}:force_original_aspect_ratio=increase:flags=lanczos,crop={target_width}:{target_height}"
+                    "scale={target_width}:{target_height}:force_original_aspect_ratio=increase:flags={SCALE_FLAGS},crop={target_width}:{target_height}"
                 )),
                 blur: false,
             }
@@ -707,7 +797,7 @@ fn compute_dimensions(
                 width: target_width,
                 height: target_height,
                 filter: Some(format!(
-                    "scale={target_width}:{target_height}:force_original_aspect_ratio=decrease:flags=lanczos,pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:color=black"
+                    "scale={target_width}:{target_height}:force_original_aspect_ratio=decrease:flags={SCALE_FLAGS},pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:color=black"
                 )),
                 blur: false,
             }
@@ -721,6 +811,7 @@ fn build_blur_filter_complex(
     target_height: u32,
     pix_fmt: &str,
     encoder: &str,
+    enhance: &crate::quality::EnhanceChain,
 ) -> String {
     let bg_width = even((target_width / 4).max(2));
     let bg_height = even((target_height / 4).max(2));
@@ -729,7 +820,16 @@ fn build_blur_filter_complex(
         head.push_str(filter);
         head.push(',');
     }
+    for filter in &enhance.before_scale {
+        head.push_str(filter);
+        head.push(',');
+    }
     head.push_str("setsar=1,split=2[bg][fg];");
+    let fg_extra: String = enhance
+        .after_scale
+        .iter()
+        .map(|filter| format!(",{filter}"))
+        .collect();
 
     let format_tail = if encoder.ends_with("_vaapi") {
         let hw_format = if pix_fmt.contains("10") {
@@ -743,11 +843,16 @@ fn build_blur_filter_complex(
     };
 
     format!(
-        "{head}[bg]scale={bg_width}:{bg_height}:force_original_aspect_ratio=increase:flags=bicubic,crop={bg_width}:{bg_height},gblur=sigma=14,scale={target_width}:{target_height}:flags=lanczos,setsar=1[bgblur];[fg]scale={target_width}:{target_height}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[fgfit];[bgblur][fgfit]overlay=(W-w)/2:(H-h)/2:format=auto,{format_tail}[vout]"
+        "{head}[bg]scale={bg_width}:{bg_height}:force_original_aspect_ratio=increase:flags=bicubic,crop={bg_width}:{bg_height},gblur=sigma=14,scale={target_width}:{target_height}:flags={SCALE_FLAGS},setsar=1[bgblur];[fg]scale={target_width}:{target_height}:force_original_aspect_ratio=decrease:flags={SCALE_FLAGS}{fg_extra},setsar=1[fgfit];[bgblur][fgfit]overlay=(W-w)/2:(H-h)/2:format=auto,{format_tail}[vout]"
     )
 }
 
-fn compute_fps(info: &MediaInfo, preset: &Preset, warnings: &mut Vec<String>) -> (f64, String) {
+fn compute_fps(
+    info: &MediaInfo,
+    preset: &Preset,
+    fps_target: Option<u32>,
+    warnings: &mut Vec<String>,
+) -> (f64, String) {
     if preset.kind == PresetKind::Archive {
         if info.is_vfr {
             warnings.push(
@@ -765,7 +870,19 @@ fn compute_fps(info: &MediaInfo, preset: &Preset, warnings: &mut Vec<String>) ->
     }
 
     let source_fps = info.video.fps;
-    let max_fps = preset.video.fps_max;
+    let mut max_fps = preset.video.fps_max;
+    // Interpolación pedida por encima del máximo de la plataforma: se respeta
+    // y se avisa (la plataforma lo reducirá al publicar).
+    if let Some(target) = fps_target
+        && target as f64 > max_fps + 0.01
+        && source_fps > max_fps + 0.01
+    {
+        warnings.push(format!(
+            "{} admite hasta {max_fps:.0} fps; el video de {source_fps:.0} fps se exportará así, pero la plataforma lo reducirá al publicarlo.",
+            preset.label
+        ));
+        max_fps = source_fps;
+    }
 
     if info.is_vfr {
         warnings.push(
@@ -928,8 +1045,10 @@ fn choose_encoder(
         return Ok((encoder.name.clone(), encoder.kind));
     }
 
-    // Archivo promete tamaño, no velocidad: en automático manda el software.
-    if kind == PresetKind::Archive
+    // En automático manda el software salvo en modo rápido: x264/x265/SVT-AV1
+    // dan la misma calidad con mucho menos bitrate que VA-API/AMF/QSV.
+    // Archivo promete tamaño, no velocidad: siempre software en automático.
+    if (kind == PresetKind::Archive || options.speed.prefers_software())
         && options.encoder_preference == EncoderPreference::Auto
         && let Some(encoder) = catalog.software_for(codec)
     {

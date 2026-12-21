@@ -34,7 +34,8 @@ impl Default for AutoColorSuggestion {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SignalStats {
     pub frames: u64,
     pub yavg: f64,

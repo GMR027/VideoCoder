@@ -26,6 +26,17 @@ pub struct Preset {
     pub allow_upscale: bool,
     #[serde(default)]
     pub hdr: Option<HdrPreset>,
+    /// Preset superior al que se pasa si la fuente es suficientemente grande.
+    #[serde(default)]
+    pub upgrade_to: Option<PresetUpgrade>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetUpgrade {
+    pub preset_id: String,
+    /// Lado corto mínimo de la fuente (p. ej. 1440).
+    pub min_short_side: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

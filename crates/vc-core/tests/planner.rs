@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use vc_core::{
     AudioInfo, EncoderCatalog, EncoderInfo, EncoderKind, EncoderPreference, FillMode, HdrInfo,
-    MediaInfo, Orientation, PlanOptions, QualityMode, TrimRange, VideoInfo, plan_encode,
+    MediaInfo, Orientation, PlanOptions, QualityMode, SpeedMode, TrimRange, VideoInfo, plan_encode,
     preset_by_id,
 };
 
@@ -82,6 +82,7 @@ fn media(
         rotation: 0,
         display_width: width,
         display_height: height,
+        source_note: None,
     }
 }
 
@@ -153,6 +154,9 @@ fn options(fill: FillMode) -> PlanOptions {
         encoder_preference: EncoderPreference::Auto,
         encoder_override: None,
         output: PathBuf::from("/tmp/output.mp4"),
+        speed: SpeedMode::Fast,
+        enhance: vc_core::quality::EnhanceOptions::off(),
+        source_profile: None,
     }
 }
 
@@ -197,7 +201,7 @@ fn reels_fit_anade_bordes() {
 }
 
 #[test]
-fn youtube_4k_no_reescala_ni_mantiene_el_bitrate_de_4k() {
+fn youtube_4k_escala_las_fuentes_1080p() {
     let input = media(1920, 1080, 60.0, 30.0, false, true);
     let preset = preset_by_id("youtube-4k").unwrap();
     let plan = plan_encode(
@@ -208,18 +212,45 @@ fn youtube_4k_no_reescala_ni_mantiene_el_bitrate_de_4k() {
     )
     .unwrap();
 
-    assert_eq!((plan.width, plan.height), (1920, 1080));
-    assert_eq!(plan.maxrate_kbps, Some(17_000));
-    assert!(
-        plan.warnings
-            .iter()
-            .any(|warning| warning.contains("más pequeña"))
-    );
-    assert!(
-        plan.warnings
-            .iter()
-            .any(|warning| warning.contains("bitrate"))
-    );
+    // YouTube da VP9/AV1 y más bitrate a las subidas 4K: se escala.
+    assert_eq!((plan.width, plan.height), (3840, 2160));
+    assert_eq!(plan.maxrate_kbps, Some(68_000));
+    assert!(plan.filters.iter().any(|filter| filter.starts_with("scale=3840:2160")));
+}
+
+#[test]
+fn youtube_1080p_pasa_a_4k_con_fuentes_grandes() {
+    // Vertical 4K de cámara de acción (Insta360): Shorts en 2160×3840.
+    let input = media(2160, 3840, 18.0, 30.0, false, true);
+    let preset = preset_by_id("youtube-1080p").unwrap();
+    let mut opts = options(FillMode::Fit);
+    opts.orientation = Some(Orientation::Vertical);
+    let plan = plan_encode(&input, &preset, &opts, &catalog(false, true)).unwrap();
+    assert_eq!(plan.preset_id, "youtube-4k");
+    assert_eq!((plan.width, plan.height), (2160, 3840));
+    assert!(plan.warnings.iter().any(|warning| warning.contains("YouTube 4K")));
+
+    // 1080p se queda en 1080p.
+    let input = media(1920, 1080, 18.0, 30.0, false, true);
+    let plan = plan_encode(&input, &preset, &options(FillMode::Fit), &catalog(false, true)).unwrap();
+    assert_eq!(plan.preset_id, "youtube-1080p");
+}
+
+#[test]
+fn modo_calidad_usa_software_aunque_haya_gpu() {
+    let input = media(3840, 2160, 18.0, 30.0, false, true);
+    let preset = preset_by_id("instagram-reels").unwrap();
+    let mut opts = options(FillMode::Fill);
+    opts.speed = SpeedMode::Quality;
+    let plan = plan_encode(&input, &preset, &opts, &catalog(true, true)).unwrap();
+    assert_eq!(plan.encoder, "libx264");
+    assert_eq!(plan.speed, SpeedMode::Quality);
+    assert!(plan.scene_cut);
+
+    // Pedir hardware explícitamente sigue funcionando.
+    opts.encoder_preference = EncoderPreference::Hardware;
+    let plan = plan_encode(&input, &preset, &opts, &catalog(true, true)).unwrap();
+    assert_eq!(plan.encoder, "h264_vaapi");
 }
 
 #[test]
@@ -576,13 +607,12 @@ fn archivo_prefiere_software_salvo_que_se_pida_hardware() {
     assert_eq!(plan.encoder, "hevc_vaapi");
     assert_eq!(plan.maxrate_kbps, None);
 
-    // Los másters para redes siguen usando la GPU en automático.
+    // En modo rápido, los másters para redes usan la GPU en automático.
     options.encoder_preference = EncoderPreference::Auto;
     let social = preset_by_id("youtube-1080p").unwrap();
     let plan = plan_encode(&input, &social, &options, &catalog(true, true)).unwrap();
     assert_eq!(plan.encoder, "h264_vaapi");
     assert!(plan.maxrate_kbps.is_some());
-    assert!(!plan.scene_cut);
 
     let av1 = preset_by_id("archive-av1").unwrap();
     let plan = plan_encode(&input, &av1, &options, &catalog(true, true)).unwrap();
@@ -592,7 +622,7 @@ fn archivo_prefiere_software_salvo_que_se_pida_hardware() {
 
 #[test]
 fn rango_completo_se_convierte_a_limitado() {
-    let mut input = media(3840, 2160, 30.0, 30.0, false, true);
+    let mut input = media(1280, 720, 30.0, 30.0, false, true);
     input.video.pix_fmt = "yuvj420p".to_string();
     input.video.color_range = Some("pc".to_string());
     let preset = preset_by_id("youtube-1080p").unwrap();
@@ -603,7 +633,9 @@ fn rango_completo_se_convierte_a_limitado() {
         &catalog(false, true),
     )
     .unwrap();
-    assert!(plan.filters.iter().any(|filter| filter.contains("out_range=tv")));
+    // Escalado y rango en una sola pasada.
+    assert!(plan.filters.iter().any(|filter| filter.starts_with("scale=1920:1080")
+        && filter.contains(":in_range=pc:out_range=tv")));
 
     let vertical = preset_by_id("tiktok").unwrap();
     let plan = plan_encode(
@@ -617,7 +649,7 @@ fn rango_completo_se_convierte_a_limitado() {
 }
 
 #[test]
-fn fuente_menor_que_el_destino_no_se_reescala() {
+fn fuente_menor_que_el_destino_se_escala_al_destino() {
     let input = media(1280, 720, 30.0, 30.0, false, true);
     let preset = preset_by_id("youtube-1080p").unwrap();
     let plan = plan_encode(
@@ -628,10 +660,7 @@ fn fuente_menor_que_el_destino_no_se_reescala() {
     )
     .unwrap();
 
-    assert_eq!((plan.width, plan.height), (1280, 720));
-    assert!(
-        plan.warnings
-            .iter()
-            .any(|warning| warning.contains("resolución nativa"))
-    );
+    // Las redes castigan los videos por debajo de 1080p: se escala.
+    assert_eq!((plan.width, plan.height), (1920, 1080));
+    assert!(plan.filters.iter().any(|filter| filter.starts_with("scale=1920:1080")));
 }
