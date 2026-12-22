@@ -73,6 +73,9 @@ export interface EditorAudioFx {
   compressor: boolean;
   eqPreset: EditorAudioEqPreset;
   voiceLeveling: VoiceLevelPreset;
+  deesser: boolean;
+  /** Umbral de la puerta de ruido en dBFS. 0 = apagada. */
+  gateThresholdDb: number;
 }
 
 export type EditorAudioTrackRole = "neutral" | "voz" | "musica" | "efectos";

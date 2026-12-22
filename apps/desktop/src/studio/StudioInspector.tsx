@@ -11,11 +11,14 @@ import {
   IconVolumeOff,
 } from "../components/Icons";
 import { formatTimecode } from "../lib/format";
+import { StudioDuckingControls } from "./StudioDuckingControls";
 import {
   STUDIO_MAX_LOUDNESS,
+  STUDIO_MAX_VOLUME,
   STUDIO_MIN_LOUDNESS,
   STUDIO_MAX_TRUE_PEAK,
   STUDIO_MIN_TRUE_PEAK,
+  formatGainDb,
   studioClipDuration,
 } from "./project";
 import type {
@@ -29,6 +32,7 @@ import type {
 
 type Props = {
   project: StudioProject;
+  activeTrackId: string;
   clip: StudioClip | null;
   asset: StudioAsset | null;
   track: StudioTrack | null;
@@ -54,6 +58,12 @@ type Props = {
   onChangeProject: (patch: Partial<StudioProject>) => void;
   onChangeMaster: (patch: Partial<StudioMaster>, live?: boolean) => void;
   onMeasureLoudness: () => void;
+  onOpenLevelDialog: (clipId?: string | null) => void;
+  onOpenSilences: (
+    clipId: string | null,
+    trackId: string,
+    initialScope: "clip" | "track",
+  ) => void;
 };
 
 type SliderRowProps = {
@@ -153,6 +163,7 @@ function TrackNameInput({
 
 export function StudioInspector({
   project,
+  activeTrackId,
   clip,
   asset,
   track,
@@ -174,7 +185,16 @@ export function StudioInspector({
   onChangeProject,
   onChangeMaster,
   onMeasureLoudness,
+  onOpenLevelDialog,
+  onOpenSilences,
 }: Props) {
+  const hasVoiceTrack = project.tracks.some(
+    (entry) =>
+      entry.role === "voz" &&
+      project.clips.some(
+        (item) => item.trackId === entry.id && !item.muted,
+      ),
+  );
   if (clip && asset && track) {
     const duration = studioClipDuration(clip);
     const sourceDuration = Math.max(0, clip.trimEndSec - clip.trimStartSec);
@@ -309,6 +329,14 @@ export function StudioInspector({
               >
                 <IconScissors size={13} /> Recortar con vista previa
               </button>
+              <button
+                type="button"
+                className="secondary-button compact studio-full-button"
+                onClick={() => onOpenSilences(clip.id, track.id, "clip")}
+                title="Detectar pausas y recortarlas en este clip"
+              >
+                <IconScissors size={13} /> Quitar silencios…
+              </button>
             </div>
           </section>
 
@@ -355,9 +383,9 @@ export function StudioInspector({
             <div className="inspector-section-body studio-controls">
               <SliderRow
                 label="Volumen del clip"
-                valueLabel={`${Math.round(clip.volume * 100)} %`}
+                valueLabel={`${Math.round(clip.volume * 100)} % · ${formatGainDb(clip.volume)}`}
                 min={0}
-                max={2}
+                max={STUDIO_MAX_VOLUME}
                 step={0.01}
                 value={clip.volume}
                 onBegin={onSnapshot}
@@ -386,6 +414,14 @@ export function StudioInspector({
                   <IconVolume size={13} />
                 )}
                 {clip.muted ? "Reactivar clip" : "Silenciar clip"}
+              </button>
+              <button
+                type="button"
+                className="secondary-button compact studio-full-button"
+                onClick={() => onOpenLevelDialog(clip.id)}
+                title="Medir este clip y otros para igualar su loudness"
+              >
+                <IconVolume size={13} /> Igualar niveles…
               </button>
             </div>
           </section>
@@ -465,9 +501,9 @@ export function StudioInspector({
               </label>
               <SliderRow
                 label="Volumen de la pista"
-                valueLabel={`${Math.round(track.volume * 100)} %`}
+                valueLabel={`${Math.round(track.volume * 100)} % · ${formatGainDb(track.volume)}`}
                 min={0}
-                max={2}
+                max={STUDIO_MAX_VOLUME}
                 step={0.01}
                 value={track.volume}
                 onBegin={onSnapshot}
@@ -490,6 +526,13 @@ export function StudioInspector({
                   Solo
                 </button>
               </div>
+              <StudioDuckingControls
+                track={track}
+                hasVoiceTrack={hasVoiceTrack}
+                onChange={(patch) => onChangeTrack(track.id, patch)}
+                onChangeLive={(patch) => onChangeTrack(track.id, patch, true)}
+                onSnapshot={onSnapshot}
+              />
             </div>
           </section>
         </div>
@@ -497,6 +540,14 @@ export function StudioInspector({
     );
   }
 
+  const activeTrackForTools =
+    project.tracks.find((entry) => entry.id === activeTrackId) ??
+    project.tracks[0];
+  const activeTrackClipCount = activeTrackForTools
+    ? project.clips.filter(
+        (item) => item.trackId === activeTrackForTools.id && !item.muted,
+      ).length
+    : 0;
   return (
     <section className="editor-panel editor-inspector">
       <div className="editor-panel-head">
@@ -614,6 +665,46 @@ export function StudioInspector({
         <section className="inspector-section">
           <div className="inspector-section-head">
             <div className="inspector-section-heading">
+              <h3 className="inspector-section-title">Voz y pódcast</h3>
+            </div>
+          </div>
+          <div className="inspector-section-body studio-controls">
+            <button
+              type="button"
+              className="secondary-button compact studio-full-button"
+              onClick={() => onOpenLevelDialog(null)}
+              disabled={project.clips.length === 0}
+              title="Mide los clips y ajusta su volumen a un objetivo común de loudness"
+            >
+              <IconVolume size={13} /> Igualar niveles…
+            </button>
+            <button
+              type="button"
+              className="secondary-button compact studio-full-button"
+              onClick={() => {
+                if (activeTrackForTools) {
+                  onOpenSilences(null, activeTrackForTools.id, "track");
+                }
+              }}
+              disabled={activeTrackClipCount === 0}
+              title={
+                activeTrackForTools
+                  ? `Detectar y quitar silencios en ${activeTrackForTools.name}`
+                  : "Añade clips a una pista para quitar silencios"
+              }
+            >
+              <IconScissors size={13} /> Quitar silencios de la pista…
+            </button>
+            <div className="field-note">
+              Marca una pista como <strong>Voz</strong> y activa el
+              auto-ducking en la música para que baje sola cuando hable.
+            </div>
+          </div>
+        </section>
+
+        <section className="inspector-section">
+          <div className="inspector-section-head">
+            <div className="inspector-section-heading">
               <h3 className="inspector-section-title">Pistas</h3>
               <span className="inspector-section-hint">
                 {project.tracks.length}
@@ -686,15 +777,24 @@ export function StudioInspector({
                   </div>
                   <SliderRow
                     label="Volumen"
-                    valueLabel={`${Math.round(entry.volume * 100)} %`}
+                    valueLabel={`${Math.round(entry.volume * 100)} % · ${formatGainDb(entry.volume)}`}
                     min={0}
-                    max={2}
+                    max={STUDIO_MAX_VOLUME}
                     step={0.01}
                     value={entry.volume}
                     onBegin={onSnapshot}
                     onChange={(value) =>
                       onChangeTrack(entry.id, { volume: value }, true)
                     }
+                  />
+                  <StudioDuckingControls
+                    track={entry}
+                    hasVoiceTrack={hasVoiceTrack}
+                    onChange={(patch) => onChangeTrack(entry.id, patch)}
+                    onChangeLive={(patch) =>
+                      onChangeTrack(entry.id, patch, true)
+                    }
+                    onSnapshot={onSnapshot}
                   />
                 </div>
               );

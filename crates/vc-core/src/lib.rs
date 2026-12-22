@@ -23,8 +23,10 @@ pub mod voice_leveler;
 pub mod watermark;
 
 pub use audio::{
-    AudioFx, AudioLoudness, WaveformData, build_audio_preview_args, compute_waveform_peaks,
-    measure_loudness, measure_loudness_range, parse_ebur128_summary,
+    AudioFx, AudioLoudness, AudioSilenceRange, WaveformData, build_audio_preview_args,
+    build_silence_detect_args, compute_waveform_peaks, detect_audio_silences, measure_loudness,
+    measure_loudness_range, parse_ebur128_summary, parse_silence_ranges,
+    sidechain_compress_filter,
 };
 pub use color::{
     AutoColorSuggestion, SignalStats, analyze_auto_color, build_signalstats_args,
@@ -53,8 +55,8 @@ pub use graphics::{
 };
 pub use hardware::{EncoderCatalog, EncoderInfo, EncoderKind, EncoderPreference, detect_encoders};
 pub use planner::{
-    AudioPlan, EncodePlan, FillMode, Orientation, PlanOptions, QualityMode, TrimRange, plan_encode,
-    plan_stabilization_geometry,
+    AudioPlan, CropFocus, EncodePlan, FillMode, Orientation, PlanOptions, QualityMode, TrimRange,
+    plan_encode, plan_stabilization_geometry,
 };
 pub use presets::{
     AudioPreset, HdrPreset, Limits, Preset, PresetKind, PresetUpgrade, VideoPreset, load_builtin_presets,
@@ -71,7 +73,8 @@ pub use probe::{
 pub use progress::{EncodeProgress, ProgressParser};
 pub use quality::{
     QualitySearchResult, SearchTool, SourceResolution, SpeedMode, apply_quality_search,
-    resolve_master, run_quality_search, search_supported,
+    resolve_master, run_quality_search, run_quality_search_cached,
+    search_supported,
 };
 pub use reframe::{
     REFRAME_FPS, ReframeAnalysis, ReframeSample, analyze_reframe,
@@ -86,9 +89,10 @@ pub use stabilize::{
     vidstab_detect_filter,
 };
 pub use studio::{
-    STUDIO_SCHEMA_VERSION, StudioAsset, StudioClip, StudioExportFormat, StudioExportOptions,
-    StudioMaster, StudioProject, StudioTrack, build_studio_export_args, build_studio_premix_args,
-    build_studio_preview_args, build_studio_track_preview_args,
+    STUDIO_SCHEMA_VERSION, StudioAsset, StudioClip, StudioDucking, StudioExportFormat,
+    StudioExportOptions, StudioMaster, StudioProject, StudioTrack, StudioTrackRole,
+    build_studio_clip_loudness_args, build_studio_export_args, build_studio_premix_args,
+    build_studio_preview_args, build_studio_track_preview_args, measure_studio_clip_loudness,
     normalize_sample_rate as normalize_studio_sample_rate, studio_clip_duration, studio_duration,
     studio_single_track_project, validate_studio_files, validate_studio_project,
 };

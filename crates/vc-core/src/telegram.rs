@@ -40,6 +40,13 @@ pub struct TelegramSticker {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TelegramBotInfo {
+    pub username: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TelegramStickerSet {
     pub name: String,
     pub title: String,
@@ -97,6 +104,14 @@ struct RawFile {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawBot {
+    #[serde(default)]
+    first_name: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiEnvelope {
     ok: bool,
     #[serde(default)]
@@ -127,6 +142,9 @@ pub fn parse_sticker_set_name(input: &str) -> Result<String> {
         recognized = true;
     } else if let Some(position) = trimmed.find("set=") {
         candidate = &trimmed[position + "set=".len()..];
+        recognized = true;
+    } else if let Some(rest) = trimmed.strip_prefix('@') {
+        candidate = rest;
         recognized = true;
     }
     if !recognized && (trimmed.contains('/') || trimmed.contains(':') || trimmed.contains('?')) {
@@ -281,6 +299,33 @@ fn api_call(token: &str, method: &str, query: &str) -> Result<serde_json::Value>
     envelope
         .result
         .ok_or_else(|| Error::Other("Telegram no devolvió datos para esa solicitud.".into()))
+}
+
+fn parse_bot_me(value: serde_json::Value) -> Result<TelegramBotInfo> {
+    let raw: RawBot = serde_json::from_value(value)
+        .map_err(|_| Error::Other("Telegram no devolvió los datos del bot.".into()))?;
+    let username = raw.username.unwrap_or_default().trim().to_string();
+    if username.is_empty() {
+        return Err(Error::Other(
+            "Telegram no devolvió el usuario del bot. Vuelve a copiar el token de @BotFather."
+                .into(),
+        ));
+    }
+    let name = raw.first_name.unwrap_or_default().trim().to_string();
+    Ok(TelegramBotInfo {
+        name: if name.is_empty() {
+            username.clone()
+        } else {
+            name
+        },
+        username,
+    })
+}
+
+/// Valida el token con `getMe` y devuelve el nombre y usuario del bot.
+pub fn telegram_get_me(token: &str) -> Result<TelegramBotInfo> {
+    let value = api_call(token, "getMe", "")?;
+    parse_bot_me(value)
 }
 
 /// Obtiene los datos de un pack de stickers o de emojis personalizados.
@@ -672,10 +717,41 @@ mod tests {
             parse_sticker_set_name("tg://addstickers?set=MiPack").unwrap(),
             "MiPack"
         );
+        assert_eq!(
+            parse_sticker_set_name("https://telegram.me/addstickers/OtroPack").unwrap(),
+            "OtroPack"
+        );
+        assert_eq!(
+            parse_sticker_set_name("Mira este pack: https://t.me/addemoji/Emojis").unwrap(),
+            "Emojis"
+        );
+        assert_eq!(parse_sticker_set_name("@MiPack").unwrap(), "MiPack");
         assert_eq!(parse_sticker_set_name("  MiPack  ").unwrap(), "MiPack");
         assert!(parse_sticker_set_name("").is_err());
         assert!(parse_sticker_set_name("https://example.com/algo").is_err());
         assert!(parse_sticker_set_name("pack/con/barra").is_err());
+    }
+
+    #[test]
+    fn lee_datos_del_bot() {
+        let info = parse_bot_me(serde_json::json!({
+            "id": 123,
+            "is_bot": true,
+            "first_name": "VC Stickers",
+            "username": "vc_stickers_bot"
+        }))
+        .unwrap();
+        assert_eq!(info.username, "vc_stickers_bot");
+        assert_eq!(info.name, "VC Stickers");
+
+        let sin_nombre = parse_bot_me(serde_json::json!({
+            "id": 123,
+            "is_bot": true,
+            "username": "vc_stickers_bot"
+        }))
+        .unwrap();
+        assert_eq!(sin_nombre.name, "vc_stickers_bot");
+        assert!(parse_bot_me(serde_json::json!({ "id": 123, "is_bot": true })).is_err());
     }
 
     #[test]

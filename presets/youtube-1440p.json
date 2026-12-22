@@ -1,0 +1,50 @@
+{
+  "id": "youtube-1440p",
+  "platform": "youtube",
+  "label": "YouTube 1440p",
+  "description": "Reescala a 1440p para que YouTube use su códec de mayor calidad (VP9/AV1) y más bitrate, también al verse en 1080p. Tarda más y pesa más.",
+  "kind": "social",
+  "container": "mp4",
+  "video": {
+    "codec": "h264",
+    "profile": "high",
+    "level": "5.1",
+    "width": 2560,
+    "height": 1440,
+    "fpsMax": 60,
+    "crf": 16,
+    "maxrateMbps": 40,
+    "bufsizeMbps": 80,
+    "gopSeconds": 2,
+    "pixFmt": "yuv420p"
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateKbps": 320,
+    "sampleRate": 48000,
+    "channels": 2,
+    "targetLufs": -14
+  },
+  "limits": {
+    "maxFileSizeMb": null,
+    "maxDurationSec": null
+  },
+  "faststart": true,
+  "defaultFill": false,
+  "allowHdr": true,
+  "allowUpscale": true,
+  "hdr": {
+    "codec": "hevc",
+    "profile": "main10",
+    "level": "5.1",
+    "pixFmt": "yuv420p10le",
+    "crf": 18,
+    "maxrateMbps": 40,
+    "bufsizeMbps": 80,
+    "preferSoftware": false
+  },
+  "upgradeTo": {
+    "presetId": "youtube-4k",
+    "minShortSide": 1440
+  }
+}

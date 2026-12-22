@@ -54,7 +54,7 @@ impl SpeedMode {
 pub use prefilter::{EnhanceChain, EnhanceLevel, EnhanceOptions, SourceProfile, analyze_source,
     enhancement_chain};
 pub use search::{
-    CrfScale, QualitySearchResult, QualityTarget, SearchSpec, SearchTool, sample_seconds, sample_windows, search_crf, apply_quality_search, run_quality_search,
+    CrfScale, QualitySearchResult, QualityTarget, SearchSpec, SearchTool, sample_seconds, sample_windows, search_crf, apply_quality_search, run_quality_search, run_quality_search_cached,
     search_supported,
 };
 pub use source::{

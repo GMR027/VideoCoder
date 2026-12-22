@@ -1,7 +1,9 @@
 use crate::error::{Error, Result};
 use crate::hardware::{EncoderCatalog, EncoderKind, EncoderPreference};
 use crate::presets::{Preset, PresetKind, preset_by_id};
-use crate::quality::{EnhanceOptions, SourceProfile, SpeedMode, enhancement_chain};
+use crate::quality::{
+    EnhanceChain, EnhanceOptions, SourceProfile, SpeedMode, enhancement_chain,
+};
 use crate::probe::{HdrInfo, MediaInfo};
 use crate::stabilize::StabilizationGeometry;
 use crate::util::{even, format_duration};
@@ -52,6 +54,44 @@ impl Orientation {
     }
 }
 
+/// Punto de la fuente que queda en el centro del encuadre al recortar para
+/// llenar el formato destino. `0.0` es el borde izquierdo/superior y `1.0` el
+/// derecho/inferior; `0.5` mantiene el recorte centrado.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CropFocus {
+    #[serde(default = "default_crop_focus")]
+    pub x: f64,
+    #[serde(default = "default_crop_focus")]
+    pub y: f64,
+}
+
+fn default_crop_focus() -> f64 {
+    0.5
+}
+
+impl Default for CropFocus {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5 }
+    }
+}
+
+impl CropFocus {
+    pub fn clamped(self) -> Self {
+        let clamp = |value: f64| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        };
+        Self {
+            x: clamp(self.x),
+            y: clamp(self.y),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanOptions {
@@ -61,6 +101,9 @@ pub struct PlanOptions {
     pub orientation: Option<Orientation>,
     #[serde(default)]
     pub trim: Option<TrimRange>,
+    /// Sección del encuadre que se conserva al recortar (`FillMode::Fill`).
+    #[serde(default)]
+    pub crop_focus: CropFocus,
     pub encoder_preference: EncoderPreference,
     pub encoder_override: Option<String>,
     pub output: PathBuf,
@@ -73,6 +116,10 @@ pub struct PlanOptions {
     /// Análisis de la fuente para las mejoras automáticas.
     #[serde(default)]
     pub source_profile: Option<SourceProfile>,
+    /// En exportaciones por GPU omite los filtros de mejora que solo pueden
+    /// correr en CPU (color automático, CAS, deband, reducción de ruido).
+    #[serde(default)]
+    pub gpu_omit_cpu_filters: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -88,6 +135,25 @@ pub struct AudioPlan {
     pub bitrate_kbps: u32,
     pub sample_rate: u32,
     pub channels: u32,
+}
+
+/// Pipeline VA-API para el camino simple en 8 bits: la GPU decodifica, escala
+/// y convierte el rango; los filtros de mejora sin equivalente VAAPI fiable se
+/// aplican en CPU entre `hwdownload` y `hwupload` (salvo que se omitan).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaapiPipeline {
+    pub width: u32,
+    pub height: u32,
+    /// Convierte rango completo de la fuente a limitado en la GPU.
+    #[serde(default)]
+    pub convert_range: bool,
+    /// Filtros CPU que van antes del escalado.
+    #[serde(default)]
+    pub before_scale: Vec<String>,
+    /// Filtros CPU que van después del escalado.
+    #[serde(default)]
+    pub after_scale: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +190,11 @@ pub struct EncodePlan {
     pub speed: SpeedMode,
     pub pix_fmt: String,
     pub filters: Vec<String>,
+    #[serde(default)]
     pub filter_complex: Option<String>,
+    /// Decodificación, escalado y rango en GPU con VA-API (camino simple).
+    #[serde(default)]
+    pub vaapi: Option<VaapiPipeline>,
     /// Reducción de fps y tamaño que va la primera de la cadena, incluso antes
     /// del tonemapping. Solo se usa al estabilizar.
     #[serde(default)]
@@ -163,6 +233,10 @@ pub struct EncodePlan {
     /// Resultado de la búsqueda de calidad por VMAF, si se hizo.
     #[serde(default)]
     pub quality_search: Option<crate::quality::QualitySearchResult>,
+    /// El CRF viene de una búsqueda por VMAF: los encoders por hardware usan
+    /// calidad constante con techo en vez de VBR al techo.
+    #[serde(default)]
+    pub quality_rate: bool,
 }
 
 pub fn plan_encode(
@@ -179,6 +253,12 @@ pub fn plan_encode(
 
     let upgraded = upgraded_preset(info, preset, options.orientation, &mut warnings);
     let preset = upgraded.as_ref().unwrap_or(preset);
+    if preset.kind == PresetKind::Social && options.speed == SpeedMode::Monster {
+        warnings.push(
+            "En «Subir a red» el modo Monstruo usa el preset rápido: la plataforma vuelve a comprimir y el lento no se nota después de subir (+0.05 VMAF, 2.4× más tiempo). Monstruo sigue aplicando en Archivo final."
+                .to_string(),
+        );
+    }
 
     let (trim_start, trim_end, trim_sec, trim_warning) = resolve_trim(
         info.duration_sec,
@@ -196,6 +276,7 @@ pub fn plan_encode(
         target_width,
         target_height,
         options.fill,
+        options.crop_focus,
         &mut warnings,
     );
     let (width, height) = (dimensions.width, dimensions.height);
@@ -336,16 +417,25 @@ pub fn plan_encode(
     let mut filters = Vec::new();
     let mut filter_complex = None;
     let mut blur = false;
+    let plain_scale = vaapi_plain_scale(dimensions.filter.as_deref());
 
     // Mejoras de imagen: cuánto se escala decide dónde va cada filtro.
     let scale_factor = (width as f64 / info.display_width.max(1) as f64)
         .min(height as f64 / info.display_height.max(1) as f64);
-    let enhance = enhancement_chain(
-        &options.enhance,
-        options.source_profile.as_ref().unwrap_or(&SourceProfile::default()),
-        scale_factor,
-        pix_fmt.contains("10"),
-    );
+    // En GPU el usuario puede pedir máxima velocidad: se omiten los filtros
+    // que solo pueden correr en CPU. El plan de respaldo por software los
+    // vuelve a incluir porque allí el encoder no es VAAPI.
+    let omit_cpu_for_gpu = options.gpu_omit_cpu_filters && encoder_kind == EncoderKind::Vaapi;
+    let enhance = if omit_cpu_for_gpu {
+        EnhanceChain::default()
+    } else {
+        enhancement_chain(
+            &options.enhance,
+            options.source_profile.as_ref().unwrap_or(&SourceProfile::default()),
+            scale_factor,
+            pix_fmt.contains("10"),
+        )
+    };
 
     if dimensions.blur {
         blur = true;
@@ -389,6 +479,31 @@ pub fn plan_encode(
         filters.extend(enhance.after_scale.iter().cloned());
         filters.push(format!("format={pix_fmt}"));
     }
+
+    // VA-API puede decodificar, escalar y convertir el rango en la GPU en el
+    // camino simple. El watermark, el blur, el tonemapping HDR y la
+    // estabilización (que se añade después al plan) siguen por la ruta de
+    // siempre; `encoder.rs` lo comprueba antes de usar este pipeline.
+    let vaapi = if encoder_kind == EncoderKind::Vaapi
+        && !blur
+        && filter_complex.is_none()
+        && !tonemap
+        && !hdr_path
+        && !info.is_hdr
+        && !pix_fmt.contains("10")
+        && plain_scale
+        && vaapi_codec_supported(&info.video.codec)
+    {
+        Some(VaapiPipeline {
+            width,
+            height,
+            convert_range: source_full_range && !tonemap,
+            before_scale: enhance.before_scale.clone(),
+            after_scale: enhance.after_scale.clone(),
+        })
+    } else {
+        None
+    };
 
     let audio = info.audio.as_ref().map(|_| AudioPlan {
         bitrate_kbps: preset.audio.bitrate_kbps,
@@ -440,10 +555,11 @@ pub fn plan_encode(
         // Fotogramas clave en los cambios de escena: mejor calidad por bit y
         // las plataformas lo aceptan; el GOP máximo sigue fijo.
         scene_cut: true,
-        speed: options.speed,
+        speed: encode_speed(preset.kind, options.speed),
         pix_fmt,
         filters,
         filter_complex,
+        vaapi,
         source_filter: None,
         source_full_range,
         pre_filter: None,
@@ -467,6 +583,7 @@ pub fn plan_encode(
         warnings,
         watermark: None,
         quality_search: None,
+        quality_rate: false,
     })
 }
 
@@ -532,6 +649,27 @@ pub(crate) const TONEMAP_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32l
 /// croma interpolado a resolución completa (menos bordes de color y bandas).
 pub(crate) const SCALE_FLAGS: &str = "lanczos+accurate_rnd+full_chroma_int+full_chroma_inp";
 
+/// `true` si el filtro de dimensiones es un `scale=` simple (sin pad/crop):
+/// `scale_vaapi` lo puede hacer en la GPU. Fit/Fill y el blur usan pad, crop u
+/// overlays que no tienen equivalente VAAPI fiable.
+fn vaapi_plain_scale(filter: Option<&str>) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    filter.starts_with("scale=")
+        && !filter.contains("force_original_aspect_ratio")
+        && !filter.contains(",crop=")
+        && !filter.contains(",pad=")
+}
+
+/// Códecs que la decodificación VA-API suele admitir en GPU.
+fn vaapi_codec_supported(codec: &str) -> bool {
+    matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "h264" | "hevc" | "av1" | "vp9"
+    )
+}
+
 /// Añade la conversión de rango completo a limitado al primer `scale=` del
 /// filtro, para hacer escalado y rango en una sola pasada.
 fn merge_range_into_scale(filter: &str) -> String {
@@ -549,6 +687,19 @@ fn merge_range_into_scale(filter: &str) -> String {
     )
 }
 
+/// Preset del encoder por software. En «Subir a red» siempre el rápido: la
+/// plataforma vuelve a comprimir y un máster más lento no se nota después.
+/// Medido: x264 slower y medium quedan en el mismo VMAF tras la recompresión
+/// de Instagram; en YouTube, subir 4K o 1080p dio 38.2 frente a 37.8; y el
+/// preset de Monstruo (veryslow) solo ganaba 0.05–0.3 VMAF antes de subir
+/// tardando 2.4× más. Archivo final mantiene el preset elegido.
+pub fn encode_speed(kind: PresetKind, speed: SpeedMode) -> SpeedMode {
+    match kind {
+        PresetKind::Social => SpeedMode::Fast,
+        PresetKind::Archive => speed,
+    }
+}
+
 /// Cambia a un preset superior de la misma plataforma cuando la fuente lo
 /// merece (YouTube 1080p → 4K con fuentes de 1440p o más: YouTube da VP9/AV1
 /// y más bitrate a las subidas 4K aunque se vean en 1080p).
@@ -558,8 +709,21 @@ fn upgraded_preset(
     _orientation: Option<Orientation>,
     warnings: &mut Vec<String>,
 ) -> Option<Preset> {
-    let upgrade = preset.upgrade_to.as_ref()?;
     let short_side = info.display_width.min(info.display_height);
+    if let Some(suggest) = preset.suggest.as_ref()
+        && short_side >= suggest.min_short_side
+        && preset
+            .upgrade_to
+            .as_ref()
+            .is_none_or(|upgrade| short_side < upgrade.min_short_side)
+        && let Ok(target) = preset_by_id(&suggest.preset_id)
+    {
+        warnings.push(format!(
+            "Sugerencia: elige «{}». {}",
+            target.label, suggest.reason
+        ));
+    }
+    let upgrade = preset.upgrade_to.as_ref()?;
     if short_side < upgrade.min_short_side {
         return None;
     }
@@ -680,12 +844,27 @@ fn resolve_target_dimensions(
     }
 }
 
+fn fill_crop_filter(target_width: u32, target_height: u32, crop_focus: CropFocus) -> String {
+    let focus = crop_focus.clamped();
+    if (focus.x - 0.5).abs() < 1e-6 && (focus.y - 0.5).abs() < 1e-6 {
+        return format!("crop={target_width}:{target_height}");
+    }
+    // `iw`/`ih` son las dimensiones ya escaladas para cubrir el destino. El
+    // sobrante se reparte según el foco elegido (0 = izquierda/arriba,
+    // 1 = derecha/abajo), igual que en la vista previa de la app.
+    format!(
+        "crop={target_width}:{target_height}:(iw-{target_width})*{:.4}:(ih-{target_height})*{:.4}",
+        focus.x, focus.y
+    )
+}
+
 fn compute_dimensions(
     info: &MediaInfo,
     preset: &Preset,
     target_width: Option<u32>,
     target_height: Option<u32>,
     fill_mode: FillMode,
+    crop_focus: CropFocus,
     warnings: &mut Vec<String>,
 ) -> DimensionResult {
     let source_width = info.display_width;
@@ -784,7 +963,8 @@ fn compute_dimensions(
                 width: target_width,
                 height: target_height,
                 filter: Some(format!(
-                    "scale={target_width}:{target_height}:force_original_aspect_ratio=increase:flags={SCALE_FLAGS},crop={target_width}:{target_height}"
+                    "scale={target_width}:{target_height}:force_original_aspect_ratio=increase:flags={SCALE_FLAGS},{}",
+                    fill_crop_filter(target_width, target_height, crop_focus)
                 )),
                 blur: false,
             }

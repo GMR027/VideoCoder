@@ -166,6 +166,7 @@ mod tests {
                 "format=yuv420p".into(),
             ],
             filter_complex: None,
+            vaapi: None,
             source_filter: None,
             source_full_range: false,
             pre_filter: None,
@@ -189,6 +190,7 @@ mod tests {
             warnings: vec![],
             watermark: None,
             quality_search: None,
+            quality_rate: false,
         }
     }
 

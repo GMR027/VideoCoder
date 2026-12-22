@@ -9,6 +9,7 @@ import {
 import { formatTimecode } from "../lib/format";
 import {
   IconLoader,
+  IconMic,
   IconMusic,
   IconPause,
   IconPlay,
@@ -20,6 +21,7 @@ import {
   IconVolumeOff,
 } from "../components/Icons";
 import {
+  STUDIO_MAX_VOLUME,
   clampSpeed,
   findStudioAsset,
   findStudioClip,
@@ -57,6 +59,7 @@ type Props = {
   onSeek: (time: number) => void;
   onTogglePlay: () => void;
   onGoToStart: () => void;
+  onOpenRecord: () => void;
   onZoomChange: (pxPerSec: number) => void;
   onMoveClipLive: (
     clipId: string,
@@ -114,6 +117,19 @@ function tickLabel(seconds: number, showTenths: boolean): string {
   return `${minutes}:${String(rest).padStart(2, "0")}`;
 }
 
+function roleLabel(role: string): string {
+  if (role === "voz") {
+    return "Voz";
+  }
+  if (role === "musica") {
+    return "Música";
+  }
+  if (role === "efectos") {
+    return "FX";
+  }
+  return "";
+}
+
 export function attachWindowDrag(
   onMove: (event: PointerEvent) => void,
   onEnd?: () => void,
@@ -149,6 +165,7 @@ export function StudioTimeline({
   onSeek,
   onTogglePlay,
   onGoToStart,
+  onOpenRecord,
   onZoomChange,
   onMoveClipLive,
   onChangeTrack,
@@ -582,6 +599,16 @@ export function StudioTimeline({
               <IconPlay size={16} />
             )}
           </button>
+          <button
+            type="button"
+            className="icon-button studio-record-button"
+            onClick={onOpenRecord}
+            disabled={playing || mixPreparing}
+            title="Grabar con el micrófono en la pista activa"
+            aria-label="Grabar con el micrófono"
+          >
+            <IconMic size={15} />
+          </button>
           <div className="studio-time">
             <strong>{formatTimecode(currentTime, 2)}</strong>
             <span>/ {formatTimecode(duration, 2)}</span>
@@ -741,6 +768,23 @@ export function StudioTimeline({
                       <span className="studio-track-head-name">
                         {track.name}
                       </span>
+                      {track.role !== "neutral" && (
+                        <span
+                          className="studio-track-role"
+                          data-role={track.role}
+                          title={`Rol: ${roleLabel(track.role)}`}
+                        >
+                          {roleLabel(track.role)}
+                        </span>
+                      )}
+                      {track.ducking.enabled && track.role !== "voz" && (
+                        <span
+                          className="studio-track-duck"
+                          title="Auto-ducking activo: baja cuando habla la voz"
+                        >
+                          DUCK
+                        </span>
+                      )}
                     </div>
                     <div className="studio-track-head-row studio-track-head-controls">
                       <button
@@ -780,7 +824,7 @@ export function StudioTimeline({
                       <input
                         type="range"
                         min={0}
-                        max={2}
+                        max={STUDIO_MAX_VOLUME}
                         step={0.01}
                         value={track.volume}
                         onPointerDown={(event) => {

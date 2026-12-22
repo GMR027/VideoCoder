@@ -14,6 +14,7 @@ type Props = {
 
 const shortDescriptions: Record<string, string> = {
   "youtube-1080p": "Estándar HD con alta nitidez",
+  "youtube-1440p": "1080p reescalado: mejor códec en YouTube",
   "youtube-4k": "Máximo detalle UHD",
   "instagram-reels": "Reels 9:16 o feed 16:9",
   tiktok: "9:16 nativo; 16:9 con barras",

@@ -10,6 +10,8 @@ import type {
 } from "./types";
 import {
   IconCheck,
+  IconChevronDown,
+  IconEdit,
   IconFilm,
   IconFolder,
   IconImage,
@@ -22,19 +24,75 @@ import {
   IconVideo,
   IconSpark,
   IconWarning,
+  IconX,
 } from "../components/Icons";
 import { formatBytes, formatTimecode } from "../lib/format";
 import { MIN_CLIP_SEC } from "./project";
 import { EditorLayers } from "./EditorLayers";
 import { TelegramStickerDialog } from "./TelegramStickerDialog";
 import {
+  StickerGroupDialog,
+  type StickerGroupInfo,
+} from "./StickerGroupDialog";
+import {
   LIBRARY_DEFAULT_FOLDER,
   isInsideLibrary,
   isSvgLibraryItem,
   libraryFolderLabel,
   libraryKindLabel,
+  type LibraryItem,
 } from "../library/library";
 import { useLibrary } from "../library/useLibrary";
+
+type StickerGroup = {
+  folder: string;
+  name: string;
+  title: string;
+  coverPath: string | null;
+  kind: "telegram" | "custom";
+  items: LibraryItem[];
+};
+
+function stickerGroupFolder(item: LibraryItem): string | null {
+  const parts = item.folder.split("/");
+  if (
+    parts[0] !== "imagenes" ||
+    (parts[1] !== "Telegram" && parts[1] !== "Stickers")
+  ) {
+    return null;
+  }
+  return parts.length >= 3 ? parts.slice(0, 3).join("/") : `imagenes/${parts[1]}`;
+}
+
+function stickerGroupKind(folder: string): "telegram" | "custom" {
+  return folder.startsWith("imagenes/Telegram/") ? "telegram" : "custom";
+}
+
+function stickerGroupFallbackName(folder: string): string {
+  return folder.split("/").pop() || "Grupo";
+}
+
+function StickerTile({
+  path,
+  name,
+  onAdd,
+}: {
+  path: string;
+  name: string;
+  onAdd: (path: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="sticker-tile"
+      title={name}
+      onClick={() => onAdd(path)}
+    >
+      <img src={convertFileSrc(path)} alt={name} draggable={false} />
+      <span>{name}</span>
+    </button>
+  );
+}
 
 type Props = {
   project: EditorProject;
@@ -109,6 +167,16 @@ export function EditorLibrary({
   const [telegramOpen, setTelegramOpen] = useState(false);
   const [convertingSticker, setConvertingSticker] = useState(false);
   const [stickerError, setStickerError] = useState<string | null>(null);
+  const [stickerQuery, setStickerQuery] = useState("");
+  const [expandedTelegramGroups, setExpandedTelegramGroups] = useState<
+    Set<string>
+  >(new Set());
+  const [groupMeta, setGroupMeta] = useState<Record<string, StickerGroupInfo>>(
+    {},
+  );
+  const [groupDialog, setGroupDialog] = useState<
+    { mode: "create" } | { mode: "edit"; group: StickerGroup } | null
+  >(null);
   const libraryThumbAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!advanced && kind === "graphics") {
@@ -129,6 +197,111 @@ export function EditorLibrary({
   const permanentImages = libraryItems.filter(
     (item) => item.kind === "image",
   );
+  const refreshGroups = async () => {
+    try {
+      const list = await invoke<StickerGroupInfo[]>("sticker_groups_list");
+      setGroupMeta(
+        Object.fromEntries(list.map((group) => [group.folder, group])),
+      );
+    } catch {
+      // Si falla la lectura de metadatos se usan los nombres de carpeta.
+    }
+  };
+  useEffect(() => {
+    if (!isGraphics) {
+      return;
+    }
+    void refreshGroups();
+    // Se actualiza cuando la biblioteca cambia (importar, renombrar, añadir…).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isGraphics, libraryItems]);
+  const stickerGroups = (() => {
+    const groups = new Map<string, StickerGroup>();
+    for (const meta of Object.values(groupMeta)) {
+      groups.set(meta.folder, {
+        folder: meta.folder,
+        name: meta.name,
+        title: meta.title || meta.name,
+        coverPath: meta.coverPath,
+        kind: meta.kind,
+        items: [],
+      });
+    }
+    for (const item of permanentImages) {
+      const folder = stickerGroupFolder(item);
+      if (!folder) {
+        continue;
+      }
+      const meta = groupMeta[folder];
+      const fallbackName = stickerGroupFallbackName(folder);
+      const group = groups.get(folder) ?? {
+        folder,
+        name: meta?.name ?? fallbackName,
+        title: meta?.title || fallbackName,
+        coverPath: meta?.coverPath ?? null,
+        kind: meta?.kind ?? stickerGroupKind(folder),
+        items: [],
+      };
+      group.items.push(item);
+      groups.set(folder, group);
+    }
+    return Array.from(groups.values()).sort((left, right) =>
+      left.title.localeCompare(right.title, "es", { sensitivity: "base" }),
+    );
+  })();
+  const otherPermanentImages = permanentImages.filter(
+    (item) => !stickerGroupFolder(item),
+  );
+  const normalizedStickerQuery = stickerQuery.trim().toLowerCase();
+  const stickerMatches = (text: string) =>
+    text.toLowerCase().includes(normalizedStickerQuery);
+  const visibleBuiltinStickers = normalizedStickerQuery
+    ? stickers.filter((sticker) => stickerMatches(sticker.name))
+    : stickers;
+  const visibleTelegramGroups = stickerGroups
+    .map((group) => {
+      if (
+        !normalizedStickerQuery ||
+        stickerMatches(group.title) ||
+        stickerMatches(group.name)
+      ) {
+        return group;
+      }
+      const matchingItems = group.items.filter(
+        (item) =>
+          stickerMatches(item.name) ||
+          stickerMatches(libraryFolderLabel(item.folder)),
+      );
+      return matchingItems.length > 0 ? { ...group, items: matchingItems } : null;
+    })
+    .filter((group): group is StickerGroup => group !== null);
+  const visiblePermanentImages = normalizedStickerQuery
+    ? otherPermanentImages.filter((item) => stickerMatches(item.name))
+    : otherPermanentImages;
+  const noStickerResults =
+    Boolean(normalizedStickerQuery) &&
+    visibleBuiltinStickers.length === 0 &&
+    visibleTelegramGroups.length === 0 &&
+    visiblePermanentImages.length === 0;
+  const toggleTelegramGroup = (folder: string) => {
+    setExpandedTelegramGroups((current) => {
+      const next = new Set(current);
+      if (next.has(folder)) {
+        next.delete(folder);
+      } else {
+        next.add(folder);
+      }
+      return next;
+    });
+  };
+  const expandAllTelegramGroups = () => {
+    setExpandedTelegramGroups(
+      new Set(stickerGroups.map((group) => group.folder)),
+    );
+  };
+  const collapseAllTelegramGroups = () => {
+    setExpandedTelegramGroups(new Set());
+  };
   useEffect(() => {
     if (!libraryActive) {
       return;
@@ -374,55 +547,219 @@ export function EditorLibrary({
                 </div>
               )}
 
-              <div className="graphics-library-section">
-                <span className="graphics-library-title">Stickers</span>
-                <div className="sticker-grid">
-                  {stickers.map((sticker) => (
-                    <button
-                      key={sticker.id}
-                      type="button"
-                      className="sticker-tile"
-                      title={sticker.name}
-                      onClick={() =>
-                        onAddGraphic("sticker", { assetPath: sticker.path })
-                      }
-                    >
-                      <img
-                        src={convertFileSrc(sticker.path)}
-                        alt={sticker.name}
-                        draggable={false}
-                      />
-                      <span>{sticker.name}</span>
-                    </button>
-                  ))}
-                </div>
+              <div className="graphics-search">
+                <input
+                  className="text-input"
+                  type="search"
+                  placeholder="Buscar stickers o packs…"
+                  value={stickerQuery}
+                  onChange={(event) => setStickerQuery(event.target.value)}
+                  aria-label="Buscar stickers o grupos"
+                />
+                {stickerQuery && (
+                  <button
+                    type="button"
+                    className="icon-button mini"
+                    onClick={() => setStickerQuery("")}
+                    aria-label="Limpiar búsqueda de stickers"
+                    title="Limpiar búsqueda"
+                  >
+                    <IconX size={13} />
+                  </button>
+                )}
               </div>
 
-              {permanentImages.length > 0 && (
+              {visibleBuiltinStickers.length > 0 && (
+                <div className="graphics-library-section">
+                  <span className="graphics-library-title">Stickers</span>
+                  <div className="sticker-grid">
+                    {visibleBuiltinStickers.map((sticker) => (
+                      <StickerTile
+                        key={sticker.id}
+                        path={sticker.path}
+                        name={sticker.name}
+                        onAdd={(path) =>
+                          onAddGraphic("sticker", { assetPath: path })
+                        }
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(!normalizedStickerQuery || visibleTelegramGroups.length > 0) && (
+                <div className="graphics-library-section">
+                  <div className="graphics-library-title-row">
+                    <span className="graphics-library-title">
+                      Grupos de stickers
+                    </span>
+                    <button
+                      type="button"
+                      className="telegram-link-button graphics-new-group"
+                      onClick={() => setGroupDialog({ mode: "create" })}
+                    >
+                      + Nuevo grupo
+                    </button>
+                  </div>
+                  {!normalizedStickerQuery &&
+                    visibleTelegramGroups.length > 0 && (
+                      <div className="graphics-group-toolbar">
+                        <button
+                          type="button"
+                          className="telegram-link-button"
+                          onClick={expandAllTelegramGroups}
+                        >
+                          Expandir todo
+                        </button>
+                        <button
+                          type="button"
+                          className="telegram-link-button"
+                          onClick={collapseAllTelegramGroups}
+                        >
+                          Ocultar todo
+                        </button>
+                      </div>
+                    )}
+                  {visibleTelegramGroups.length === 0 ? (
+                    <div className="graphics-empty-search">
+                      Aún no hay grupos. Importa stickers de Telegram o crea uno
+                      nuevo con nombre, imagen y contenido.
+                    </div>
+                  ) : (
+                    <div className="telegram-groups">
+                      {visibleTelegramGroups.map((group) => {
+                        const expanded =
+                          Boolean(normalizedStickerQuery) ||
+                          expandedTelegramGroups.has(group.folder);
+                        const previewPath =
+                          group.coverPath ?? group.items[0]?.path ?? null;
+                        return (
+                          <div
+                            className={`telegram-group ${
+                              expanded ? "is-open" : ""
+                            }`}
+                            key={group.folder}
+                          >
+                            <div className="telegram-group-head-row">
+                              <button
+                                type="button"
+                                className="telegram-group-head"
+                                onClick={() =>
+                                  toggleTelegramGroup(group.folder)
+                                }
+                                disabled={Boolean(normalizedStickerQuery)}
+                                aria-expanded={expanded}
+                                title={group.folder}
+                              >
+                                <span className="telegram-group-chevron">
+                                  <IconChevronDown size={14} />
+                                </span>
+                                <span
+                                  className={`telegram-group-icon ${
+                                    previewPath ? "has-cover" : ""
+                                  }`}
+                                >
+                                  {previewPath ? (
+                                    <img
+                                      src={convertFileSrc(previewPath)}
+                                      alt=""
+                                      draggable={false}
+                                    />
+                                  ) : (
+                                    <IconSpark size={13} />
+                                  )}
+                                </span>
+                                <span className="telegram-group-text">
+                                  <span className="telegram-group-name">
+                                    {group.title}
+                                  </span>
+                                  <span className="telegram-group-meta">
+                                    {group.items.length}{" "}
+                                    {group.items.length === 1
+                                      ? "sticker"
+                                      : "stickers"}
+                                    {group.kind === "telegram"
+                                      ? " · Telegram"
+                                      : ""}
+                                  </span>
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button mini telegram-group-edit"
+                                onClick={() =>
+                                  setGroupDialog({ mode: "edit", group })
+                                }
+                                title="Editar nombre, imagen y contenido del grupo"
+                                aria-label={`Editar grupo ${group.title}`}
+                              >
+                                <IconEdit size={13} />
+                              </button>
+                            </div>
+                            {expanded && (
+                              <>
+                                {group.items.length > 0 ? (
+                                  <div className="sticker-grid telegram-group-grid">
+                                    {group.items.map((item) => (
+                                      <StickerTile
+                                        key={item.path}
+                                        path={item.path}
+                                        name={item.name}
+                                        onAdd={(path) =>
+                                          onAddGraphic("sticker", {
+                                            assetPath: path,
+                                          })
+                                        }
+                                      />
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="telegram-group-empty">
+                                    Sin contenido todavía.
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  className="telegram-group-add"
+                                  onClick={() =>
+                                    setGroupDialog({ mode: "edit", group })
+                                  }
+                                >
+                                  <IconPlus size={11} /> Añadir stickers
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {visiblePermanentImages.length > 0 && (
                 <div className="graphics-library-section">
                   <span className="graphics-library-title">
                     Biblioteca permanente
                   </span>
                   <div className="sticker-grid">
-                    {permanentImages.map((item) => (
-                      <button
+                    {visiblePermanentImages.map((item) => (
+                      <StickerTile
                         key={item.path}
-                        type="button"
-                        className="sticker-tile"
-                        title={item.name}
-                        onClick={() =>
-                          onAddGraphic("sticker", { assetPath: item.path })
+                        path={item.path}
+                        name={item.name}
+                        onAdd={(path) =>
+                          onAddGraphic("sticker", { assetPath: path })
                         }
-                      >
-                        <img
-                          src={convertFileSrc(item.path)}
-                          alt={item.name}
-                          draggable={false}
-                        />
-                        <span>{item.name}</span>
-                      </button>
+                      />
                     ))}
                   </div>
+                </div>
+              )}
+
+              {noStickerResults && (
+                <div className="graphics-empty-search">
+                  No hay stickers que coincidan con “{stickerQuery.trim()}”.
                 </div>
               )}
 
@@ -763,6 +1100,21 @@ export function EditorLibrary({
       )}
       {telegramOpen && (
         <TelegramStickerDialog onClose={() => setTelegramOpen(false)} />
+      )}
+      {groupDialog && (
+        <StickerGroupDialog
+          mode={groupDialog.mode}
+          group={groupDialog.mode === "edit" ? groupDialog.group : null}
+          onClose={() => setGroupDialog(null)}
+          onSaved={(folder) => {
+            setExpandedTelegramGroups((current) => {
+              const next = new Set(current);
+              next.add(folder);
+              return next;
+            });
+            void refreshGroups();
+          }}
+        />
       )}
     </section>
   );

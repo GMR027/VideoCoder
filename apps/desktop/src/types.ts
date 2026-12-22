@@ -29,6 +29,12 @@ export type ArchiveCodec = "av1" | "hevc";
 export type FillMode = "auto" | "fit" | "fill" | "blur";
 export type Orientation = "horizontal" | "vertical";
 
+/** Foco normalizado (0..1) del recorte: 0.5/0.5 es el centro. */
+export interface CropFocus {
+  x: number;
+  y: number;
+}
+
 export type VoiceLevelPreset =
   | "off"
   | "normalize"
@@ -287,6 +293,8 @@ export interface Settings {
   speed: SpeedMode;
   /** Busca el CRF de cada video por VMAF antes de exportar. */
   qualitySearch: boolean;
+  /** En exportaciones por GPU omite los filtros de mejora que solo corren en CPU. */
+  gpuOmitCpuFilters?: boolean;
   enhance: EnhanceOptions;
   watermark: WatermarkSettings;
   voiceLeveling: VoiceLevelPreset;

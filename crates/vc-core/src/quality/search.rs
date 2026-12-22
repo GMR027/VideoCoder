@@ -94,6 +94,14 @@ pub struct QualitySearchResult {
 }
 
 impl QualitySearchResult {
+    /// ¿El CRF elegido cumple el objetivo medido? Con encoders por hardware,
+    /// si no lo cumple hay que volver a la CPU.
+    pub fn meets_target(&self) -> bool {
+        self.predicted
+            .as_ref()
+            .is_some_and(|score| self.target.met_by(score))
+    }
+
     pub fn summary(&self) -> String {
         match &self.predicted {
             Some(score) => format!(
@@ -122,6 +130,20 @@ pub struct CrfScale {
 }
 
 impl CrfScale {
+    /// Escala para el encoder del plan: los de hardware pierden menos VMAF por
+    /// paso de QP (medido en la RX 6600: ~0.65 por paso con h264_vaapi).
+    pub fn for_plan(plan: &EncodePlan) -> Self {
+        let scale = Self::for_codec(&plan.codec);
+        if plan.encoder_kind == EncoderKind::Software {
+            scale
+        } else {
+            Self {
+                slope: scale.slope * 0.6,
+                ..scale
+            }
+        }
+    }
+
     pub fn for_codec(codec: &str) -> Self {
         match codec {
             // Escala 0–63: cada paso cambia menos la calidad.
@@ -142,8 +164,17 @@ impl CrfScale {
 
 /// ¿Se puede buscar la calidad de este plan?
 pub fn search_supported(plan: &EncodePlan) -> std::result::Result<(), &'static str> {
-    if plan.encoder_kind != EncoderKind::Software {
-        return Err("la búsqueda de calidad solo funciona con encoders por software");
+    // Medido: tras la recompresión de Instagram, másters de 85 MB a 2.2 GB
+    // quedan en el mismo VMAF (~66). Afinar el CRF del máster no cambia lo
+    // que ve el público, solo el tiempo de exportación.
+    if plan.platform != "archive" {
+        return Err("en «Subir a red» la plataforma vuelve a comprimir: buscar el CRF no cambia el resultado");
+    }
+    match plan.encoder_kind {
+        EncoderKind::Software | EncoderKind::Nvenc => {}
+        // VA-API probado en 8 bits (RX 6600); 10 bits queda con su ruta fija.
+        EncoderKind::Vaapi if !plan.pix_fmt.contains("10") => {}
+        _ => return Err("la búsqueda de calidad no está disponible para este encoder"),
     }
     if plan.hdr || plan.tonemap {
         return Err("la búsqueda de calidad no está disponible para fuentes HDR");
@@ -239,7 +270,44 @@ fn sample_plan(plan: &EncodePlan, sample_source: &Path, duration: f64, output: &
     sample
 }
 
-/// Referencia: los mismos filtros que la exportación, en FFV1 sin pérdidas.
+/// Bytes que ocupa la referencia sin comprimir.
+pub fn raw_reference_bytes(plan: &EncodePlan, duration: f64) -> u64 {
+    let bytes_per_sample = if plan.pix_fmt.contains("10") { 2.0 } else { 1.0 };
+    (plan.width as f64 * plan.height as f64 * 1.5 * bytes_per_sample * plan.fps.max(1.0) * duration)
+        as u64
+}
+
+/// Espacio libre en la carpeta, si se puede saber.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new("df")
+            .args(["-P", "-k"])
+            .arg(dir)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = text.lines().nth(1)?;
+        let available_kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+        Some(available_kb * 1024)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Nombre de la referencia: `.y4m` sin comprimir si cabe con holgura en disco
+/// (cada prueba y cada medición la leen sin decodificar), si no FFV1.
+pub fn reference_path(plan: &EncodePlan, duration: f64, work_dir: &Path) -> PathBuf {
+    let needed = raw_reference_bytes(plan, duration);
+    let fits = free_bytes(work_dir).is_none_or(|free| free > needed * 2 + 2_000_000_000);
+    work_dir.join(if fits { "referencia.y4m" } else { "referencia.nut" })
+}
+
+/// Referencia: los mismos filtros que la exportación, sin pérdidas (y4m o FFV1
+/// según la extensión de `output`).
 pub fn build_reference_args(
     plan: &EncodePlan,
     sample_source: &Path,
@@ -247,7 +315,8 @@ pub fn build_reference_args(
     output: &Path,
 ) -> Result<Vec<String>> {
     let mut reference = sample_plan(plan, sample_source, duration, output);
-    reference.encoder = "ffv1".to_string();
+    let raw = output.extension().is_some_and(|ext| ext == "y4m");
+    reference.encoder = if raw { "y4m" } else { "ffv1" }.to_string();
     reference.maxrate_kbps = None;
     reference.bufsize_kbps = None;
     build_ffmpeg_args(&reference)
@@ -266,6 +335,9 @@ pub fn build_trial_args(
 ) -> Result<Vec<String>> {
     let mut trial = sample_plan(plan, reference, duration, output);
     trial.crf = crf;
+    // La referencia ya está escalada y filtrada: VA-API solo sube y codifica.
+    trial.vaapi = None;
+    trial.quality_rate = true;
     trial.filters.clear();
     trial.filter_complex = None;
     trial.blur = false;
@@ -376,6 +448,26 @@ pub fn next_crf(trials: &[Trial], target: QualityTarget, scale: CrfScale) -> Opt
     if !trials.iter().any(|t| target.met_by(&t.score)) && tried(scale.min) {
         return None;
     }
+    if !trials.iter().any(|t| target.met_by(&t.score))
+        && let Some(lowest) = trials.iter().min_by_key(|t| t.crf)
+    {
+        // El techo de bitrate manda: bajar el CRF ya no sube la calidad.
+        if let Some(above) = trials
+            .iter()
+            .filter(|t| t.crf > lowest.crf)
+            .min_by_key(|t| t.crf)
+        {
+            let expected = scale.slope * (above.crf - lowest.crf) as f64;
+            if lowest.score.mean - above.score.mean < expected * 0.25 {
+                return None;
+            }
+        }
+        // Ni bajando hasta el mínimo llegaría: una sola prueba en el mínimo.
+        let reachable = (lowest.crf - scale.min) as f64 * scale.slope * 1.5;
+        if -gap(lowest) > reachable + 0.5 {
+            return Some(scale.min);
+        }
+    }
 
     let estimate = match trials {
         [] => return None,
@@ -421,7 +513,8 @@ pub fn next_crf(trials: &[Trial], target: QualityTarget, scale: CrfScale) -> Opt
     Some(crf)
 }
 
-/// CRF final: el más alto que cumple; si ninguno cumple, el más bajo probado.
+/// CRF final: el más alto que cumple. Si ninguno cumple, el de mejor calidad;
+/// si varios empatan (el techo de bitrate manda), el más alto de ellos.
 pub fn choose_crf(trials: &[Trial], target: QualityTarget, fallback: u8) -> (u8, Option<TrialScore>) {
     if let Some(best) = trials
         .iter()
@@ -430,16 +523,26 @@ pub fn choose_crf(trials: &[Trial], target: QualityTarget, fallback: u8) -> (u8,
     {
         return (best.crf, Some(best.score));
     }
+    let Some(best) = trials
+        .iter()
+        .max_by(|a, b| a.score.mean.total_cmp(&b.score.mean))
+    else {
+        return (fallback, None);
+    };
     trials
         .iter()
-        .min_by_key(|trial| trial.crf)
+        .filter(|trial| {
+            trial.score.mean >= best.score.mean - 0.15 && trial.score.p5 >= best.score.p5 - 0.3
+        })
+        .max_by_key(|trial| trial.crf)
         .map(|trial| (trial.crf, Some(trial.score)))
-        .unwrap_or((fallback, None))
+        .unwrap_or((best.crf, Some(best.score)))
 }
 
 /// Aplica el CRF elegido al plan y actualiza el tamaño estimado.
 pub fn apply_quality_search(plan: &mut EncodePlan, result: QualitySearchResult) {
     plan.crf = result.crf;
+    plan.quality_rate = true;
     if let Some(score) = &result.predicted {
         let audio_kbps = plan.audio.as_ref().map(|a| a.bitrate_kbps as f64).unwrap_or(0.0);
         let mut video_kbps = score.kbps;
@@ -537,6 +640,77 @@ pub fn search_crf(
 
 /// Ejecuta la búsqueda. `run` lanza FFmpeg con los argumentos dados (la app lo
 /// implementa con cancelación); `note` recibe mensajes de avance.
+/// Clave de caché de una búsqueda: la fuente (ruta, tamaño, fecha), las
+/// ventanas, el objetivo y las órdenes exactas de referencia y prueba, que ya
+/// recogen encoder, preset, filtros, resolución y fps.
+pub fn search_cache_key(
+    plan: &EncodePlan,
+    windows: &[(f64, f64)],
+    target: QualityTarget,
+) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let metadata = std::fs::metadata(&plan.input).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let duration: f64 = windows.iter().map(|(_, d)| d).sum();
+    let reference = build_reference_args(plan, Path::new("S"), duration, Path::new("R.y4m")).ok()?;
+    let trial = build_trial_args(plan, Path::new("R"), duration, 0, Path::new("T")).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (2u32, &plan.input, metadata.len(), modified).hash(&mut hasher);
+    for (start, length) in windows {
+        (start.to_bits(), length.to_bits()).hash(&mut hasher);
+    }
+    (target.mean.to_bits(), target.p5.to_bits()).hash(&mut hasher);
+    (reference, trial).hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+fn read_cached(path: &Path) -> Option<QualitySearchResult> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Ejecuta la búsqueda. `run` lanza FFmpeg con los argumentos dados (la app lo
+/// implementa con cancelación); `note` recibe mensajes de avance. Con
+/// `cache_dir`, un resultado ya medido para la misma fuente y ajustes se
+/// reutiliza sin codificar nada.
+pub fn run_quality_search_cached(
+    plan: &EncodePlan,
+    preset_kind: PresetKind,
+    quality: QualityMode,
+    work_dir: &Path,
+    cache_dir: Option<&Path>,
+    run: &mut dyn FnMut(SearchTool, &[String]) -> Result<()>,
+    note: &mut dyn FnMut(String),
+) -> Result<QualitySearchResult> {
+    if let Err(reason) = search_supported(plan) {
+        return Err(Error::Other(reason.to_string()));
+    }
+    let start = plan.trim_start_sec.unwrap_or(0.0);
+    let windows = sample_windows(start, plan.duration_sec, sample_seconds(plan.width, plan.height));
+    let target = QualityTarget::for_plan(preset_kind, quality, plan.speed);
+    let cache_file = cache_dir.and_then(|dir| {
+        search_cache_key(plan, &windows, target).map(|key| dir.join(format!("{key}.json")))
+    });
+    if let Some(cached) = cache_file.as_deref().and_then(read_cached) {
+        note(format!("Calidad ya medida para este video: CRF {}.", cached.crf));
+        return Ok(cached);
+    }
+    let result = run_quality_search(plan, preset_kind, quality, work_dir, run, note)?;
+    if let Some(path) = cache_file {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&result) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+    Ok(result)
+}
+
 pub fn run_quality_search(
     plan: &EncodePlan,
     preset_kind: PresetKind,
@@ -552,17 +726,24 @@ pub fn run_quality_search(
     let start = plan.trim_start_sec.unwrap_or(0.0);
     let windows = sample_windows(start, plan.duration_sec, sample_seconds(plan.width, plan.height));
     let duration: f64 = windows.iter().map(|(_, d)| d).sum();
+    let scale = CrfScale::for_plan(plan);
     let spec = SearchSpec {
         target: QualityTarget::for_plan(preset_kind, quality, plan.speed),
-        scale: CrfScale::for_codec(&plan.codec),
-        start_crf: plan.crf,
+        scale,
+        // Con hardware se empieza en el mínimo: si ni así cumple, se sabe en
+        // una prueba y se pasa a la CPU sin gastar más.
+        start_crf: if plan.encoder_kind == EncoderKind::Software {
+            plan.crf
+        } else {
+            scale.min
+        },
         duration,
         width: plan.width,
         height: plan.height,
         ext: if plan.container == "mp4" { "mp4" } else { "mkv" },
     };
     let source = work_dir.join("muestras.nut");
-    let reference = work_dir.join("referencia.nut");
+    let reference = reference_path(plan, duration, work_dir);
 
     let result = (|| -> Result<QualitySearchResult> {
         note(format!(
@@ -632,6 +813,44 @@ mod tests {
         let target = QualityTarget { mean: 150.0, p5: 150.0 };
         let (crf, _) = simulate(16, target);
         assert!(crf <= 12, "crf {crf}");
+    }
+
+    #[test]
+    fn con_techo_de_bitrate_deja_de_bajar() {
+        // Medido con Instagram (24 Mbps) en mar 4K: la calidad no se mueve.
+        let flat = |crf: u8, mean: f64| Trial {
+            crf,
+            score: TrialScore {
+                mean,
+                p5: mean - 3.3,
+                kbps: 26_600.0,
+            },
+        };
+        let target = QualityTarget { mean: 97.0, p5: 93.0 };
+        let scale = CrfScale::for_codec("h264");
+        let trials = vec![flat(16, 94.42), flat(14, 94.32)];
+        assert_eq!(next_crf(&trials, target, scale), None);
+        // Empatan: se queda el CRF más alto (menos bits, misma calidad).
+        assert_eq!(choose_crf(&trials, target, 16).0, 16);
+    }
+
+    #[test]
+    fn inalcanzable_salta_al_minimo() {
+        // GPU en el techo: 89 con objetivo 97 y solo 2 pasos hasta el mínimo.
+        let target = QualityTarget { mean: 97.0, p5: 93.0 };
+        let scale = CrfScale {
+            slope: 0.66,
+            ..CrfScale::for_codec("h264")
+        };
+        let first = Trial {
+            crf: 12,
+            score: TrialScore {
+                mean: 89.0,
+                p5: 81.0,
+                kbps: 25_000.0,
+            },
+        };
+        assert_eq!(next_crf(&[first], target, scale), Some(scale.min));
     }
 
     #[test]

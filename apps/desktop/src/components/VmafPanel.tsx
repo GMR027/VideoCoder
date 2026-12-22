@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  CropFocus,
   EncodeProgress,
   FillMode,
   Orientation,
@@ -23,6 +24,7 @@ export type VmafRequest = {
   fill: FillMode;
   orientation?: Orientation;
   trim?: TrimRange | null;
+  cropFocus?: CropFocus | null;
 };
 
 type Props = {
@@ -72,7 +74,13 @@ export function VmafPanel({
     setResult(null);
     setError(null);
     setProgress(null);
-  }, [request.input, request.output, request.presetId]);
+  }, [
+    request.input,
+    request.output,
+    request.presetId,
+    request.cropFocus?.x,
+    request.cropFocus?.y,
+  ]);
 
   useEffect(
     () => () => {
@@ -108,6 +116,7 @@ export function VmafPanel({
         fill: request.fill,
         orientation: request.orientation ?? null,
         trim: request.trim ?? null,
+        cropFocus: request.cropFocus ?? null,
       });
       if (!cancelledRef.current) {
         setResult(next);

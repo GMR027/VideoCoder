@@ -97,6 +97,7 @@ pub fn build_noise_probe_args(input: &str, start_sec: f64, side: u32) -> Vec<Str
         "error".into(),
         "-ss".into(),
         format!("{start_sec:.3}"),
+        "-noaccurate_seek".into(),
         "-i".into(),
         input.to_string(),
         "-an".into(),
@@ -277,19 +278,11 @@ pub fn analyze_source(
             profile.noise_sigma = estimate_noise_sigma(&output.stdout, side as usize);
         }
     }
-    if options.auto_color {
-        let args = crate::color::build_signalstats_args(input, start_sec, duration_sec);
-        if let Ok(output) = std::process::Command::new(ffmpeg).args(&args).output() {
-            let raw = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stats = crate::color::parse_signalstats(&raw);
-            if stats.frames > 0 {
-                profile.stats = Some(stats);
-            }
-        }
+    if options.auto_color
+        && let Some(stats) =
+            crate::color::sample_signal_stats(ffmpeg, input, start_sec, duration_sec)
+    {
+        profile.stats = Some(stats);
     }
     profile
 }

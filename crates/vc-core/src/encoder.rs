@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::planner::EncodePlan;
+use crate::planner::{EncodePlan, VaapiPipeline};
 
 fn prepend_pre_filter_to_graph(graph: &str, pre_filter: &str, after_tonemap: bool) -> String {
     let pre_filter = pre_filter.trim();
@@ -26,6 +26,64 @@ fn prepend_pre_filter_to_graph(graph: &str, pre_filter: &str, after_tonemap: boo
     }
 }
 
+fn vaapi_pipeline_usable(plan: &EncodePlan) -> Option<&VaapiPipeline> {
+    let pipeline = plan.vaapi.as_ref()?;
+    let pre_filter = plan
+        .pre_filter
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let source_filter = plan
+        .source_filter
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    (plan.encoder.ends_with("_vaapi")
+        && !plan.blur
+        && plan.filter_complex.is_none()
+        && plan.watermark.is_none()
+        && !pre_filter
+        && !source_filter
+        && !plan.tonemap
+        && !plan.hdr
+        && !plan.pix_fmt.contains("10"))
+    .then_some(pipeline)
+}
+
+fn push_vaapi_cpu_filters(parts: &mut Vec<String>, filters: &[String]) {
+    if filters.is_empty() {
+        return;
+    }
+    parts.push("hwdownload".into());
+    parts.push("format=nv12".into());
+    parts.extend(filters.iter().cloned());
+    parts.push("format=nv12".into());
+    parts.push("hwupload".into());
+}
+
+fn build_vaapi_filters(pipeline: &VaapiPipeline) -> String {
+    let mut parts = Vec::new();
+    push_vaapi_cpu_filters(&mut parts, &pipeline.before_scale);
+    let mut scale = format!(
+        "scale_vaapi=w={}:h={}:format=nv12",
+        pipeline.width, pipeline.height
+    );
+    if pipeline.convert_range {
+        scale.push_str(":out_range=tv");
+    }
+    parts.push(scale);
+    if pipeline.after_scale.is_empty() {
+        // `scale_vaapi` conectado directo al encoder se queda sin superficies al
+        // vaciarse (FFmpeg 6.1 + radeonsi): "Cannot allocate memory" y se
+        // pierden los últimos ~12 fotogramas. Bajar y volver a subir lo evita y
+        // a 1080p casi no cuesta.
+        parts.extend(["hwdownload", "format=nv12", "hwupload"].map(String::from));
+    } else {
+        push_vaapi_cpu_filters(&mut parts, &pipeline.after_scale);
+    }
+    parts.join(",")
+}
+
 pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -42,21 +100,49 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     } else {
         None
     };
+    let vaapi_pipeline = if is_vaapi {
+        vaapi_pipeline_usable(plan)
+    } else {
+        None
+    };
     if let Some(device) = &vaapi_device {
-        // Sin `-hwaccel_output_format` FFmpeg descarga los fotogramas y, si la GPU
-        // no admite el códec de la fuente, decodifica por CPU.
-        args.extend([
-            "-hwaccel".into(),
-            "vaapi".into(),
-            "-hwaccel_device".into(),
-            device.clone(),
-        ]);
+        if vaapi_pipeline.is_some() {
+            // Decodifica en GPU y deja los fotogramas como superficies VA-API.
+            args.extend([
+                "-vaapi_device".into(),
+                device.clone(),
+                "-hwaccel".into(),
+                "vaapi".into(),
+                "-hwaccel_output_format".into(),
+                "vaapi".into(),
+                "-hwaccel_device".into(),
+                device.clone(),
+            ]);
+        } else {
+            // Sin `-hwaccel_output_format` FFmpeg descarga los fotogramas y, si la GPU
+            // no admite el códec de la fuente, decodifica por CPU.
+            args.extend([
+                "-hwaccel".into(),
+                "vaapi".into(),
+                "-hwaccel_device".into(),
+                device.clone(),
+            ]);
+        }
     }
 
     if let Some(start_sec) = plan.trim_start_sec
         && start_sec > 0.0
     {
         args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+    }
+
+    // Con el pipeline VAAPI nuevo el recorte va como opción de entrada: con
+    // `-t` de salida, FFmpeg 6.1 falla al vaciar `scale_vaapi` con out_range
+    // ("Cannot allocate memory") y el trabajo caería al respaldo software.
+    if vaapi_pipeline.is_some()
+        && let Some(trim_sec) = plan.trim_sec
+    {
+        args.extend(["-t".into(), format!("{trim_sec:.3}")]);
     }
 
     args.extend(["-i".into(), plan.input.clone()]);
@@ -74,11 +160,18 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
 
     let audio_input_index = plan.audio_input.as_ref().map(|path| {
         let index = if plan.watermark.is_some() { 2 } else { 1 };
+        if vaapi_pipeline.is_some()
+            && let Some(trim_sec) = plan.trim_sec
+        {
+            args.extend(["-t".into(), format!("{trim_sec:.3}")]);
+        }
         args.extend(["-i".into(), path.clone()]);
         index
     });
 
-    if let Some(trim_sec) = plan.trim_sec {
+    if vaapi_pipeline.is_none()
+        && let Some(trim_sec) = plan.trim_sec
+    {
         args.extend(["-t".into(), format!("{trim_sec:.3}")]);
     }
 
@@ -108,8 +201,10 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
     let mut filters = filter_parts.join(",");
     let watermark_present = plan.watermark.is_some();
 
-    if let Some(device) = vaapi_device {
-        args.extend(["-vaapi_device".into(), device]);
+    if let Some(pipeline) = vaapi_pipeline {
+        filters = build_vaapi_filters(pipeline);
+    } else if let Some(device) = &vaapi_device {
+        args.extend(["-vaapi_device".into(), device.clone()]);
         if plan.filter_complex.is_none() && !watermark_present {
             let hw_format = if plan.pix_fmt.contains("10") {
                 "p010"
@@ -262,6 +357,21 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
             ]);
             push_rate(&mut args, plan.maxrate_kbps, plan.bufsize_kbps);
         }
+        // Referencia sin comprimir para la búsqueda por VMAF: cada prueba y
+        // cada medición la leen sin decodificar (FFV1 4K costaba ~4 s de
+        // 10 hilos por lectura).
+        "y4m" => {
+            args.extend([
+                "-c:v".into(),
+                "rawvideo".into(),
+                "-f".into(),
+                "yuv4mpegpipe".into(),
+                "-strict".into(),
+                "-1".into(),
+                "-pix_fmt".into(),
+                plan.pix_fmt.clone(),
+            ]);
+        }
         // Referencia sin pérdidas para medir calidad (búsqueda por VMAF).
         "ffv1" => {
             args.extend([
@@ -358,10 +468,21 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
             if plan.hdr {
                 args.extend(["-sei".into(), "hdr".into()]);
             }
+            let qp = (plan.crf as i16 + 3).clamp(0, 51);
             if let Some(maxrate) = plan.maxrate_kbps {
+                // Con CRF medido por VMAF, calidad constante con techo (QVBR);
+                // sin medir, se mantiene el VBR al techo de siempre.
+                if plan.quality_rate {
+                    args.extend([
+                        "-rc_mode".into(),
+                        "QVBR".into(),
+                        "-global_quality".into(),
+                        qp.to_string(),
+                    ]);
+                } else {
+                    args.extend(["-rc_mode".into(), "VBR".into()]);
+                }
                 args.extend([
-                    "-rc_mode".into(),
-                    "VBR".into(),
                     "-b:v".into(),
                     format!("{maxrate}k"),
                     "-maxrate".into(),
@@ -371,7 +492,6 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
                     args.extend(["-bufsize".into(), format!("{bufsize}k")]);
                 }
             } else {
-                let qp = (plan.crf as i16 + 3).clamp(0, 51);
                 args.extend(["-qp".into(), qp.to_string()]);
             }
         }
@@ -421,7 +541,7 @@ pub fn build_ffmpeg_args(plan: &EncodePlan) -> Result<Vec<String>> {
         args.extend(["-bsf:v".into(), filter]);
     }
 
-    if plan.codec == "hevc" && plan.encoder != "ffv1" {
+    if plan.codec == "hevc" && plan.encoder != "ffv1" && plan.encoder != "y4m" {
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
 
@@ -552,7 +672,7 @@ fn push_rate(args: &mut Vec<String>, maxrate: Option<u32>, bufsize: Option<u32>)
 mod tests {
     use super::*;
     use crate::hardware::EncoderKind;
-    use crate::planner::{AudioPlan, EncodePlan};
+    use crate::planner::{AudioPlan, EncodePlan, VaapiPipeline};
     use crate::watermark::{WatermarkOverlay, WatermarkPosition};
 
     fn plan() -> EncodePlan {
@@ -585,6 +705,7 @@ mod tests {
             pix_fmt: "yuv420p".into(),
             filters: vec![],
             filter_complex: None,
+            vaapi: None,
             source_filter: None,
             source_full_range: false,
             pre_filter: None,
@@ -612,7 +733,157 @@ mod tests {
             warnings: vec![],
             watermark: None,
             quality_search: None,
+            quality_rate: false,
         }
+    }
+
+    fn vaapi_test_plan(pipeline: VaapiPipeline) -> EncodePlan {
+        let mut plan = plan();
+        plan.encoder = "h264_vaapi".into();
+        plan.encoder_kind = EncoderKind::Vaapi;
+        plan.vaapi = Some(pipeline);
+        plan
+    }
+
+    #[test]
+    fn vaapi_pipeline_simple_decodifica_y_escala_en_gpu() {
+        if crate::hardware::vaapi_device().is_none() {
+            return;
+        }
+        let plan = vaapi_test_plan(VaapiPipeline {
+            width: 1920,
+            height: 1080,
+            convert_range: false,
+            before_scale: vec![],
+            after_scale: vec![],
+        });
+        let args = build_ffmpeg_args(&plan).unwrap();
+        let input = args.iter().position(|arg| arg == "-i").unwrap();
+        for flag in [
+            "-vaapi_device",
+            "-hwaccel",
+            "-hwaccel_output_format",
+            "-hwaccel_device",
+        ] {
+            let position = args
+                .iter()
+                .position(|arg| arg == flag)
+                .unwrap_or_else(|| panic!("falta {flag}"));
+            assert!(position < input, "{flag} debe ir antes de -i");
+        }
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-hwaccel_output_format", "vaapi"])
+        );
+        let vf = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert_eq!(
+            vf,
+            "scale_vaapi=w=1920:h=1080:format=nv12,hwdownload,format=nv12,hwupload"
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "h264_vaapi"]));
+    }
+
+    #[test]
+    fn vaapi_pipeline_con_filtros_cpu_hace_roundtrip() {
+        if crate::hardware::vaapi_device().is_none() {
+            return;
+        }
+        let plan = vaapi_test_plan(VaapiPipeline {
+            width: 1920,
+            height: 1080,
+            convert_range: true,
+            before_scale: vec!["hqdn3d=1.5:1.2:2.5:2".into()],
+            after_scale: vec![
+                "eq=contrast=1.000:brightness=0.033:saturation=1.130".into(),
+                "cas=strength=0.30".into(),
+                "deband=1thr=0.012:2thr=0.012:3thr=0.012:range=12:blur=1".into(),
+            ],
+        });
+        let args = build_ffmpeg_args(&plan).unwrap();
+        let vf = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert_eq!(
+            vf,
+            "hwdownload,format=nv12,hqdn3d=1.5:1.2:2.5:2,format=nv12,hwupload,\
+scale_vaapi=w=1920:h=1080:format=nv12:out_range=tv,\
+hwdownload,format=nv12,eq=contrast=1.000:brightness=0.033:saturation=1.130,\
+cas=strength=0.30,deband=1thr=0.012:2thr=0.012:3thr=0.012:range=12:blur=1,\
+format=nv12,hwupload"
+        );
+    }
+
+    #[test]
+    fn vaapi_pipeline_limita_la_entrada_si_hay_recorte() {
+        if crate::hardware::vaapi_device().is_none() {
+            return;
+        }
+        let mut plan = vaapi_test_plan(VaapiPipeline {
+            width: 1920,
+            height: 1080,
+            convert_range: true,
+            before_scale: vec![],
+            after_scale: vec![],
+        });
+        plan.trim_start_sec = Some(1.5);
+        plan.trim_sec = Some(4.0);
+        let args = build_ffmpeg_args(&plan).unwrap();
+        let input = args.iter().position(|arg| arg == "-i").unwrap();
+        let ss = args.iter().position(|arg| arg == "-ss").unwrap();
+        let t = args.iter().position(|arg| arg == "-t").unwrap();
+        assert!(ss < t && t < input, "esperaba -ss y -t antes de -i");
+        assert_eq!(args[t + 1], "4.000");
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "-t").count(),
+            1,
+            "el -t de salida no debe duplicarse"
+        );
+    }
+
+    #[test]
+    fn vaapi_con_watermark_vuelve_a_la_ruta_anterior() {
+        if crate::hardware::vaapi_device().is_none() {
+            return;
+        }
+        let mut plan = vaapi_test_plan(VaapiPipeline {
+            width: 1920,
+            height: 1080,
+            convert_range: false,
+            before_scale: vec![],
+            after_scale: vec![],
+        });
+        plan.watermark = Some(WatermarkOverlay {
+            path: "/tmp/logo.png".into(),
+            width: 100,
+            margin: 10,
+            opacity: 0.8,
+            position: WatermarkPosition::TopRight,
+        });
+        let args = build_ffmpeg_args(&plan).unwrap();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "-hwaccel_output_format")
+        );
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("overlay="));
+        assert!(!graph.contains("scale_vaapi"));
+        assert!(
+            !args.iter().any(|arg| arg == "-vf")
+                || !args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-vf" && pair[1].contains("scale_vaapi"))
+        );
     }
 
     #[test]

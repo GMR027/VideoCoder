@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -45,6 +46,10 @@ import {
   type ClipEdge,
 } from "./timelineEdit";
 import { formatTimecode } from "../lib/format";
+import {
+  packGraphicLanes,
+  type GraphicLaneLayout,
+} from "./graphicLanes";
 import {
   IconEye,
   IconEyeOff,
@@ -194,6 +199,7 @@ function isLightColor(hex: string): boolean {
 }
 
 const TRACK_HEIGHT = 48;
+const GRAPHIC_LANE_HEIGHT = 40;
 // Más alta: los controles del clip van entre los tiradores de imagen y audio.
 const VIDEO_TRACK_HEIGHT = 62;
 
@@ -252,8 +258,11 @@ export function EditorTimeline({
       : undefined;
   const projectRef = useRef(project);
   const currentTimeRef = useRef(currentTime);
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
   const sectionRef = useRef<HTMLElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const timelineBodyRef = useRef<HTMLDivElement>(null);
+  const headersRef = useRef<HTMLDivElement>(null);
   const rulerRef = useRef<HTMLDivElement>(null);
   const zoomAnchorRef = useRef<{ time: number; offset: number } | null>(
     null,
@@ -269,12 +278,50 @@ export function EditorTimeline({
   const dragRef = useRef<DragState | null>(null);
   const audioDragRef = useRef<AudioDragState | null>(null);
   const fadeDragRef = useRef<FadeDragState | null>(null);
+  const frozenGraphicLanesRef = useRef<{
+    id: string;
+    layout: GraphicLaneLayout;
+  } | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [trimmingId, setTrimmingId] = useState<string | null>(null);
   const [fadingId, setFadingId] = useState<string | null>(null);
   const [draggingAudioId, setDraggingAudioId] = useState<string | null>(
     null,
   );
+
+  const baseGraphicLanes = useMemo(
+    () => packGraphicLanes(project.graphics ?? []),
+    [project.graphics],
+  );
+  const frozenGraphicLanes = frozenGraphicLanesRef.current;
+  const activeGraphicLanes =
+    frozenGraphicLanes &&
+    (frozenGraphicLanes.id === draggingId ||
+      frozenGraphicLanes.id === trimmingId)
+      ? frozenGraphicLanes.layout
+      : baseGraphicLanes;
+  const graphicLaneCount = activeGraphicLanes.laneCount;
+  const graphicStacked = graphicLaneCount > 1;
+  const graphicRowHeight = graphicStacked
+    ? graphicLaneCount * GRAPHIC_LANE_HEIGHT
+    : TRACK_HEIGHT;
+
+  const selectedTitle = selectedTitleId
+    ? project.titles.find((title) => title.id === selectedTitleId) ?? null
+    : null;
+  const selectedGraphic = selectedGraphicId
+    ? (project.graphics ?? []).find(
+        (graphic) => graphic.id === selectedGraphicId,
+      ) ?? null
+    : null;
+  const selectedOverlay = selectedGraphic
+    ? { kind: "graphic" as const, name: graphicDisplayName(selectedGraphic) }
+    : selectedTitle
+      ? {
+          kind: "title" as const,
+          name: selectedTitle.text || "Título",
+        }
+      : null;
 
   useEffect(() => {
     projectRef.current = project;
@@ -311,12 +358,17 @@ export function EditorTimeline({
       if (Math.abs(next - pxPerSec) < 0.001) {
         return;
       }
-      const scroll = scrollRef.current;
+      const scroll = timelineBodyRef.current;
       if (scroll) {
         const bounds = scroll.getBoundingClientRect();
+        const headerWidth = headersRef.current?.offsetWidth ?? 0;
+        const visibleWidth = Math.max(0, bounds.width - headerWidth);
         const offset = Math.max(
           0,
-          Math.min(bounds.width, event.clientX - bounds.left),
+          Math.min(
+            visibleWidth,
+            event.clientX - bounds.left - headerWidth,
+          ),
         );
         zoomAnchorRef.current = {
           time: (scroll.scrollLeft + offset) / pxPerSec,
@@ -333,7 +385,7 @@ export function EditorTimeline({
 
   useLayoutEffect(() => {
     const anchor = zoomAnchorRef.current;
-    const scroll = scrollRef.current;
+    const scroll = timelineBodyRef.current;
     if (!anchor || !scroll) {
       return;
     }
@@ -375,16 +427,18 @@ export function EditorTimeline({
       if (head) {
         head.style.left = `${x}px`;
       }
-      const element = scrollRef.current;
+      const element = timelineBodyRef.current;
       if (!element) {
         return;
       }
+      const headerWidth = headersRef.current?.offsetWidth ?? 0;
+      const visibleWidth = Math.max(120, element.clientWidth - headerWidth);
       const margin = 40;
       if (
         x < element.scrollLeft + margin ||
-        x > element.scrollLeft + element.clientWidth - margin
+        x > element.scrollLeft + visibleWidth - margin
       ) {
-        element.scrollLeft = Math.max(0, x - element.clientWidth * 0.3);
+        element.scrollLeft = Math.max(0, x - visibleWidth * 0.3);
       }
     };
     if (playheadClock.playing()) {
@@ -396,6 +450,63 @@ export function EditorTimeline({
       }
     });
   }, [playing, pxPerSec]);
+
+  // Al seleccionar un título o gráfico, asegurar que su clip quede visible
+  // aunque la selección venga de la vista previa o del inspector.
+  useEffect(() => {
+    const body = timelineBodyRef.current;
+    if (!body) {
+      return;
+    }
+    const item = selectedGraphicId
+      ? (projectRef.current.graphics ?? []).find(
+          (graphic) => graphic.id === selectedGraphicId,
+        )
+      : selectedTitleId
+        ? projectRef.current.titles.find(
+            (title) => title.id === selectedTitleId,
+          )
+        : null;
+    if (!item) {
+      return;
+    }
+    const px = pxPerSecRef.current;
+    const headerWidth = headersRef.current?.offsetWidth ?? 0;
+    const visibleWidth = Math.max(80, body.clientWidth - headerWidth);
+    const margin = 36;
+    const startX = item.startSec * px;
+    const endX = item.endSec * px;
+    const fullyVisible =
+      startX >= body.scrollLeft + margin &&
+      endX <= body.scrollLeft + visibleWidth - margin;
+    if (!fullyVisible) {
+      const tooWide = endX - startX > visibleWidth - margin * 2;
+      const target = tooWide
+        ? startX - margin
+        : (startX + endX) / 2 - visibleWidth / 2;
+      const maxScroll = Math.max(
+        0,
+        body.scrollWidth - body.clientWidth,
+      );
+      body.scrollLeft = Math.min(maxScroll, Math.max(0, target));
+    }
+
+    const clip = Array.from(
+      sectionRef.current?.querySelectorAll<HTMLElement>(
+        "[data-timeline-item-id]",
+      ) ?? [],
+    ).find((element) => element.dataset.timelineItemId === item.id);
+    if (!clip) {
+      return;
+    }
+    const bodyRect = body.getBoundingClientRect();
+    const clipRect = clip.getBoundingClientRect();
+    if (clipRect.top < bodyRect.top + 6) {
+      body.scrollTop -= bodyRect.top + 6 - clipRect.top;
+    } else if (clipRect.bottom > bodyRect.bottom - 8) {
+      body.scrollTop += clipRect.bottom - (bodyRect.bottom - 8);
+    }
+  }, [selectedGraphicId, selectedTitleId]);
 
   const totalSec = timelineWidthSec(project);
   const contentWidth = Math.max(240, totalSec * pxPerSec);
@@ -593,6 +704,7 @@ export function EditorTimeline({
     id: string,
     setActive: (id: string | null) => void,
     onDelta: (deltaSec: number, event: PointerEvent) => void,
+    onEnd?: () => void,
   ) => {
     event.preventDefault();
     event.stopPropagation();
@@ -614,6 +726,7 @@ export function EditorTimeline({
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
       setActive(null);
+      onEnd?.();
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -716,6 +829,12 @@ export function EditorTimeline({
     const { startSec, endSec, fadeInSec, fadeOutSec } = item;
     const length = endSec - startSec;
     const candidates = snapCandidates(projectRef.current, item.id);
+    if (kind === "graphic") {
+      frozenGraphicLanesRef.current = {
+        id: item.id,
+        layout: baseGraphicLanes,
+      };
+    }
     beginTimeDrag(
       event,
       item.id,
@@ -749,6 +868,11 @@ export function EditorTimeline({
           ...clampFadePair(fadeInSec, fadeOutSec, nextEnd - nextStart),
         });
       },
+      kind === "graphic"
+        ? () => {
+            frozenGraphicLanesRef.current = null;
+          }
+        : undefined,
     );
   };
 
@@ -872,7 +996,7 @@ export function EditorTimeline({
     if (event.button !== 1) {
       return;
     }
-    const element = scrollRef.current;
+    const element = timelineBodyRef.current;
     if (!element) {
       return;
     }
@@ -925,17 +1049,35 @@ export function EditorTimeline({
     const fades = clampFadePair(item.fadeInSec, item.fadeOutSec, length);
     const selected =
       item.id === (kind === "title" ? selectedTitleId : selectedGraphicId);
+    const isGraphic = kind === "graphic";
+    const lane = isGraphic
+      ? activeGraphicLanes.laneById.get(item.id) ?? 0
+      : 0;
+    const stacked = isGraphic && graphicStacked;
+    const style: CSSProperties = {
+      left: item.startSec * pxPerSec,
+      width,
+      ...(stacked
+        ? {
+            top: lane * GRAPHIC_LANE_HEIGHT + 5,
+            height: GRAPHIC_LANE_HEIGHT - 10,
+            bottom: "auto",
+          }
+        : {}),
+    };
     return (
       <div
         className={`timeline-title-clip ${
-          kind === "graphic" ? "timeline-graphic-clip" : ""
-        } ${selected ? "is-selected" : ""} ${
-          draggingId === item.id ? "is-dragging" : ""
-        } ${trimmingId === item.id ? "is-trimming" : ""} ${
-          fadingId === item.id ? "is-fading" : ""
-        }`}
+          isGraphic ? "timeline-graphic-clip" : ""
+        } ${stacked ? "is-stacked" : ""} ${
+          selected ? "is-selected" : ""
+        } ${draggingId === item.id ? "is-dragging" : ""} ${
+          trimmingId === item.id ? "is-trimming" : ""
+        } ${fadingId === item.id ? "is-fading" : ""}`}
         key={item.id}
-        style={{ left: item.startSec * pxPerSec, width }}
+        data-timeline-item-id={item.id}
+        data-lane={isGraphic ? lane : undefined}
+        style={style}
         role="button"
         tabIndex={0}
         aria-label={`${kind === "title" ? "Título" : "Gráfico"} ${name}`}
@@ -1024,6 +1166,21 @@ export function EditorTimeline({
           <span className="timeline-duration">
             {formatTimecode(duration, 1)}
           </span>
+          {selectedOverlay && (
+            <span
+              className={`timeline-selection-chip is-${selectedOverlay.kind}`}
+              title={`${
+                selectedOverlay.kind === "graphic" ? "Gráfico" : "Título"
+              } seleccionado: ${selectedOverlay.name}`}
+            >
+              <span className="timeline-selection-kind">
+                {selectedOverlay.kind === "graphic" ? "G" : "T"}
+              </span>
+              <span className="timeline-selection-name">
+                {selectedOverlay.name}
+              </span>
+            </span>
+          )}
           {inPoint != null || outPoint != null ? (
             <span className="timeline-range-info">
               Rango {formatTimecode(inPoint ?? 0, 1)} –{" "}
@@ -1111,8 +1268,8 @@ export function EditorTimeline({
         </div>
       </div>
 
-      <div className="editor-timeline-body">
-        <div className="timeline-headers">
+      <div className="editor-timeline-body" ref={timelineBodyRef}>
+        <div className="timeline-headers" ref={headersRef}>
           <div style={{ height: RULER_HEIGHT }} className="timeline-ruler-corner">
             <span>Pistas</span>
           </div>
@@ -1224,18 +1381,24 @@ export function EditorTimeline({
           </div>
 
           <div
-            className="timeline-track-header"
-            style={{ height: TRACK_HEIGHT }}
-            title="Pista de gráficos: stickers, formas y plantillas"
+            className="timeline-track-header graphic-header"
+            style={{ height: graphicRowHeight }}
+            title={
+              graphicStacked
+                ? `Pista de gráficos G1 · ${graphicLaneCount} carriles por solapamiento`
+                : "Pista de gráficos: stickers, formas y plantillas"
+            }
           >
             <span className="track-kind title">G</span>
             <span className="track-name">G1</span>
+            {graphicStacked && (
+              <span className="track-lane-count">×{graphicLaneCount}</span>
+            )}
           </div>
         </div>
 
         <div
           className={`timeline-scroll ${panning ? "is-panning" : ""}`}
-          ref={scrollRef}
           onPointerDownCapture={beginPan}
           onMouseDownCapture={(event) => {
             if (event.button === 1) {
@@ -1880,7 +2043,9 @@ export function EditorTimeline({
               })}
 
               <div
-                className="timeline-track-row title-row"
+                className={`timeline-track-row title-row ${
+                  selectedTitle ? "has-selection" : ""
+                }`}
                 style={{ height: TRACK_HEIGHT }}
                 aria-label="Pista de títulos T1"
                 onPointerDown={(event) => {
@@ -1900,8 +2065,10 @@ export function EditorTimeline({
               </div>
 
               <div
-                className="timeline-track-row graphic-row"
-                style={{ height: TRACK_HEIGHT }}
+                className={`timeline-track-row graphic-row ${
+                  graphicStacked ? "is-stacked" : ""
+                } ${selectedGraphic ? "has-selection" : ""}`}
+                style={{ height: graphicRowHeight }}
                 aria-label="Pista de gráficos G1"
                 onPointerDown={(event) => {
                   if (event.target === event.currentTarget) {

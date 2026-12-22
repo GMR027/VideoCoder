@@ -17,12 +17,43 @@ export interface StudioAsset {
   channels: number;
 }
 
+export type StudioTrackRole = "neutral" | "voz" | "musica" | "efectos";
+
+export interface StudioDucking {
+  enabled: boolean;
+  reductionDb: number;
+  attackMs: number;
+  releaseMs: number;
+  sensitivity: number;
+}
+
 export interface StudioTrack {
   id: string;
   name: string;
   volume: number;
   muted: boolean;
   solo: boolean;
+  role: StudioTrackRole;
+  ducking: StudioDucking;
+}
+
+export interface AudioSilenceRange {
+  startSec: number;
+  endSec: number;
+}
+
+export interface StudioAudioInput {
+  id: string;
+  label: string;
+  isDefault: boolean;
+}
+
+export interface StudioRecordingStart {
+  id: string;
+  path: string;
+  startedAtMs: number;
+  sampleRate: number;
+  channels: number;
 }
 
 export interface StudioClip {
@@ -47,7 +78,7 @@ export interface StudioMaster {
 }
 
 export interface StudioProject {
-  version: 1;
+  version: 2;
   name: string;
   sampleRate: number;
   tracks: StudioTrack[];

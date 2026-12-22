@@ -36,6 +36,9 @@ import { StudioTimeline } from "./StudioTimeline";
 import { StudioInspector } from "./StudioInspector";
 import { StudioExportDialog } from "./StudioExportDialog";
 import { StudioSendDialog } from "./StudioSendDialog";
+import { StudioLevelDialog } from "./StudioLevelDialog";
+import { StudioSilenceDialog } from "./StudioSilenceDialog";
+import { StudioRecordDialog } from "./StudioRecordDialog";
 import { useStudioHistory } from "./useStudioHistory";
 import {
   appendStartForTrack,
@@ -231,6 +234,15 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
     const [measuring, setMeasuring] = useState(false);
     const [nameDraft, setNameDraft] = useState("Proyecto de audio");
     const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
+    const [levelDialog, setLevelDialog] = useState<{
+      clipId: string | null;
+    } | null>(null);
+    const [silenceDialog, setSilenceDialog] = useState<{
+      clipId: string | null;
+      trackId: string;
+      initialScope: "clip" | "track";
+    } | null>(null);
+    const [recordOpen, setRecordOpen] = useState(false);
 
     const loadedRef = useRef(false);
     const selectedClipRef = useRef<string | null>(null);
@@ -1282,6 +1294,116 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
       [onToast],
     );
 
+    const applyLevelUpdates = useCallback(
+      (updates: { clipId: string; volume: number }[]) => {
+        if (updates.length === 0) {
+          return;
+        }
+        const gains = new Map(
+          updates.map((entry) => [entry.clipId, entry.volume]),
+        );
+        update((state) => ({
+          ...state,
+          clips: state.clips.map((clip) => {
+            const volume = gains.get(clip.id);
+            if (volume === undefined) {
+              return clip;
+            }
+            return normalizeStudioClip(
+              { ...clip, volume },
+              findStudioAsset(state, clip.assetId),
+            );
+          }),
+        }));
+        onToast(
+          `Niveles aplicados a ${updates.length} ${
+            updates.length === 1 ? "clip" : "clips"
+          }.`,
+        );
+      },
+      [onToast, update],
+    );
+
+    const applySilenceResult = useCallback(
+      (
+        nextProject: StudioProject,
+        summary: { removedSec: number; cutCount: number },
+      ) => {
+        pausePlayback();
+        update(() => nextProject);
+        onToast(
+          `Se quitaron ${summary.cutCount} ${
+            summary.cutCount === 1 ? "silencio" : "silencios"
+          } (${summary.removedSec.toFixed(1)} s).`,
+        );
+      },
+      [onToast, pausePlayback, update],
+    );
+
+    const openLevelDialog = useCallback(
+      (clipId?: string | null) => {
+        pausePlayback();
+        stopAudition();
+        setLevelDialog({ clipId: clipId ?? null });
+      },
+      [pausePlayback, stopAudition],
+    );
+
+    const openSilences = useCallback(
+      (
+        clipId: string | null,
+        trackId: string,
+        initialScope: "clip" | "track",
+      ) => {
+        pausePlayback();
+        stopAudition();
+        setSilenceDialog({ clipId, trackId, initialScope });
+      },
+      [pausePlayback, stopAudition],
+    );
+
+    const handleRecordingActive = useCallback(
+      (active: boolean) => {
+        onBusyChange(active);
+      },
+      [onBusyChange],
+    );
+
+    const handleRecorded = useCallback(
+      (info: AudioFileInfo) => {
+        const asset = studioAssetFromFile(info);
+        const current = projectRef.current;
+        let tracks = current.tracks;
+        let targetTrackId = activeTrackRef.current;
+        if (!tracks.some((track) => track.id === targetTrackId)) {
+          targetTrackId = tracks[0]?.id ?? "";
+        }
+        if (!targetTrackId) {
+          const created = defaultStudioTrack("Pista 1");
+          tracks = [created];
+          targetTrackId = created.id;
+        }
+        const base = { ...current, tracks };
+        const start = startForTrack(
+          base,
+          targetTrackId,
+          currentTimeRef.current,
+          asset.durationSec,
+        );
+        const clip = makeStudioClip(asset, targetTrackId, start);
+        update((state) => ({
+          ...state,
+          tracks,
+          assets: [...state.assets, asset],
+          clips: [...state.clips, clip],
+        }));
+        setSelectedClipId(clip.id);
+        setActiveTrackId(targetTrackId);
+        onToast("Grabación añadida a la pista activa.");
+      },
+      [onToast, projectRef, update],
+    );
+
     const measureLoudness = useCallback(async () => {
       if (measuringRef.current) {
         return;
@@ -1756,6 +1878,9 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
         if (exportState.status === "running") {
           return;
         }
+        if (recordOpen || levelDialog || silenceDialog) {
+          return;
+        }
         const modifier = event.ctrlKey || event.metaKey;
         if (modifier && event.key.toLowerCase() === "z") {
           event.preventDefault();
@@ -1802,9 +1927,12 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
       active,
       exportState.status,
       goToStart,
+      levelDialog,
       pausePlayback,
+      recordOpen,
       redo,
       removeSelectedClip,
+      silenceDialog,
       splitAtPlayhead,
       togglePlay,
       undo,
@@ -1833,6 +1961,7 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
     const inspectorPanel = (
       <StudioInspector
         project={project}
+        activeTrackId={activeTrackId}
         clip={selectedClip}
         asset={selectedAsset}
         track={selectedTrack}
@@ -1868,6 +1997,8 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
         onChangeProject={updateProject}
         onChangeMaster={updateMaster}
         onMeasureLoudness={() => void measureLoudness()}
+        onOpenLevelDialog={openLevelDialog}
+        onOpenSilences={openSilences}
       />
     );
 
@@ -1991,6 +2122,15 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
           onSeek={seekTo}
           onTogglePlay={togglePlay}
           onGoToStart={goToStart}
+          onOpenRecord={() => {
+            if (appBusy || exportRunning) {
+              onToast("Hay otra operación en curso. Espera a que termine.");
+              return;
+            }
+            pausePlayback();
+            stopAudition();
+            setRecordOpen(true);
+          }}
           onZoomChange={setPxPerSec}
           onMoveClipLive={(clipId, patch) => patchClipLive(clipId, patch)}
           onChangeTrack={updateTrack}
@@ -2049,6 +2189,34 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
                 setSendOpen(false);
               }
             }}
+          />
+        )}
+
+        {levelDialog && (
+          <StudioLevelDialog
+            project={project}
+            initialClipId={levelDialog.clipId}
+            onApply={applyLevelUpdates}
+            onClose={() => setLevelDialog(null)}
+          />
+        )}
+
+        {silenceDialog && (
+          <StudioSilenceDialog
+            project={project}
+            clipId={silenceDialog.clipId}
+            trackId={silenceDialog.trackId}
+            initialScope={silenceDialog.initialScope}
+            onApply={applySilenceResult}
+            onClose={() => setSilenceDialog(null)}
+          />
+        )}
+
+        {recordOpen && (
+          <StudioRecordDialog
+            onRecorded={handleRecorded}
+            onActiveChange={handleRecordingActive}
+            onClose={() => setRecordOpen(false)}
           />
         )}
 

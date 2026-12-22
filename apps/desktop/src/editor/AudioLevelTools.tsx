@@ -84,6 +84,8 @@ export function AudioLevelTools({
     fx.compressor,
     fx.eqPreset,
     fx.voiceLeveling,
+    fx.deesser,
+    fx.gateThresholdDb,
   ]);
 
   const playSnippet = async (applyFx: boolean) => {

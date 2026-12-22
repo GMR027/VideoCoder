@@ -59,6 +59,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Mejoras de imagen: limpieza de ruido según el ruido medido, nitidez adaptativa (CAS), deband y color suave
 - [x] IA local (ncnn-Vulkan, AMD/NVIDIA/Intel): superresolución Real-ESRGAN e interpolación RIFE a 60/120 fps, descarga bajo demanda verificada con SHA-256
 - [x] Editor: la exportación usa el mismo motor (preset por velocidad, mejoras de imagen, búsqueda VMAF sobre muestras de la composición e IA local sobre la composición montada)
+- [x] Estudio: grabación de voz en pista, quitar silencios, auto-ducking voz/música, igualar niveles entre clips, de-esser y puerta de ruido
 - [x] Lote: dos trabajos a la vez con reparto GPU/CPU; en modo Rápido, si la GPU está ocupada el siguiente video va por CPU
 - [x] Codificación por software con el FFmpeg más nuevo disponible (SVT-AV1 4.x en `~/.local/bin`: 2.2× más rápido que el del sistema)
 - [x] IA en NVIDIA con TensorRT/CUDA (ONNX Runtime en un entorno Python aislado, sin pasar fotogramas por disco)
@@ -526,14 +527,29 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   biblioteca. Se tratan como clips de imagen con su duración real y se repiten
   en bucle si se extienden; el MP4 exportado conserva la animación. En la
   vista previa se dibuja el fotograma animado del elemento.
-- **Stickers de Telegram**: en **Gráficos**, el botón **Telegram…** permite
-  pegar el enlace de un pack público (`t.me/addstickers/...` o
-  `t.me/addemoji/...` para emojis personalizados) y un token de bot de
-  @BotFather (se guarda solo en el `settings.json` del equipo). Muestra las
-  miniaturas del pack, deja elegir cuáles importar con barra de progreso y los
-  guarda en `Biblioteca/imagenes/Telegram/<pack>/` convertidos a **WebP
-  animado** con transparencia, disponibles como stickers en cualquier
-  proyecto. Los WebP estáticos se conservan tal cual; los `.tgs` (Lottie
+- **Stickers de Telegram**: en **Gráficos**, el botón **Telegram…** abre un
+  asistente guiado para conectar un bot de Telegram una sola vez:
+  1. Abre **@BotFather** desde la app (o copia el comando `/newbot`) y crea un
+     bot gratuito.
+  2. Pega el token que te dio BotFather; la app lo valida con `getMe` antes de
+     guardarlo y muestra el `@usuario` conectado.
+  3. Pega el enlace de un pack público (`t.me/addstickers/...` o
+     `t.me/addemoji/...` para emojis personalizados, o el nombre/`@pack`).
+
+  Las siguientes veces se entra directamente al paso del enlace. El token se
+  guarda solo en el `settings.json` del equipo (con permisos restringidos en
+  Linux) y nunca se vuelve a mostrar en la interfaz. La ventana muestra las
+  miniaturas del pack, marca como **Ya importado** los stickers que ya están en
+  la Biblioteca y no permite volver a importarlos; deja elegir el resto con
+  barra de progreso y los guarda en
+  `Biblioteca/imagenes/Telegram/<pack>/` convertidos a **WebP animado** con
+  transparencia, disponibles como stickers en cualquier proyecto. En
+  **Gráficos**, cada pack importado aparece como un grupo plegable, con buscador
+  de stickers y botones Expandir/Ocultar todo, para encontrar rápido un sticker
+  entre muchos. Cada grupo permite personalizar su nombre y portada, añadir más
+  stickers (imágenes, GIF/APNG/SVG o TGS/WebM convertidos a WebP) y también se
+  pueden crear grupos nuevos con nombre, imagen y contenido. Los WebP estáticos
+  se conservan tal cual; los `.tgs` (Lottie
   comprimido con gzip) se rasterizan con rlottie y los `.webm` VP9 con alfa se
   decodifican con `libvpx-vp9` antes de pasar por FFmpeg. **Sticker propio…**
   también acepta `.tgs` y `.webm` sueltos y hace la misma conversión.
@@ -581,6 +597,39 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   NVENC, QSV, AMF o software para H.264/H.265; libvpx para VP9) y convierte HDR
   a SDR BT.709. Los destinos sociales cambian resolución, FPS y bitrate, pero no
   publican en la red: descargan el archivo listo para subir.
+
+### Estudio de audio
+
+La pestaña **Estudio** es un estudio de audio multipista para voz, pódcast y
+música. Importa audios o videos (de los videos solo se usa el audio), los
+coloca en pistas con volumen, mute/solo, recortes, fundidos, velocidad y
+efectos, y exporta la mezcla a WAV, MP3, M4A, FLAC u OGG con normalización de
+loudness opcional. También puede enviar la mezcla o las pistas separadas al
+Editor.
+
+- **Grabar en pista**: el botón de micrófono del transporte abre el diálogo de
+  grabación. Elige la entrada (PulseAudio/PipeWire o ALSA predeterminada),
+  cuenta atrás opcional y graba en WAV 48 kHz estéreo; al detener se añade un
+  clip a la pista activa en la posición del cursor. Usa el FFmpeg del sistema y
+  guarda los WAV en la carpeta de datos de la app (`recordings/`). No hay
+  monitorización en vivo del micrófono ni mezcla de fondo durante la grabación.
+- **Quitar silencios**: desde el inspector de un clip o desde la pista activa.
+  Detecta pausas con `silencedetect` (umbral en dBFS, duración mínima y margen
+  a conservar) y divide el clip en piezas no destructivas para eliminar los
+  silencios. La opción **Compactar pista** cierra el hueco desplazando lo que
+  viene después en la misma pista; se puede deshacer.
+- **Auto-ducking voz/música**: marca una pista como **Voz** (selector de rol en
+  la pista) y activa **Bajar cuando hable la voz** en la pista de música o
+  ambiente, con reducción, ataque, liberación y sensibilidad. Se aplica en
+  vista previa, exportación y pistas separadas usando la voz como sidechain
+  (`sidechaincompress`).
+- **Igualar niveles**: mide el loudness de cada clip con su recorte, velocidad y
+  efectos (`ebur128`) y ajusta su volumen a un objetivo común pre-máster
+  (por defecto −18 LUFS; ganancia limitada a −24/+12 dB y volumen hasta
+  400 %). Avisa si el pico real superaría −1 dBTP.
+- **De-esser y puerta de ruido**: disponibles en los efectos del clip (también
+  en el Editor), con umbral de puerta configurable. La puerta queda apagada por
+  defecto.
 
 ### Biblioteca permanente
 

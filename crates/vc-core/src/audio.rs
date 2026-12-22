@@ -25,6 +25,11 @@ pub struct AudioFx {
     pub eq_preset: String,
     #[serde(default)]
     pub voice_leveling: VoiceLevelPreset,
+    #[serde(default)]
+    pub deesser: bool,
+    /// Umbral de la puerta de ruido en dBFS. `0` (o mayor que -1) = apagada.
+    #[serde(default)]
+    pub gate_threshold_db: f64,
 }
 
 impl Default for AudioFx {
@@ -35,17 +40,25 @@ impl Default for AudioFx {
             compressor: false,
             eq_preset: "flat".to_string(),
             voice_leveling: VoiceLevelPreset::Off,
+            deesser: false,
+            gate_threshold_db: 0.0,
         }
     }
 }
 
 impl AudioFx {
+    fn gate_active(&self) -> bool {
+        self.gate_threshold_db.is_finite() && self.gate_threshold_db < -1.0
+    }
+
     pub fn is_active(&self) -> bool {
         self.highpass_hz > 0.0
             || self.denoise_db > 0.0
             || self.compressor
             || matches!(self.eq_preset.as_str(), "voice" | "warm" | "bright")
             || self.voice_leveling.is_active()
+            || self.deesser
+            || self.gate_active()
     }
 
     /// Cadena de filtros FFmpeg con coma inicial, o cadena vacía si está inactivo.
@@ -57,11 +70,20 @@ impl AudioFx {
                 self.highpass_hz.clamp(20.0, 1000.0)
             ));
         }
+        if self.gate_active() {
+            let threshold = 10f64.powf(self.gate_threshold_db.clamp(-60.0, -15.0) / 20.0);
+            chain.push_str(&format!(
+                ",agate=threshold={threshold:.6}:ratio=2:attack=10:release=250:knee=2.82843:range=0.05"
+            ));
+        }
         if self.denoise_db.is_finite() && self.denoise_db > 0.0 {
             chain.push_str(&format!(
                 ",afftdn=nr={:.1}:nf=-40",
                 self.denoise_db.clamp(0.1, 40.0)
             ));
+        }
+        if self.deesser {
+            chain.push_str(",deesser=i=0.5:m=0.5");
         }
         if self.compressor {
             chain.push_str(
@@ -86,6 +108,154 @@ impl AudioFx {
         }
         chain
     }
+}
+
+/// Filtro `sidechaincompress` compartido por Editor y Estudio para auto-ducking.
+pub fn sidechain_compress_filter(
+    reduction_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    sensitivity: f64,
+) -> String {
+    let sensitivity = if sensitivity.is_finite() {
+        sensitivity.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let threshold_db = -30.0 + sensitivity * 18.0;
+    let threshold_lin = 10f64.powf(threshold_db / 20.0).clamp(0.000976563, 1.0);
+    let reduction = if reduction_db.is_finite() {
+        reduction_db.clamp(0.0, 24.0)
+    } else {
+        12.0
+    };
+    let ratio = (2.0 + reduction).clamp(1.0, 20.0);
+    let attack = if attack_ms.is_finite() {
+        attack_ms.clamp(0.01, 2000.0)
+    } else {
+        20.0
+    };
+    let release = if release_ms.is_finite() {
+        release_ms.clamp(0.01, 9000.0)
+    } else {
+        350.0
+    };
+    format!(
+        "sidechaincompress=threshold={threshold_lin:.6}:ratio={ratio:.2}:attack={attack:.1}:release={release:.1}:makeup=1:level_sc=1:knee=2.82843"
+    )
+}
+
+/// Silencio detectado en un archivo (segundos del archivo original).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSilenceRange {
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+pub fn build_silence_detect_args(
+    path: &str,
+    threshold_db: f64,
+    min_silence_sec: f64,
+) -> Vec<String> {
+    let threshold = if threshold_db.is_finite() {
+        threshold_db.clamp(-80.0, -10.0)
+    } else {
+        -35.0
+    };
+    let min_silence = if min_silence_sec.is_finite() {
+        min_silence_sec.clamp(0.05, 10.0)
+    } else {
+        0.35
+    };
+    vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-i".into(),
+        path.to_string(),
+        "-vn".into(),
+        "-af".into(),
+        format!("silencedetect=noise={threshold:.1}dB:d={min_silence:.2}"),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]
+}
+
+/// Extrae los tramos de silencio de la salida de `silencedetect`.
+pub fn parse_silence_ranges(raw: &str, duration_sec: f64) -> Vec<AudioSilenceRange> {
+    let mut ranges = Vec::new();
+    let mut open_start: Option<f64> = None;
+    let parse_after = |line: &str, marker: &str| -> Option<f64> {
+        let index = line.find(marker)?;
+        let token = line[index + marker.len()..]
+            .trim()
+            .split_whitespace()
+            .next()?;
+        token.parse::<f64>().ok().filter(|value| value.is_finite())
+    };
+    for line in raw.lines() {
+        if line.contains("silence_start:") {
+            if let Some(value) = parse_after(line, "silence_start:") {
+                open_start = Some(value.max(0.0));
+            }
+        } else if line.contains("silence_end:") {
+            if let (Some(start), Some(end)) =
+                (open_start.take(), parse_after(line, "silence_end:"))
+                && end > start
+            {
+                ranges.push(AudioSilenceRange {
+                    start_sec: start,
+                    end_sec: end,
+                });
+            }
+        }
+    }
+    if let Some(start) = open_start {
+        let end = if duration_sec.is_finite() && duration_sec > start {
+            duration_sec
+        } else {
+            start
+        };
+        if end > start {
+            ranges.push(AudioSilenceRange {
+                start_sec: start,
+                end_sec: end,
+            });
+        }
+    }
+    ranges.sort_by(|left, right| left.start_sec.total_cmp(&right.start_sec));
+    ranges
+}
+
+/// Detecta los silencios de un archivo de audio o video con FFmpeg.
+pub fn detect_audio_silences(
+    path: &str,
+    threshold_db: f64,
+    min_silence_sec: f64,
+) -> Result<Vec<AudioSilenceRange>> {
+    let file = Path::new(path);
+    if !file.is_file() {
+        return Err(Error::FileNotFound(file.to_path_buf()));
+    }
+    let info = probe_audio(file)?;
+    let ffmpeg = ffmpeg_bin().ok_or(Error::FfmpegNotFound)?;
+    let output = Command::new(ffmpeg)
+        .args(build_silence_detect_args(
+            path,
+            threshold_db,
+            min_silence_sec,
+        ))
+        .output()
+        .map_err(|source| Error::Process {
+            tool: "ffmpeg".to_string(),
+            source,
+        })?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(Error::EncodeFailed(stderr.trim().to_string()));
+    }
+    Ok(parse_silence_ranges(&stderr, info.duration_sec))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -479,5 +649,59 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-t", "5.000"]));
         assert!(args.iter().any(|arg| arg.contains("highpass=f=80.0")));
         assert_eq!(args.last().unwrap(), "/tmp/salida.wav");
+    }
+
+    #[test]
+    fn deesser_y_puerta_se_anaden_en_orden() {
+        let fx = AudioFx {
+            highpass_hz: 80.0,
+            denoise_db: 6.0,
+            deesser: true,
+            gate_threshold_db: -45.0,
+            compressor: true,
+            ..AudioFx::default()
+        };
+        let chain = fx.filters();
+        assert!(fx.is_active());
+        let highpass = chain.find("highpass=").unwrap();
+        let gate = chain.find("agate=").unwrap();
+        let denoise = chain.find("afftdn=").unwrap();
+        let deesser = chain.find("deesser=").unwrap();
+        let compressor = chain.find("compand=").unwrap();
+        assert!(highpass < gate && gate < denoise && denoise < deesser && deesser < compressor);
+        assert!(chain.contains("agate=threshold=0.005623"));
+        assert!(chain.contains("deesser=i=0.5:m=0.5"));
+
+        let off = AudioFx::default();
+        assert!(!off.filters().contains("agate"));
+        assert!(!off.filters().contains("deesser"));
+        assert!(!off.is_active());
+    }
+
+    #[test]
+    fn parsea_silencios_y_cierra_el_ultimo() {
+        let raw = "[silencedetect @ 0x1] silence_start: 1.5\n[silencedetect @ 0x1] silence_end: 2.25 | silence_duration: 0.75\n[silencedetect @ 0x1] silence_start: 4.0\n";
+        let ranges = parse_silence_ranges(raw, 5.5);
+        assert_eq!(
+            ranges,
+            vec![
+                AudioSilenceRange {
+                    start_sec: 1.5,
+                    end_sec: 2.25
+                },
+                AudioSilenceRange {
+                    start_sec: 4.0,
+                    end_sec: 5.5
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn argumentos_de_silencios_acotan_parametros() {
+        let args = build_silence_detect_args("/tmp/voz.wav", -200.0, 0.0);
+        let joined = args.join(" ");
+        assert!(joined.contains("silencedetect=noise=-80.0dB:d=0.05"));
+        assert!(args.last().unwrap() == "-");
     }
 }

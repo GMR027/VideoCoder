@@ -2,18 +2,21 @@
 //! exportación con FFmpeg.
 
 use crate::audio::{
-    AudioFx, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP, loudness_normalization_filters,
+    AudioFx, AudioLoudness, DEFAULT_TARGET_LUFS, DEFAULT_TRUE_PEAK_DBTP,
+    loudness_normalization_filters, parse_ebur128_summary, sidechain_compress_filter,
 };
 use crate::error::{Error, Result};
+use crate::util::ffmpeg_bin;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::process::Command;
 
-pub const STUDIO_SCHEMA_VERSION: u32 = 1;
+pub const STUDIO_SCHEMA_VERSION: u32 = 2;
 const MIN_CLIP_SOURCE_SEC: f64 = 0.02;
 const MIN_SPEED: f64 = 0.25;
 const MAX_SPEED: f64 = 4.0;
-const MAX_VOLUME: f64 = 2.0;
+const MAX_VOLUME: f64 = 4.0;
 
 fn default_version() -> u32 {
     STUDIO_SCHEMA_VERSION
@@ -85,6 +88,60 @@ impl Default for StudioMaster {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum StudioTrackRole {
+    #[default]
+    Neutral,
+    Voz,
+    Musica,
+    Efectos,
+}
+
+fn default_duck_amount() -> f64 {
+    12.0
+}
+
+fn default_duck_attack() -> f64 {
+    20.0
+}
+
+fn default_duck_release() -> f64 {
+    350.0
+}
+
+fn default_duck_sensitivity() -> f64 {
+    0.5
+}
+
+/// Auto-ducking de una pista de Estudio (mismo comportamiento que el Editor).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioDucking {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_duck_amount")]
+    pub reduction_db: f64,
+    #[serde(default = "default_duck_attack")]
+    pub attack_ms: f64,
+    #[serde(default = "default_duck_release")]
+    pub release_ms: f64,
+    #[serde(default = "default_duck_sensitivity")]
+    pub sensitivity: f64,
+}
+
+impl Default for StudioDucking {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reduction_db: default_duck_amount(),
+            attack_ms: default_duck_attack(),
+            release_ms: default_duck_release(),
+            sensitivity: default_duck_sensitivity(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioTrack {
@@ -97,6 +154,10 @@ pub struct StudioTrack {
     pub muted: bool,
     #[serde(default)]
     pub solo: bool,
+    #[serde(default)]
+    pub role: StudioTrackRole,
+    #[serde(default)]
+    pub ducking: StudioDucking,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -334,6 +395,57 @@ fn collect_sources<'a>(
     sources
 }
 
+/// Fuentes para renderizar una sola pista: siempre la pista destino (aunque
+/// esté silenciada o en solo) y, si esa pista usa auto-ducking, las pistas de
+/// voz que alimentan el sidechain sin mezclarse en la salida.
+fn collect_sources_for_track<'a>(
+    project: &'a StudioProject,
+    assets: &HashMap<&str, &'a StudioAsset>,
+    track_id: &str,
+) -> Vec<StudioSource<'a>> {
+    let tracks: HashMap<&str, &StudioTrack> = project
+        .tracks
+        .iter()
+        .map(|track| (track.id.as_str(), track))
+        .collect();
+    let target_track = tracks.get(track_id).copied();
+    let needs_sidechain = target_track
+        .map(|track| track.ducking.enabled && track.role != StudioTrackRole::Voz)
+        .unwrap_or(false);
+    let any_solo = has_solo_track(project);
+    let mut sources = Vec::new();
+    for clip in &project.clips {
+        let Some(track) = tracks.get(clip.track_id.as_str()).copied() else {
+            continue;
+        };
+        if !assets.contains_key(clip.asset_id.as_str()) {
+            continue;
+        }
+        if clip.track_id == track_id {
+            let mut audible = track.clone();
+            audible.muted = false;
+            audible.solo = false;
+            if !clip_is_audible(clip, &audible, false) {
+                continue;
+            }
+        } else {
+            if !needs_sidechain || track.role != StudioTrackRole::Voz {
+                continue;
+            }
+            if !clip_is_audible(clip, track, any_solo) {
+                continue;
+            }
+        }
+        let input_index = sources.len();
+        sources.push(StudioSource {
+            input_index,
+            clip,
+            track,
+        });
+    }
+    sources
+}
+
 /// Comprueba que el proyecto tenga clips audibles y referencias válidas.
 pub fn validate_studio_project(project: &StudioProject) -> Result<()> {
     let tracks: HashMap<&str, &StudioTrack> = project
@@ -487,6 +599,7 @@ fn append_source_chain(graph: &mut String, source: &StudioSource, sample_rate: u
     graph.push_str(&format!(";{chain}"));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mix_args(
     project: &StudioProject,
     output: &Path,
@@ -494,19 +607,46 @@ fn build_mix_args(
     mastering: StudioMastering,
     output_format: Option<(StudioExportFormat, Option<u32>)>,
     with_progress: bool,
+    render_track: Option<&str>,
 ) -> Result<Vec<String>> {
-    validate_studio_project(project)?;
     let sample_rate = normalize_sample_rate(sample_rate);
-    let duration = studio_duration(project);
     let assets: HashMap<&str, &StudioAsset> = project
         .assets
         .iter()
         .map(|asset| (asset.id.as_str(), asset))
         .collect();
-    let sources = collect_sources(project, &assets);
+    let only_target = render_track
+        .and_then(|id| project.tracks.iter().position(|track| track.id == id));
+    if let Some(track_id) = render_track
+        && only_target.is_none()
+    {
+        return Err(Error::Other(format!(
+            "La pista {track_id} no existe en el proyecto."
+        )));
+    }
+    let sources = if let (Some(track_id), Some(_)) = (render_track, only_target) {
+        collect_sources_for_track(project, &assets, track_id)
+    } else {
+        validate_studio_project(project)?;
+        collect_sources(project, &assets)
+    };
     if sources.is_empty() {
         return Err(Error::Other(
             "No hay clips audibles en el proyecto.".to_string(),
+        ));
+    }
+    let duration = match only_target {
+        None => studio_duration(project),
+        Some(position) => project
+            .clips
+            .iter()
+            .filter(|clip| clip.track_id == project.tracks[position].id)
+            .map(studio_clip_end)
+            .fold(0.0_f64, f64::max),
+    };
+    if duration <= 0.0 {
+        return Err(Error::Other(
+            "El proyecto no tiene clips de audio en la pista.".to_string(),
         ));
     }
 
@@ -535,24 +675,142 @@ fn build_mix_args(
     }
 
     let mut graph = String::new();
-    for source in &sources {
-        append_source_chain(&mut graph, source, sample_rate);
+    let mut final_labels: Vec<Option<String>> = vec![None; project.tracks.len()];
+
+    // Cada pista mezcla sus propios clips; después las pistas se combinan.
+    for (track_pos, track) in project.tracks.iter().enumerate() {
+        let indices: Vec<usize> = sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| source.track.id == track.id)
+            .map(|(index, _)| index)
+            .collect();
+        if indices.is_empty() {
+            continue;
+        }
+        for &index in &indices {
+            append_source_chain(&mut graph, &sources[index], sample_rate);
+        }
+        let label = if indices.len() == 1 {
+            format!("as{}", indices[0])
+        } else {
+            let label = format!("trk{track_pos}");
+            let inputs = indices
+                .iter()
+                .map(|index| format!("[as{index}]"))
+                .collect::<String>();
+            graph.push_str(&format!(
+                ";{inputs}amix=inputs={}:duration=longest:normalize=0[{label}]",
+                indices.len()
+            ));
+            label
+        };
+        final_labels[track_pos] = Some(label);
     }
 
-    let labels = sources
-        .iter()
-        .map(|source| format!("[as{}]", source.input_index))
-        .collect::<String>();
+    // Auto-ducking: las pistas de voz alimentan el sidechain de las pistas
+    // de música/ambiente que lo tengan activado.
+    let mut voice_tracks: Vec<usize> = Vec::new();
+    let mut duck_targets: Vec<usize> = Vec::new();
+    for (position, track) in project.tracks.iter().enumerate() {
+        if final_labels[position].is_none() {
+            continue;
+        }
+        if track.role == StudioTrackRole::Voz {
+            voice_tracks.push(position);
+        } else if track.ducking.enabled && (only_target.is_none() || only_target == Some(position)) {
+            duck_targets.push(position);
+        }
+    }
+    if !voice_tracks.is_empty() && !duck_targets.is_empty() {
+        let mut sidechain_labels: Vec<String> = Vec::new();
+        for &position in &voice_tracks {
+            let Some(label) = final_labels[position].clone() else {
+                continue;
+            };
+            if only_target.is_some() {
+                // Al renderizar una sola pista la voz solo alimenta el sidechain.
+                sidechain_labels.push(label);
+            } else {
+                let main_label = format!("{label}main");
+                let sc_label = format!("{label}sc");
+                graph.push_str(&format!(";[{label}]asplit=2[{main_label}][{sc_label}]"));
+                final_labels[position] = Some(main_label);
+                sidechain_labels.push(sc_label);
+            }
+        }
+        if !sidechain_labels.is_empty() {
+            let bus_label = if sidechain_labels.len() == 1 {
+                sidechain_labels[0].clone()
+            } else {
+                let inputs = sidechain_labels
+                    .iter()
+                    .map(|label| format!("[{label}]"))
+                    .collect::<String>();
+                graph.push_str(&format!(
+                    ";{inputs}amix=inputs={}:duration=longest:normalize=0[voicebus]",
+                    sidechain_labels.len()
+                ));
+                "voicebus".to_string()
+            };
+            let sidechain_for_target: Vec<String> = if duck_targets.len() == 1 {
+                vec![bus_label]
+            } else {
+                let outputs = (0..duck_targets.len())
+                    .map(|index| format!("[scg{index}]"))
+                    .collect::<String>();
+                graph.push_str(&format!(
+                    ";[{bus_label}]asplit={}{outputs}",
+                    duck_targets.len()
+                ));
+                (0..duck_targets.len())
+                    .map(|index| format!("scg{index}"))
+                    .collect()
+            };
+            for (target_index, &position) in duck_targets.iter().enumerate() {
+                let track = &project.tracks[position];
+                let Some(bed_label) = final_labels[position].clone() else {
+                    continue;
+                };
+                let ducked_label = format!("duck{target_index}");
+                let compress = sidechain_compress_filter(
+                    track.ducking.reduction_db,
+                    track.ducking.attack_ms,
+                    track.ducking.release_ms,
+                    track.ducking.sensitivity,
+                );
+                graph.push_str(&format!(
+                    ";[{bed_label}][{}]{compress}[{ducked_label}]",
+                    sidechain_for_target[target_index]
+                ));
+                final_labels[position] = Some(ducked_label);
+            }
+        }
+    }
+
+    let output_labels: Vec<String> = match only_target {
+        Some(position) => final_labels[position].clone().into_iter().collect(),
+        None => final_labels.into_iter().flatten().collect(),
+    };
+    if output_labels.is_empty() {
+        return Err(Error::Other(
+            "No hay clips audibles en el proyecto.".to_string(),
+        ));
+    }
     let mastering = mastering_filter(&mastering);
-    if sources.len() == 1 {
+    if output_labels.len() == 1 {
         graph.push_str(&format!(
-            ";{}apad,atrim=0:{duration:.3}{mastering}[aout]",
-            labels
+            ";[{}]apad,atrim=0:{duration:.3}{mastering}[aout]",
+            output_labels[0]
         ));
     } else {
+        let labels = output_labels
+            .iter()
+            .map(|label| format!("[{label}]"))
+            .collect::<String>();
         graph.push_str(&format!(
             ";{labels}amix=inputs={}:duration=longest:normalize=0,apad,atrim=0:{duration:.3}{mastering}[aout]",
-            sources.len()
+            output_labels.len()
         ));
     }
 
@@ -600,6 +858,7 @@ pub fn build_studio_premix_args(project: &StudioProject, output: &Path) -> Resul
         StudioMastering::Raw,
         None,
         false,
+        None,
     )
 }
 
@@ -613,6 +872,7 @@ pub fn build_studio_preview_args(project: &StudioProject, output: &Path) -> Resu
         StudioMastering::Standard,
         None,
         false,
+        None,
     )
 }
 
@@ -640,22 +900,95 @@ pub fn studio_single_track_project(
 }
 
 /// Argumentos para renderizar una sola pista del Estudio (mismos recortes,
-/// fundidos, efectos y volumen; sin normalización de máster).
+/// fundidos, efectos y volumen; sin normalización de máster). Si la pista usa
+/// auto-ducking, las pistas de voz del proyecto alimentan el sidechain.
 pub fn build_studio_track_preview_args(
     project: &StudioProject,
     track_id: &str,
     output: &Path,
 ) -> Result<Vec<String>> {
-    let single = studio_single_track_project(project, track_id)
-        .ok_or_else(|| Error::Other(format!("La pista {track_id} no existe en el proyecto.")))?;
+    if !project.tracks.iter().any(|track| track.id == track_id) {
+        return Err(Error::Other(format!(
+            "La pista {track_id} no existe en el proyecto."
+        )));
+    }
     build_mix_args(
-        &single,
+        project,
         output,
         normalize_sample_rate(project.sample_rate),
         StudioMastering::Standard,
         None,
         false,
+        Some(track_id),
     )
+}
+
+/// Argumentos para medir el loudness de un clip del Estudio con su recorte,
+/// velocidad y efectos (sin el volumen ni la pista).
+pub fn build_studio_clip_loudness_args(
+    path: &str,
+    trim_start_sec: f64,
+    duration_sec: f64,
+    speed: f64,
+    fx: &AudioFx,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-nostats".into()];
+    let trim_start = normalize_sec(trim_start_sec);
+    if trim_start > 0.0 {
+        args.extend(["-ss".into(), format!("{trim_start:.3}")]);
+    }
+    let span = normalize_sec(duration_sec).max(MIN_CLIP_SOURCE_SEC);
+    args.extend([
+        "-t".into(),
+        format!("{span:.3}"),
+        "-i".into(),
+        path.to_string(),
+        "-vn".into(),
+        "-af".into(),
+        format!(
+            "{}{}{},ebur128=peak=true",
+            sound_format_args(48_000),
+            fx.filters(),
+            atempo_filters(speed)
+        ),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]);
+    args
+}
+
+/// Mide loudness integrado, LRA y pico real de un clip con sus efectos.
+pub fn measure_studio_clip_loudness(
+    path: &str,
+    trim_start_sec: f64,
+    duration_sec: f64,
+    speed: f64,
+    fx: &AudioFx,
+) -> Result<AudioLoudness> {
+    let file = Path::new(path);
+    if !file.is_file() {
+        return Err(Error::FileNotFound(file.to_path_buf()));
+    }
+    let ffmpeg = ffmpeg_bin().ok_or(Error::FfmpegNotFound)?;
+    let output = Command::new(ffmpeg)
+        .args(build_studio_clip_loudness_args(
+            path,
+            trim_start_sec,
+            duration_sec,
+            speed,
+            fx,
+        ))
+        .output()
+        .map_err(|source| Error::Process {
+            tool: "ffmpeg".to_string(),
+            source,
+        })?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(Error::EncodeFailed(stderr.trim().to_string()));
+    }
+    parse_ebur128_summary(&stderr)
 }
 
 /// Argumentos para exportar la mezcla final en el formato solicitado.
@@ -678,6 +1011,7 @@ pub fn build_studio_export_args(
         mastering,
         Some((format, bitrate_kbps)),
         true,
+        None,
     )
 }
 
@@ -697,6 +1031,8 @@ mod tests {
                 volume: 1.0,
                 muted: false,
                 solo: false,
+                role: StudioTrackRole::Neutral,
+                ducking: StudioDucking::default(),
             }],
             clips: vec![
                 StudioClip {
@@ -787,6 +1123,8 @@ mod tests {
             volume: 0.5,
             muted: true,
             solo: false,
+            role: StudioTrackRole::Neutral,
+            ducking: StudioDucking::default(),
         });
         project.clips.push(StudioClip {
             id: "c3".into(),
@@ -825,6 +1163,8 @@ mod tests {
             volume: 1.0,
             muted: false,
             solo: true,
+            role: StudioTrackRole::Neutral,
+            ducking: StudioDucking::default(),
         });
         let assets: HashMap<&str, &StudioAsset> = project
             .assets
@@ -997,6 +1337,8 @@ mod tests {
                 volume: 1.0,
                 muted: false,
                 solo: false,
+                role: StudioTrackRole::Neutral,
+                ducking: StudioDucking::default(),
             }],
             clips: vec![StudioClip {
                 id: "c1".into(),
@@ -1075,5 +1417,269 @@ mod tests {
         let ogg_joined = ogg.join(" ");
         assert!(ogg_joined.contains("-c:a libopus -b:a 192k"));
         assert!(ogg_joined.contains("-ar 48000"));
+    }
+
+    #[test]
+    fn proyecto_antiguo_normaliza_rol_y_ducking() {
+        let raw = r#"{
+            "version": 1,
+            "name": "Viejo",
+            "sampleRate": 48000,
+            "tracks": [{"id": "t1", "name": "Pista 1", "volume": 1.0}],
+            "clips": [],
+            "assets": []
+        }"#;
+        let project: StudioProject = serde_json::from_str(raw).unwrap();
+        assert_eq!(project.tracks[0].role, StudioTrackRole::Neutral);
+        assert!(!project.tracks[0].ducking.enabled);
+        assert_eq!(project.tracks[0].ducking.reduction_db, 12.0);
+    }
+
+    fn add_music_ducking(project: &mut StudioProject) {
+        project.tracks[0].role = StudioTrackRole::Voz;
+        project.tracks.push(StudioTrack {
+            id: "t2".into(),
+            name: "Música".into(),
+            volume: 1.0,
+            muted: false,
+            solo: false,
+            role: StudioTrackRole::Musica,
+            ducking: StudioDucking {
+                enabled: true,
+                ..StudioDucking::default()
+            },
+        });
+        project.clips.push(StudioClip {
+            id: "c3".into(),
+            asset_id: "a2".into(),
+            track_id: "t2".into(),
+            start_sec: 0.0,
+            trim_start_sec: 0.0,
+            trim_end_sec: 2.0,
+            volume: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            speed: 1.0,
+            muted: false,
+            fx: AudioFx::default(),
+        });
+    }
+
+    #[test]
+    fn ducking_usa_la_pista_de_voz_como_sidechain() {
+        let mut project = make_project();
+        add_music_ducking(&mut project);
+        let args = build_studio_preview_args(&project, Path::new("/tmp/out.wav")).unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("sidechaincompress=threshold="));
+        assert!(joined.contains("asplit=2"));
+        assert!(joined.contains("duck0"));
+    }
+
+    #[test]
+    fn ducking_no_actua_sin_voz_o_sin_activarlo() {
+        let mut project = make_project();
+        add_music_ducking(&mut project);
+        project.tracks[1].ducking.enabled = false;
+        let joined = build_studio_preview_args(&project, Path::new("/tmp/out.wav"))
+            .unwrap()
+            .join(" ");
+        assert!(!joined.contains("sidechaincompress"));
+
+        project.tracks[1].ducking.enabled = true;
+        project.tracks[0].role = StudioTrackRole::Neutral;
+        let joined = build_studio_preview_args(&project, Path::new("/tmp/out.wav"))
+            .unwrap()
+            .join(" ");
+        assert!(!joined.contains("sidechaincompress"));
+    }
+
+    #[test]
+    fn pista_separada_conserva_ducking_con_la_voz_en_sidechain() {
+        let mut project = make_project();
+        add_music_ducking(&mut project);
+        let args = build_studio_track_preview_args(&project, "t2", Path::new("/tmp/t2.wav"))
+            .unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("sidechaincompress="));
+        assert_eq!(args.last().unwrap(), "/tmp/t2.wav");
+    }
+
+    #[test]
+    fn medicion_por_clip_incluye_recorte_efectos_y_velocidad() {
+        let fx = AudioFx {
+            deesser: true,
+            ..AudioFx::default()
+        };
+        let args = build_studio_clip_loudness_args("/tmp/voz.wav", 1.5, 4.0, 2.0, &fx);
+        let joined = args.join(" ");
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "1.500"]));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "4.000"]));
+        assert!(joined.contains("deesser=i=0.5:m=0.5"));
+        assert!(joined.contains("atempo=2.0000"));
+        assert!(joined.contains("ebur128=peak=true"));
+    }
+
+    #[test]
+    fn ducking_silencios_y_loudness_funcionan_con_ffmpeg_real() {
+        use crate::audio::{detect_audio_silences, parse_silence_ranges};
+        use crate::probe::probe_audio;
+        use crate::util::ffmpeg_bin;
+        use std::process::Command;
+
+        let Some(ffmpeg) = ffmpeg_bin() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("vc-studio-voz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let voice = dir.join("voz.wav");
+        let music = dir.join("musica.wav");
+        // Voz con silencio entre 1,5 y 2,5 s.
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=if(between(t\\,1.5\\,2.5)\\,0\\,0.3*sin(2*PI*440*t)):s=48000:d=4",
+                "-ac",
+                "2",
+                voice.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:duration=4:sample_rate=48000",
+                "-ac",
+                "2",
+                music.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let clip = |id: &str, asset: &str, track: &str, end: f64| StudioClip {
+            id: id.into(),
+            asset_id: asset.into(),
+            track_id: track.into(),
+            start_sec: 0.0,
+            trim_start_sec: 0.0,
+            trim_end_sec: end,
+            volume: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            speed: 1.0,
+            muted: false,
+            fx: AudioFx::default(),
+        };
+        let project = StudioProject {
+            version: STUDIO_SCHEMA_VERSION,
+            name: "Voz y música".into(),
+            sample_rate: 48_000,
+            tracks: vec![
+                StudioTrack {
+                    id: "t1".into(),
+                    name: "Voz".into(),
+                    volume: 1.0,
+                    muted: false,
+                    solo: false,
+                    role: StudioTrackRole::Voz,
+                    ducking: StudioDucking::default(),
+                },
+                StudioTrack {
+                    id: "t2".into(),
+                    name: "Música".into(),
+                    volume: 1.0,
+                    muted: false,
+                    solo: false,
+                    role: StudioTrackRole::Musica,
+                    ducking: StudioDucking {
+                        enabled: true,
+                        ..StudioDucking::default()
+                    },
+                },
+            ],
+            clips: vec![
+                clip("c1", "a1", "t1", 4.0),
+                clip("c2", "a2", "t2", 4.0),
+            ],
+            assets: vec![
+                StudioAsset {
+                    id: "a1".into(),
+                    path: voice.to_string_lossy().to_string(),
+                    duration_sec: 4.0,
+                },
+                StudioAsset {
+                    id: "a2".into(),
+                    path: music.to_string_lossy().to_string(),
+                    duration_sec: 4.0,
+                },
+            ],
+            master: StudioMaster::default(),
+            updated_at: 0,
+        };
+
+        let preview = dir.join("preview.wav");
+        let args = build_studio_preview_args(&project, &preview).unwrap();
+        let output = Command::new(&ffmpeg).args(&args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "mezcla con ducking falló: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let info = probe_audio(&preview).unwrap();
+        assert!((info.duration_sec - 4.0).abs() < 0.2);
+
+        let music_only = dir.join("musica-sola.wav");
+        let args = build_studio_track_preview_args(&project, "t2", &music_only).unwrap();
+        let output = Command::new(&ffmpeg).args(&args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "pista con ducking falló: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let fx = AudioFx::default();
+        let loudness = measure_studio_clip_loudness(
+            voice.to_string_lossy().as_ref(),
+            0.0,
+            4.0,
+            1.0,
+            &fx,
+        )
+        .unwrap();
+        assert!(loudness.integrated_lufs < -5.0);
+        assert!(loudness.integrated_lufs > -40.0);
+
+        let silences =
+            detect_audio_silences(voice.to_string_lossy().as_ref(), -40.0, 0.3).unwrap();
+        assert!(
+            silences.iter().any(|range| {
+                range.start_sec >= 1.3
+                    && range.start_sec <= 1.8
+                    && range.end_sec >= 2.2
+                    && range.end_sec <= 2.8
+            }),
+            "silencios detectados: {silences:?}"
+        );
+        // El parser también acepta un silencio abierto al final.
+        let parsed = parse_silence_ranges("silence_start: 3.0", 4.0);
+        assert_eq!(parsed.len(), 1);
+        assert!((parsed[0].end_sec - 4.0).abs() < 0.001);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

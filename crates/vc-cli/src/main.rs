@@ -868,12 +868,14 @@ fn cmd_encode(
         fill: fill.into(),
         orientation: cli_orientation(&info, &preset, orientation),
         trim: cli_trim(trim_start, trim_end)?,
+        crop_focus: vc_core::CropFocus::default(),
         encoder_preference: EncoderPreference::Auto,
         encoder_override: encoder,
         output: out.clone(),
         speed: engine.speed.into(),
         enhance: engine.enhance(),
         source_profile: Some(cli_source_profile(&info, &catalog, &engine.enhance())),
+        gpu_omit_cpu_filters: false,
     };
     let plan = plan_encode(&info, &preset, &options, &catalog)?;
     let (mut plan, info, options, ai_dir) = ai_prepass_cli(plan, info, &preset, &options, &catalog)?;
@@ -923,20 +925,29 @@ fn cmd_encode(
     Ok(())
 }
 
+/// Carpeta de caché de resultados de la búsqueda de calidad.
+fn search_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    Some(base.join("vc").join("calidad"))
+}
+
 /// Busca el CRF por VMAF. Si no se puede, sigue con el CRF del preset.
+/// Devuelve si el CRF elegido cumple el objetivo (`None` si no se buscó).
 fn quality_search_cli(
     plan: &mut EncodePlan,
     preset: &Preset,
     quality: QualityMode,
     catalog: &EncoderCatalog,
-) {
+) -> Option<bool> {
     if let Err(reason) = vc_core::search_supported(plan) {
         eprintln!("Búsqueda de calidad omitida: {reason}.");
-        return;
+        return None;
     }
     let Some(vmaf_ffmpeg) = vc_core::util::ffmpeg_with_filter("libvmaf") else {
         eprintln!("Búsqueda de calidad omitida: ningún FFmpeg incluye libvmaf.");
-        return;
+        return None;
     };
     let work_dir = std::env::temp_dir().join(format!("vc-calidad-{}", std::process::id()));
     let started = Instant::now();
@@ -947,10 +958,14 @@ fn quality_search_cli(
             vc_core::SearchTool::Encode => encode_ffmpeg.as_path(),
             vc_core::SearchTool::Vmaf => vmaf_ffmpeg.as_path(),
         };
+        let step = Instant::now();
         let output = std::process::Command::new(binary)
             .args(args)
             .output()
             .map_err(|error| vc_core::Error::Other(error.to_string()))?;
+        if std::env::var_os("VC_TRACE").is_some() {
+            eprintln!("  [{:?} {:.1} s] {}", tool, step.elapsed().as_secs_f64(), args.join(" "));
+        }
         if output.status.success() {
             Ok(())
         } else {
@@ -960,7 +975,20 @@ fn quality_search_cli(
         }
     };
     let mut note = |message: String| eprintln!("{message}");
-    let result = vc_core::run_quality_search(plan, preset.kind, quality, &work_dir, &mut run, &mut note);
+    let cache = if std::env::var_os("VC_NO_SEARCH_CACHE").is_some() {
+        None
+    } else {
+        search_cache_dir()
+    };
+    let result = vc_core::run_quality_search_cached(
+        plan,
+        preset.kind,
+        quality,
+        &work_dir,
+        cache.as_deref(),
+        &mut run,
+        &mut note,
+    );
     let _ = std::fs::remove_dir_all(&work_dir);
     match result {
         Ok(result) => {
@@ -974,9 +1002,14 @@ fn quality_search_cli(
                 );
             }
             eprintln!("({:.1} s)", started.elapsed().as_secs_f64());
+            let meets = result.meets_target();
             vc_core::apply_quality_search(plan, result);
+            Some(meets)
         }
-        Err(error) => eprintln!("Búsqueda de calidad omitida: {error}"),
+        Err(error) => {
+            eprintln!("Búsqueda de calidad omitida: {error}");
+            None
+        }
     }
 }
 
@@ -1134,12 +1167,14 @@ fn build_plan(
         fill: fill.into(),
         orientation: cli_orientation(&info, &preset, orientation),
         trim: cli_trim(trim_start, trim_end)?,
+        crop_focus: vc_core::CropFocus::default(),
         encoder_preference: EncoderPreference::Auto,
         encoder_override: encoder,
         output,
         speed: engine.speed.into(),
         enhance: engine.enhance(),
         source_profile: Some(cli_source_profile(&info, &catalog, &engine.enhance())),
+        gpu_omit_cpu_filters: false,
     };
     Ok(plan_encode(&info, &preset, &options, &catalog)?)
 }

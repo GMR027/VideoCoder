@@ -53,8 +53,7 @@ export function AiToolsPanel({ enhance, onChange }: Props) {
   const nvidiaReady = nvidia?.installed ?? false;
 
   return (
-    <div className="field">
-      <div className="field-label">IA local (GPU)</div>
+    <div className="settings-ai">
       {[upscale, interpolate, nvidia].map(
         (item) =>
           item && (
@@ -84,7 +83,7 @@ export function AiToolsPanel({ enhance, onChange }: Props) {
             : "GPU NVIDIA detectada: la aceleración TensorRT/CUDA es varias veces más rápida que Vulkan. Necesita Python 3 con venv y unos 3 GB."}
         </div>
       )}
-      <label className="field-row">
+      <label className="settings-check">
         <input
           type="checkbox"
           checked={enhance.upscaleAi ?? false}

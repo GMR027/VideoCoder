@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,12 +21,13 @@ use vc_core::tracking::{
 use vc_core::{
     EditorGraphicKind, graphic_svg,
     TrackingLayers,
-    AudioFileInfo, AudioFx, AudioLoudness, AutoColorSuggestion, EditorAssetKind,
+    AudioFileInfo, AudioFx, AudioLoudness, AudioSilenceRange, AutoColorSuggestion, EditorAssetKind,
     EditorAudioExportOptions, EditorEngine,
     EditorExportAudioCodec, EditorExportContainer, EditorExportFill, EditorExportQuality,
     EditorExportTarget, EditorExportVideoCodec, EditorOutputFormat, EditorProject, EditorTonemap,
-    EditorTonemapAlgorithm, EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, FillMode,
-    MediaInfo, Orientation, PlanOptions, PreviewAcceleration, PreviewBackend, PreviewPipelineKind,
+    EditorTonemapAlgorithm, EncodePlan, EncoderCatalog, EncoderKind, EncoderPreference, CropFocus,
+    FillMode, MediaInfo, Orientation, PlanOptions, PreviewAcceleration, PreviewBackend,
+    PreviewPipelineKind,
     PreviewProxySpec, QualityMode, SpeedMode, ReframeAnalysis, StabilizationAnalysis, StabilizationEngine, StabilizationGeometry, ClipStabilization,
     clip_stabilization_geometry, plan_stabilization_geometry, EncodeProgress,
     StabilizationSettings, StudioExportFormat, StudioExportOptions, StudioProject, TrimRange,
@@ -39,10 +40,12 @@ use vc_core::{
     build_mastering_filter, build_preview_proxy_args, build_studio_export_args,
     build_studio_premix_args, build_studio_preview_args, build_studio_track_preview_args,
     build_vidstab_detect_args, build_vidstab_transform_filter, build_vmaf_args, builtin_stickers,
-    compute_waveform_peaks, detect_encoders as detect_encoders_core, detect_preview_backends,
+    compute_waveform_peaks, detect_audio_silences as detect_audio_silences_core,
+    detect_encoders as detect_encoders_core, detect_preview_backends,
     editor_duration, editor_project_for_rendered_video, editor_titles_fonts_dir, editor_titles_path, ffmpeg_with_filter, final_gain_db,
     level_audio_temp_path, leveling_filter, load_builtin_presets, measure_loudness,
-    measure_loudness_range, parse_vmaf_log, plan_encode as plan_encode_core, preset_by_id,
+    measure_loudness_range, measure_studio_clip_loudness, parse_vmaf_log,
+    plan_encode as plan_encode_core, preset_by_id,
     preview_acceleration_summary, preview_proxy_height, probe_audio as probe_audio_core,
     probe_media as probe_media_core, resolve_preset as resolve_voice_level_preset,
     resolve_stabilization_engine, software_preview_backend, studio_duration,
@@ -71,9 +74,18 @@ struct Settings {
     /// Mejoras de imagen al exportar.
     #[serde(default)]
     enhance: vc_core::quality::EnhanceOptions,
+    /// En exportaciones por GPU omite las mejoras que solo corren en CPU.
+    #[serde(default)]
+    gpu_omit_cpu_filters: bool,
     /// Token de bot de Telegram para importar stickers. Solo se guarda local.
     #[serde(default)]
     telegram_bot_token: Option<String>,
+    /// Usuario del bot conectado (se muestra en la interfaz, sin exponer el token).
+    #[serde(default)]
+    telegram_bot_username: Option<String>,
+    /// Nombre visible del bot conectado.
+    #[serde(default)]
+    telegram_bot_name: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -91,7 +103,10 @@ impl Default for Settings {
             speed: SpeedMode::default(),
             quality_search: true,
             enhance: vc_core::quality::EnhanceOptions::default(),
+            gpu_omit_cpu_filters: false,
             telegram_bot_token: None,
+            telegram_bot_username: None,
+            telegram_bot_name: None,
         }
     }
 }
@@ -132,6 +147,7 @@ struct TelegramStickerView {
     is_animated: bool,
     is_video: bool,
     thumbnail_path: Option<String>,
+    already_imported: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -147,9 +163,12 @@ struct TelegramPackView {
 #[serde(rename_all = "camelCase")]
 struct TelegramImportResult {
     imported: usize,
+    skipped: usize,
     failed: usize,
     folder: String,
     errors: Vec<String>,
+    imported_indices: Vec<usize>,
+    skipped_indices: Vec<usize>,
 }
 
 fn saved_telegram_token(app: &AppHandle) -> Option<String> {
@@ -224,6 +243,42 @@ fn fetch_thumbnail(
     Some(destination)
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramConnectionView {
+    connected: bool,
+    username: Option<String>,
+    name: Option<String>,
+}
+
+fn telegram_connection_from_settings(settings: &Settings) -> TelegramConnectionView {
+    let connected = settings
+        .telegram_bot_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|token| !token.is_empty());
+    TelegramConnectionView {
+        connected,
+        username: settings
+            .telegram_bot_username
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
+        name: settings
+            .telegram_bot_name
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
+    }
+}
+
+fn telegram_clear_connection(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut guard = state.settings.lock().unwrap();
+    guard.telegram_bot_token = None;
+    guard.telegram_bot_username = None;
+    guard.telegram_bot_name = None;
+    save_settings(app, &guard)
+}
+
 /// Devuelve el token de Telegram guardado (o null si no hay).
 #[tauri::command]
 fn telegram_get_token(state: State<AppState>) -> Option<String> {
@@ -237,11 +292,86 @@ fn telegram_get_token(state: State<AppState>) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// Estado de la conexión con Telegram sin exponer el token guardado.
+#[tauri::command]
+async fn telegram_connection_status(app: AppHandle) -> TelegramConnectionView {
+    let (token, mut view) = {
+        let state = app.state::<AppState>();
+        let guard = state.settings.lock().unwrap();
+        (
+            guard
+                .telegram_bot_token
+                .clone()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            telegram_connection_from_settings(&guard),
+        )
+    };
+    if !view.connected || view.username.is_some() {
+        return view;
+    }
+    // Tokens guardados por versiones anteriores: se completa el usuario una vez.
+    let Some(token) = token else {
+        return view;
+    };
+    let app_for_task = app.clone();
+    if let Ok(Ok(info)) = tauri::async_runtime::spawn_blocking(move || {
+        vc_core::telegram::telegram_get_me(&token)
+    })
+    .await
+    {
+        let state = app_for_task.state::<AppState>();
+        let mut guard = state.settings.lock().unwrap();
+        guard.telegram_bot_username = Some(info.username.clone());
+        guard.telegram_bot_name = Some(info.name.clone());
+        let _ = save_settings(&app_for_task, &guard);
+        view = telegram_connection_from_settings(&guard);
+    }
+    view
+}
+
+/// Valida el token con Telegram (`getMe`) y solo entonces lo guarda.
+#[tauri::command]
+async fn telegram_connect(app: AppHandle, token: String) -> Result<TelegramConnectionView, String> {
+    let cleaned = vc_core::telegram::validate_telegram_token(&token)
+        .map_err(|error| error.to_string())?;
+    let token_for_task = cleaned.clone();
+    let info = tauri::async_runtime::spawn_blocking(move || {
+        vc_core::telegram::telegram_get_me(&token_for_task)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    let state = app.state::<AppState>();
+    let mut guard = state.settings.lock().unwrap();
+    guard.telegram_bot_token = Some(cleaned);
+    guard.telegram_bot_username = Some(info.username);
+    guard.telegram_bot_name = Some(info.name);
+    save_settings(&app, &guard)?;
+    Ok(telegram_connection_from_settings(&guard))
+}
+
+/// Borra la conexión de Telegram guardada en este equipo.
+#[tauri::command]
+fn telegram_disconnect(app: AppHandle) -> Result<(), String> {
+    telegram_clear_connection(&app)
+}
+
+/// Abre @BotFather en Telegram o en el navegador.
+#[tauri::command]
+fn open_telegram_botfather(app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url("https://t.me/BotFather", None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
 /// Borra el token de Telegram guardado en este equipo.
 #[tauri::command]
 fn telegram_forget_token(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     let mut guard = state.settings.lock().unwrap();
     guard.telegram_bot_token = None;
+    guard.telegram_bot_username = None;
+    guard.telegram_bot_name = None;
     save_settings(&app, &guard)
 }
 
@@ -294,6 +424,12 @@ async fn telegram_list_stickers(
             }
         });
         let thumbnails = results.into_inner().unwrap_or_default();
+        let folder_name = sanitize_pack_folder(&set.title, &set.name);
+        let destination_dir = library_root()
+            .join("imagenes")
+            .join("Telegram")
+            .join(&folder_name);
+        let manifest = load_telegram_manifest(&destination_dir);
         let stickers = set
             .stickers
             .iter()
@@ -306,6 +442,12 @@ async fn telegram_list_stickers(
                 is_animated: sticker.is_animated,
                 is_video: sticker.is_video,
                 thumbnail_path: thumbnails.get(position).cloned().flatten(),
+                already_imported: telegram_imported_file_name(
+                    &destination_dir,
+                    &manifest,
+                    sticker,
+                )
+                .is_some(),
             })
             .collect();
         Ok(TelegramPackView {
@@ -325,6 +467,8 @@ async fn telegram_list_stickers(
         let state = app.state::<AppState>();
         let mut guard = state.settings.lock().unwrap();
         guard.telegram_bot_token = Some(token_to_save);
+        guard.telegram_bot_username = None;
+        guard.telegram_bot_name = None;
         save_settings(&app, &guard)?;
     }
     Ok(pack)
@@ -368,6 +512,422 @@ fn sanitize_pack_folder(title: &str, name: &str) -> String {
     } else {
         shortened
     }
+}
+
+const STICKER_GROUP_MANIFEST_FILE: &str = ".vc-sticker-group.json";
+const LEGACY_TELEGRAM_MANIFEST_FILE: &str = ".vc-telegram-pack.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TelegramImportedSticker {
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    emoji: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TelegramPackManifest {
+    #[serde(default)]
+    pack_name: String,
+    /// Nombre visible personalizado del grupo (si falta, se usa la carpeta).
+    #[serde(default)]
+    title: Option<String>,
+    /// Archivo de portada dentro de la carpeta del grupo.
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    stickers: HashMap<String, TelegramImportedSticker>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StickerGroupView {
+    folder: String,
+    name: String,
+    title: String,
+    cover_path: Option<String>,
+    kind: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StickerGroupAddResult {
+    added: usize,
+    errors: Vec<String>,
+}
+
+fn telegram_sticker_key(sticker: &vc_core::telegram::TelegramSticker) -> String {
+    let unique = sticker.file_unique_id.trim();
+    if unique.is_empty() {
+        format!("index-{}", sticker.index)
+    } else {
+        unique.to_string()
+    }
+}
+
+fn load_telegram_manifest(directory: &Path) -> TelegramPackManifest {
+    for name in [STICKER_GROUP_MANIFEST_FILE, LEGACY_TELEGRAM_MANIFEST_FILE] {
+        if let Ok(raw) = fs::read_to_string(directory.join(name))
+            && let Ok(manifest) = serde_json::from_str(&raw)
+        {
+            return manifest;
+        }
+    }
+    TelegramPackManifest::default()
+}
+
+fn save_telegram_manifest(
+    directory: &Path,
+    manifest: &TelegramPackManifest,
+) -> Result<(), String> {
+    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let raw = serde_json::to_string_pretty(manifest).map_err(|error| error.to_string())?;
+    fs::write(directory.join(STICKER_GROUP_MANIFEST_FILE), raw).map_err(|error| error.to_string())?;
+    let legacy = directory.join(LEGACY_TELEGRAM_MANIFEST_FILE);
+    if legacy.is_file() {
+        let _ = fs::remove_file(legacy);
+    }
+    Ok(())
+}
+
+/// Busca un archivo ya importado por el prefijo `NN ` o `NN.` que usa el
+/// importador (también cubre packs importados antes de existir el manifiesto).
+fn telegram_existing_file_for_index(directory: &Path, index: usize) -> Option<String> {
+    let dot_prefix = format!("{:02}.", index + 1);
+    let space_prefix = format!("{:02} ", index + 1);
+    let entries = fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&dot_prefix) || name.starts_with(&space_prefix) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn telegram_imported_file_name(
+    directory: &Path,
+    manifest: &TelegramPackManifest,
+    sticker: &vc_core::telegram::TelegramSticker,
+) -> Option<String> {
+    let key = telegram_sticker_key(sticker);
+    if let Some(entry) = manifest.stickers.get(&key)
+        && !entry.file_name.is_empty()
+        && directory.join(&entry.file_name).is_file()
+    {
+        return Some(entry.file_name.clone());
+    }
+    telegram_existing_file_for_index(directory, sticker.index)
+}
+
+fn telegram_register_imported_sticker(
+    directory: &Path,
+    manifest: &mut TelegramPackManifest,
+    pack_name: &str,
+    sticker: &vc_core::telegram::TelegramSticker,
+    file_name: String,
+) -> Result<(), String> {
+    if manifest.pack_name.is_empty() {
+        manifest.pack_name = pack_name.to_string();
+    }
+    manifest.stickers.insert(
+        telegram_sticker_key(sticker),
+        TelegramImportedSticker {
+            file_name,
+            index: sticker.index,
+            emoji: sticker.emoji.clone(),
+        },
+    );
+    save_telegram_manifest(directory, manifest)
+}
+
+fn sticker_group_location(folder: &str) -> Result<(PathBuf, &'static str), String> {
+    let parts: Vec<&str> = folder.split('/').collect();
+    let valid = parts.len() == 3
+        && parts[0] == "imagenes"
+        && matches!(parts[1], "Telegram" | "Stickers")
+        && !parts[2].is_empty()
+        && !parts[2].starts_with('.')
+        && parts[2] != "..";
+    if !valid {
+        return Err("Grupo de stickers no válido.".to_string());
+    }
+    let kind = if parts[1] == "Telegram" {
+        "telegram"
+    } else {
+        "custom"
+    };
+    let directory = library_root()
+        .join("imagenes")
+        .join(parts[1])
+        .join(parts[2]);
+    Ok((directory, kind))
+}
+
+fn sticker_group_view(folder: &str, directory: &Path, kind: &str) -> StickerGroupView {
+    let manifest = load_telegram_manifest(directory);
+    let name = folder
+        .rsplit('/')
+        .next()
+        .unwrap_or("Grupo")
+        .to_string();
+    let title = manifest
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| name.clone());
+    let cover_path = manifest
+        .cover
+        .as_deref()
+        .filter(|file| {
+            !file.is_empty()
+                && !file.contains('/')
+                && !file.contains('\\')
+                && !file.starts_with("..")
+        })
+        .map(|file| directory.join(file))
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().to_string());
+    StickerGroupView {
+        folder: folder.to_string(),
+        name,
+        title,
+        cover_path,
+        kind: kind.to_string(),
+    }
+}
+
+#[tauri::command]
+fn sticker_groups_list() -> Result<Vec<StickerGroupView>, String> {
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    let mut groups = Vec::new();
+    for (subdir, kind) in [("Telegram", "telegram"), ("Stickers", "custom")] {
+        let base = root.join("imagenes").join(subdir);
+        fs::create_dir_all(&base).map_err(|error| error.to_string())?;
+        let entries = fs::read_dir(&base).map_err(|error| error.to_string())?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let folder = format!("imagenes/{subdir}/{name}");
+            groups.push(sticker_group_view(&folder, &path, kind));
+        }
+    }
+    groups.sort_by(|left, right| {
+        left.title
+            .to_lowercase()
+            .cmp(&right.title.to_lowercase())
+            .then_with(|| left.folder.cmp(&right.folder))
+    });
+    Ok(groups)
+}
+
+#[tauri::command]
+fn sticker_group_create(name: String) -> Result<StickerGroupView, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Escribe un nombre para el grupo.".to_string());
+    }
+    let clean = sanitize_filename_part(trimmed);
+    let base_name: String = if clean.is_empty() {
+        "Grupo".to_string()
+    } else {
+        clean.chars().take(60).collect::<String>().trim().to_string()
+    };
+    let root = library_root();
+    library_ensure_dirs(&root)?;
+    let base_dir = root.join("imagenes").join("Stickers");
+    fs::create_dir_all(&base_dir).map_err(|error| error.to_string())?;
+    let mut folder_name = base_name.clone();
+    let mut suffix = 2usize;
+    while base_dir.join(&folder_name).exists() {
+        folder_name = format!("{base_name}-{suffix}");
+        suffix += 1;
+    }
+    let directory = base_dir.join(&folder_name);
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let manifest = TelegramPackManifest {
+        title: Some(trimmed.to_string()),
+        ..Default::default()
+    };
+    save_telegram_manifest(&directory, &manifest)?;
+    let folder = format!("imagenes/Stickers/{folder_name}");
+    Ok(sticker_group_view(&folder, &directory, "custom"))
+}
+
+#[tauri::command]
+fn sticker_group_rename(folder: String, name: String) -> Result<StickerGroupView, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Escribe un nombre para el grupo.".to_string());
+    }
+    let (directory, kind) = sticker_group_location(&folder)?;
+    if !directory.is_dir() {
+        return Err("El grupo de stickers ya no existe.".to_string());
+    }
+    let mut manifest = load_telegram_manifest(&directory);
+    manifest.title = Some(trimmed.to_string());
+    save_telegram_manifest(&directory, &manifest)?;
+    Ok(sticker_group_view(&folder, &directory, kind))
+}
+
+#[tauri::command]
+fn sticker_group_set_cover(
+    folder: String,
+    source_path: Option<String>,
+) -> Result<StickerGroupView, String> {
+    let (directory, kind) = sticker_group_location(&folder)?;
+    if !directory.is_dir() {
+        return Err("El grupo de stickers ya no existe.".to_string());
+    }
+    let mut manifest = load_telegram_manifest(&directory);
+    if let Some(old) = manifest.cover.take()
+        && !old.is_empty()
+        && !old.contains('/')
+        && !old.contains('\\')
+    {
+        let previous = directory.join(old);
+        if previous.is_file() {
+            let _ = fs::remove_file(previous);
+        }
+    }
+    let source = source_path
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(source) = source {
+        let source = PathBuf::from(source);
+        if !source.is_file() {
+            return Err("La imagen elegida para el grupo no existe.".to_string());
+        }
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "apng"
+        ) {
+            return Err(
+                "Formato de imagen no admitido. Usa PNG, JPG, WebP, GIF, SVG o APNG."
+                    .to_string(),
+            );
+        }
+        let file_name = format!(".vc-sticker-cover.{extension}");
+        let destination = directory.join(&file_name);
+        if destination.exists() {
+            let _ = fs::remove_file(&destination);
+        }
+        fs::copy(&source, &destination).map_err(|error| error.to_string())?;
+        manifest.cover = Some(file_name);
+    }
+    save_telegram_manifest(&directory, &manifest)?;
+    Ok(sticker_group_view(&folder, &directory, kind))
+}
+
+#[tauri::command]
+fn sticker_group_add_content(
+    folder: String,
+    paths: Vec<String>,
+) -> Result<StickerGroupAddResult, String> {
+    let (directory, _) = sticker_group_location(&folder)?;
+    if !directory.is_dir() {
+        return Err("El grupo de stickers ya no existe.".to_string());
+    }
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let temporary_dir =
+        std::env::temp_dir().join(format!("vc-sticker-group-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&temporary_dir).map_err(|error| error.to_string())?;
+    let mut added = 0usize;
+    let mut errors = Vec::new();
+    for (position, raw) in paths.into_iter().enumerate() {
+        let source = PathBuf::from(raw.trim());
+        let label = source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("archivo")
+            .to_string();
+        if !source.is_file() {
+            errors.push(format!("{label}: el archivo no existe."));
+            continue;
+        }
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let needs_conversion = matches!(extension.as_str(), "tgs" | "webm");
+        let (prepared, final_extension) = if needs_conversion {
+            let converted = temporary_dir.join(format!("sticker-{position}.webp"));
+            match vc_core::telegram::convert_sticker_to_webp(&source, &converted) {
+                Ok(()) => (converted, "webp".to_string()),
+                Err(error) => {
+                    errors.push(format!("{label}: {error}"));
+                    continue;
+                }
+            }
+        } else if matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "apng" | "svg"
+        ) {
+            (source.clone(), extension)
+        } else {
+            errors.push(format!(
+                "{label}: formato no admitido. Usa PNG, JPG, WebP, GIF, APNG, SVG, TGS o WebM."
+            ));
+            continue;
+        };
+        let stem = source
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .map(sanitize_filename_part)
+            .unwrap_or_default();
+        let stem: String = if stem.is_empty() {
+            "sticker".to_string()
+        } else {
+            stem.chars().take(40).collect()
+        };
+        let mut file_name = format!("custom-{stem}.{final_extension}");
+        let mut suffix = 2usize;
+        while directory.join(&file_name).exists() {
+            file_name = format!("custom-{stem}-{suffix}.{final_extension}");
+            suffix += 1;
+        }
+        let destination = directory.join(&file_name);
+        let result = if needs_conversion {
+            telegram_replace_file(&prepared, &destination)
+        } else {
+            fs::copy(&prepared, &destination).map(|_| ())
+        };
+        match result {
+            Ok(()) => added += 1,
+            Err(error) => errors.push(format!("{label}: {error}")),
+        }
+    }
+    let _ = fs::remove_dir_all(&temporary_dir);
+    Ok(StickerGroupAddResult { added, errors })
 }
 
 fn telegram_sticker_file_name(index: usize, emoji: &str, extension: &str) -> String {
@@ -464,6 +1024,7 @@ fn telegram_import_blocking(
     let relative_folder = format!("imagenes/Telegram/{folder_name}");
     let destination_dir = root.join("imagenes").join("Telegram").join(&folder_name);
     fs::create_dir_all(&destination_dir).map_err(|error| error.to_string())?;
+    let mut manifest = load_telegram_manifest(&destination_dir);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_nanos())
@@ -473,7 +1034,10 @@ fn telegram_import_blocking(
     fs::create_dir_all(&temporary_dir).map_err(|error| error.to_string())?;
     let total = selected.len();
     let mut imported = 0usize;
+    let mut skipped = 0usize;
     let mut errors = Vec::new();
+    let mut imported_indices = Vec::new();
+    let mut skipped_indices = Vec::new();
     for (position, sticker_index) in selected.iter().enumerate() {
         let sticker = &set.stickers[*sticker_index];
         let label = if sticker.emoji.trim().is_empty() {
@@ -481,9 +1045,43 @@ fn telegram_import_blocking(
         } else {
             format!("{} #{}", sticker.emoji, sticker_index + 1)
         };
-        match import_telegram_sticker(&token, sticker, &temporary_dir, &destination_dir) {
-            Ok(_) => imported += 1,
-            Err(error) => errors.push(format!("{label}: {error}")),
+        if let Some(existing) =
+            telegram_imported_file_name(&destination_dir, &manifest, sticker)
+        {
+            // Si ya estaba en la Biblioteca no se vuelve a descargar ni a
+            // sobrescribir; solo se completa el manifiesto si era un import antiguo.
+            let _ = telegram_register_imported_sticker(
+                &destination_dir,
+                &mut manifest,
+                &set.name,
+                sticker,
+                existing,
+            );
+            skipped += 1;
+            skipped_indices.push(sticker.index);
+        } else {
+            match import_telegram_sticker(&token, sticker, &temporary_dir, &destination_dir) {
+                Ok(path) => {
+                    let file_name = path
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Err(error) = telegram_register_imported_sticker(
+                        &destination_dir,
+                        &mut manifest,
+                        &set.name,
+                        sticker,
+                        file_name,
+                    ) {
+                        errors.push(format!("{label}: no se pudo guardar el registro: {error}"));
+                    } else {
+                        imported += 1;
+                        imported_indices.push(sticker.index);
+                    }
+                }
+                Err(error) => errors.push(format!("{label}: {error}")),
+            }
         }
         let _ = app.emit(
             "telegram-import-progress",
@@ -497,9 +1095,12 @@ fn telegram_import_blocking(
     let _ = fs::remove_dir_all(&temporary_dir);
     Ok(TelegramImportResult {
         imported,
+        skipped,
         failed: errors.len(),
         folder: relative_folder,
         errors,
+        imported_indices,
+        skipped_indices,
     })
 }
 
@@ -610,6 +1211,14 @@ impl PreviewState {
     }
 }
 
+struct ActiveRecording {
+    id: String,
+    child: Child,
+    path: PathBuf,
+    #[allow(dead_code)]
+    started_at_ms: u64,
+}
+
 #[derive(Default)]
 struct AppState {
     catalog: Mutex<Option<EncoderCatalog>>,
@@ -620,6 +1229,109 @@ struct AppState {
     source_profiles: Mutex<HashMap<String, vc_core::quality::SourceProfile>>,
     /// Reparto de GPU y CPU entre trabajos simultáneos.
     lanes: Arc<Lanes>,
+    /// Codificaciones idénticas que se reutilizan dentro de la sesión.
+    shared_encodes: Arc<SharedEncodes>,
+    /// Grabación de micrófono activa en Estudio.
+    recordings: Mutex<Option<ActiveRecording>>,
+}
+
+/// Codificaciones idénticas (misma orden de FFmpeg salvo la salida, misma
+/// fuente sin cambios) dentro de la sesión. Instagram, TikTok y Facebook
+/// comparten especificación: en un lote se codifica una vez y se copia.
+#[derive(Default)]
+struct SharedEncodes {
+    entries: Mutex<HashMap<u64, SharedEncodeState>>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Clone)]
+enum SharedEncodeState {
+    Running,
+    Done { path: PathBuf, size: u64 },
+}
+
+/// Reserva de una codificación compartida: si el trabajo no la completa
+/// (error, cancelación), la libera para que otro la haga.
+struct SharedEncodeClaim {
+    shared: Arc<SharedEncodes>,
+    key: u64,
+    completed: bool,
+}
+
+impl SharedEncodeClaim {
+    fn complete(mut self, path: PathBuf) {
+        let size = fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
+        self.shared
+            .entries
+            .lock()
+            .unwrap()
+            .insert(self.key, SharedEncodeState::Done { path, size });
+        self.completed = true;
+        self.shared.changed.notify_all();
+    }
+}
+
+impl Drop for SharedEncodeClaim {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.shared.entries.lock().unwrap().remove(&self.key);
+            self.shared.changed.notify_all();
+        }
+    }
+}
+
+impl SharedEncodes {
+    /// `Some(ruta)` si ya existe el mismo archivo; `None` si este trabajo debe
+    /// codificar (y queda reservado). Espera si otro lo está codificando.
+    fn claim(
+        self: &Arc<Self>,
+        key: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Result<PathBuf, SharedEncodeClaim>, JobError> {
+        let mut entries = self.entries.lock().unwrap();
+        loop {
+            match entries.get(&key).cloned() {
+                Some(SharedEncodeState::Running) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(JobError::Cancelled);
+                    }
+                    entries = self
+                        .changed
+                        .wait_timeout(entries, std::time::Duration::from_millis(250))
+                        .unwrap()
+                        .0;
+                }
+                Some(SharedEncodeState::Done { path, size })
+                    if fs::metadata(&path).is_ok_and(|metadata| metadata.len() == size) =>
+                {
+                    return Ok(Ok(path));
+                }
+                _ => {
+                    entries.insert(key, SharedEncodeState::Running);
+                    return Ok(Err(SharedEncodeClaim {
+                        shared: self.clone(),
+                        key,
+                        completed: false,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+/// Clave de una codificación: argumentos sin la salida (el último), binario y
+/// fuente con su tamaño y fecha.
+fn shared_encode_key(args: &[String], binary: &str, input: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let (_, without_output) = args.split_last()?;
+    let metadata = fs::metadata(input).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    without_output.hash(&mut hasher);
+    binary.hash(&mut hasher);
+    input.hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    metadata.modified().ok()?.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// Recurso que ocupa la codificación de un trabajo.
@@ -1953,6 +2665,83 @@ async fn analyze_audio_loudness(app: AppHandle, path: String) -> Result<AudioLou
         .map_err(|error| error.to_string())?
 }
 
+#[tauri::command]
+async fn analyze_studio_clip_loudness(
+    app: AppHandle,
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+    speed: f64,
+    fx: AudioFx,
+) -> Result<AudioLoudness, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_studio_clip_loudness_blocking(&app, &path, start_sec, duration_sec, speed, &fx)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn analyze_studio_clip_loudness_blocking(
+    app: &AppHandle,
+    path: &str,
+    start_sec: f64,
+    duration_sec: f64,
+    speed: f64,
+    fx: &AudioFx,
+) -> Result<AudioLoudness, String> {
+    let directory = cache_dir(app, "analysis")?;
+    let fx_key = serde_json::to_string(fx).map_err(|error| error.to_string())?;
+    let key = artifact_key(
+        path,
+        &format!(
+            "clip-loudness-v1:{start_sec:.3}:{duration_sec:.3}:{speed:.4}:{fx_key}"
+        ),
+    )?;
+    let cache_path = directory.join(format!("{key}.json"));
+    if let Some(cached) = read_json_cache::<AudioLoudness>(&cache_path) {
+        return Ok(cached);
+    }
+    let loudness = measure_studio_clip_loudness(path, start_sec, duration_sec, speed, fx)
+        .map_err(|error| error.to_string())?;
+    let _ = write_json_cache(&cache_path, &loudness);
+    Ok(loudness)
+}
+
+#[tauri::command]
+async fn detect_audio_silences(
+    app: AppHandle,
+    path: String,
+    threshold_db: f64,
+    min_silence_sec: f64,
+) -> Result<Vec<AudioSilenceRange>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        detect_audio_silences_blocking(&app, &path, threshold_db, min_silence_sec)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn detect_audio_silences_blocking(
+    app: &AppHandle,
+    path: &str,
+    threshold_db: f64,
+    min_silence_sec: f64,
+) -> Result<Vec<AudioSilenceRange>, String> {
+    let directory = cache_dir(app, "analysis")?;
+    let key = artifact_key(
+        path,
+        &format!("silence-v1:{threshold_db:.1}:{min_silence_sec:.2}"),
+    )?;
+    let cache_path = directory.join(format!("{key}.json"));
+    if let Some(cached) = read_json_cache::<Vec<AudioSilenceRange>>(&cache_path) {
+        return Ok(cached);
+    }
+    let ranges = detect_audio_silences_core(path, threshold_db, min_silence_sec)
+        .map_err(|error| error.to_string())?;
+    let _ = write_json_cache(&cache_path, &ranges);
+    Ok(ranges)
+}
+
 fn analyze_audio_loudness_blocking(app: &AppHandle, path: &str) -> Result<AudioLoudness, String> {
     let directory = cache_dir(app, "analysis")?;
     let key = artifact_key(path, "loudness-v1")?;
@@ -2092,11 +2881,15 @@ fn render_audio_preview_blocking(
 /// lado, devuelve el original: la app nunca convierte desde la copia de baja
 /// resolución.
 #[tauri::command]
-fn probe_media(path: String) -> Result<MediaInfo, String> {
-    let resolution = vc_core::resolve_master(&path);
-    let mut info = probe_media_core(&resolution.master).map_err(|error| error.to_string())?;
-    info.source_note = vc_core::quality::resolution_note(&resolution, Some(&info));
-    Ok(info)
+async fn probe_media(path: String) -> Result<MediaInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolution = vc_core::resolve_master(&path);
+        let mut info = probe_media_core(&resolution.master).map_err(|error| error.to_string())?;
+        info.source_note = vc_core::quality::resolution_note(&resolution, Some(&info));
+        Ok(info)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Análisis de la fuente para las mejoras automáticas (en caché por archivo).
@@ -2136,8 +2929,12 @@ fn resolve_input(input: &str) -> String {
 }
 
 #[tauri::command]
-fn probe_audio(path: String) -> Result<AudioFileInfo, String> {
-    probe_audio_core(path).map_err(|error| error.to_string())
+async fn probe_audio(path: String) -> Result<AudioFileInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        probe_audio_core(path).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn thumbnail_ffmpeg_candidates(path: &str) -> Vec<PathBuf> {
@@ -2155,62 +2952,70 @@ fn thumbnail_ffmpeg_candidates(path: &str) -> Vec<PathBuf> {
 }
 
 #[tauri::command]
-fn generate_thumbnail(path: String) -> Result<String, String> {
-    let candidates = thumbnail_ffmpeg_candidates(&path);
-    let mut last_error = "FFmpeg no encontrado".to_string();
-    for ffmpeg in candidates {
-        let result =
-            thumbnail_at(&ffmpeg, &path, "0.5").or_else(|_| thumbnail_at(&ffmpeg, &path, "0"));
-        match result {
-            Ok(bytes) if !bytes.is_empty() => {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-                return Ok(format!("data:image/jpeg;base64,{encoded}"));
+async fn generate_thumbnail(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidates = thumbnail_ffmpeg_candidates(&path);
+        let mut last_error = "FFmpeg no encontrado".to_string();
+        for ffmpeg in candidates {
+            let result = thumbnail_at(&ffmpeg, &path, "0.5")
+                .or_else(|_| thumbnail_at(&ffmpeg, &path, "0"));
+            match result {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    return Ok(format!("data:image/jpeg;base64,{encoded}"));
+                }
+                Ok(_) => {}
+                Err(error) => last_error = error,
             }
-            Ok(_) => {}
-            Err(error) => last_error = error,
         }
-    }
-    Err(format!("No se pudo generar la miniatura: {last_error}"))
+        Err(format!("No se pudo generar la miniatura: {last_error}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn generate_image_thumbnail(path: String) -> Result<String, String> {
-    let candidates = thumbnail_ffmpeg_candidates(&path);
-    let mut last_error = "FFmpeg no encontrado".to_string();
-    for ffmpeg in candidates {
-        let output = Command::new(&ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                &path,
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=480:-2:flags=lanczos,format=rgba",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "-",
-            ])
-            .output();
-        match output {
-            Ok(output) if output.status.success() && !output.stdout.is_empty() => {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(output.stdout);
-                return Ok(format!("data:image/png;base64,{encoded}"));
-            }
-            Ok(output) => {
-                let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                if !message.is_empty() {
-                    last_error = message;
+async fn generate_image_thumbnail(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidates = thumbnail_ffmpeg_candidates(&path);
+        let mut last_error = "FFmpeg no encontrado".to_string();
+        for ffmpeg in candidates {
+            let output = Command::new(&ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    &path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2:flags=lanczos,format=rgba",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "-",
+                ])
+                .output();
+            match output {
+                Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(output.stdout);
+                    return Ok(format!("data:image/png;base64,{encoded}"));
                 }
+                Ok(output) => {
+                    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    if !message.is_empty() {
+                        last_error = message;
+                    }
+                }
+                Err(error) => last_error = error.to_string(),
             }
-            Err(error) => last_error = error.to_string(),
         }
-    }
-    Err(last_error)
+        Err(last_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[derive(Clone, Serialize)]
@@ -2221,28 +3026,32 @@ struct CustomFontInfo {
 }
 
 #[tauri::command]
-fn load_custom_font(path: String) -> Result<CustomFontInfo, String> {
-    let family = vc_core::font_family_name(&path).map_err(|error| error.to_string())?;
-    let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
-    if metadata.len() > 25 * 1024 * 1024 {
-        return Err("La fuente es demasiado grande (máximo 25 MB).".to_string());
-    }
-    let bytes = fs::read(&path).map_err(|error| error.to_string())?;
-    let extension = Path::new(&path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase())
-        .unwrap_or_default();
-    let mime = match extension.as_str() {
-        "otf" => "font/otf",
-        "ttc" => "font/collection",
-        _ => "font/ttf",
-    };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(CustomFontInfo {
-        family,
-        data_url: format!("data:{mime};base64,{encoded}"),
+async fn load_custom_font(path: String) -> Result<CustomFontInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let family = vc_core::font_family_name(&path).map_err(|error| error.to_string())?;
+        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+        if metadata.len() > 25 * 1024 * 1024 {
+            return Err("La fuente es demasiado grande (máximo 25 MB).".to_string());
+        }
+        let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+        let extension = Path::new(&path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match extension.as_str() {
+            "otf" => "font/otf",
+            "ttc" => "font/collection",
+            _ => "font/ttf",
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(CustomFontInfo {
+            family,
+            data_url: format!("data:{mime};base64,{encoded}"),
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Contenido de una LUT `.cube` para aplicarla en la vista previa del Editor.
@@ -2609,8 +3418,13 @@ fn thumbnail_at_filter(
 }
 
 #[tauri::command]
-fn detect_encoders(state: State<AppState>) -> Result<EncoderCatalog, String> {
-    catalog_for(state.inner())
+async fn detect_encoders(app: AppHandle) -> Result<EncoderCatalog, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        catalog_for(state.inner())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2620,55 +3434,68 @@ fn list_presets() -> Result<Vec<vc_core::Preset>, String> {
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn plan_encode(
-    state: State<AppState>,
+async fn plan_encode(
+    app: AppHandle,
     input: String,
     preset_id: String,
     quality: QualityMode,
     fill: FillMode,
     orientation: Option<Orientation>,
     trim: Option<TrimRange>,
+    crop_focus: Option<CropFocus>,
     encoder_override: Option<String>,
     speed: Option<SpeedMode>,
 ) -> Result<EncodePlan, String> {
-    let resolution = vc_core::resolve_master(&input);
-    let input = resolution.master.to_string_lossy().to_string();
-    let info = probe_media_core(&input).map_err(|error| error.to_string())?;
-    let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
-    let catalog = catalog_for(state.inner())?;
-    let settings = state.settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let resolution = vc_core::resolve_master(&input);
+        let input = resolution.master.to_string_lossy().to_string();
+        let info = probe_media_core(&input).map_err(|error| error.to_string())?;
+        let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
+        let catalog = catalog_for(state.inner())?;
+        let settings = state.settings.lock().unwrap().clone();
 
-    fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
-    let output = unique_output_path(&input, &preset.id, &settings.output_dir);
-    let watermark_active = settings.watermark.is_active();
-    let options = PlanOptions {
-        quality,
-        fill,
-        orientation,
-        trim,
-        encoder_preference: if watermark_active {
-            EncoderPreference::Software
-        } else {
-            settings.encoder_preference
-        },
-        encoder_override: if watermark_active {
-            None
-        } else {
-            encoder_override
-        },
-        output,
-        speed: speed.unwrap_or(settings.speed),
-        enhance: settings.enhance,
-        source_profile: Some(source_profile_for(state.inner(), &catalog, &info, &settings.enhance)),
-    };
+        fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
+        let output = unique_output_path(&input, &preset.id, &settings.output_dir);
+        let watermark_active = settings.watermark.is_active();
+        let options = PlanOptions {
+            quality,
+            fill,
+            orientation,
+            trim,
+            crop_focus: crop_focus.unwrap_or_default(),
+            encoder_preference: if watermark_active {
+                EncoderPreference::Software
+            } else {
+                settings.encoder_preference
+            },
+            encoder_override: if watermark_active {
+                None
+            } else {
+                encoder_override
+            },
+            output,
+            speed: speed.unwrap_or(settings.speed),
+            enhance: settings.enhance,
+            source_profile: Some(source_profile_for(
+                state.inner(),
+                &catalog,
+                &info,
+                &settings.enhance,
+            )),
+            gpu_omit_cpu_filters: settings.gpu_omit_cpu_filters,
+        };
 
-    let mut plan =
-        plan_encode_core(&info, &preset, &options, &catalog).map_err(|error| error.to_string())?;
-    apply_plan_watermark(&mut plan, &settings);
-    if let Some(note) = vc_core::quality::resolution_note(&resolution, Some(&info)) {
-        plan.warnings.insert(0, note);
-    }
-    Ok(plan)
+        let mut plan =
+            plan_encode_core(&info, &preset, &options, &catalog).map_err(|error| error.to_string())?;
+        apply_plan_watermark(&mut plan, &settings);
+        if let Some(note) = vc_core::quality::resolution_note(&resolution, Some(&info)) {
+            plan.warnings.insert(0, note);
+        }
+        Ok(plan)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 enum AudioPrep {
@@ -3018,7 +3845,18 @@ fn run_quality_search_job(
         }
     };
     let mut note = |message: String| emit_note(message);
-    let result = vc_core::run_quality_search(plan, preset_kind, quality, work_dir, &mut run, &mut note);
+    // Resultados ya medidos para la misma fuente y ajustes: junto a las
+    // carpetas de trabajo de cada búsqueda.
+    let results_dir = work_dir.parent().map(|dir| dir.join("resultados"));
+    let result = vc_core::run_quality_search_cached(
+        plan,
+        preset_kind,
+        quality,
+        work_dir,
+        results_dir.as_deref(),
+        &mut run,
+        &mut note,
+    );
     let _ = fs::remove_dir_all(work_dir);
     if cancelled_during || cancelled.load(Ordering::SeqCst) {
         return Err(JobError::Cancelled);
@@ -3141,9 +3979,8 @@ fn prepare_voice_leveling(
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn start_encode(
+async fn start_encode(
     app: AppHandle,
-    state: State<AppState>,
     job_id: String,
     input: String,
     preset_id: String,
@@ -3151,12 +3988,53 @@ fn start_encode(
     fill: FillMode,
     orientation: Option<Orientation>,
     trim: Option<TrimRange>,
+    crop_focus: Option<CropFocus>,
     encoder_override: Option<String>,
     voice_leveling: Option<VoiceLevelPreset>,
     stabilization: Option<StabilizationSettings>,
     speed: Option<SpeedMode>,
     quality_search: Option<bool>,
 ) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        start_encode_blocking(
+            app,
+            job_id,
+            input,
+            preset_id,
+            quality,
+            fill,
+            orientation,
+            trim,
+            crop_focus,
+            encoder_override,
+            voice_leveling,
+            stabilization,
+            speed,
+            quality_search,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_encode_blocking(
+    app: AppHandle,
+    job_id: String,
+    input: String,
+    preset_id: String,
+    quality: QualityMode,
+    fill: FillMode,
+    orientation: Option<Orientation>,
+    trim: Option<TrimRange>,
+    crop_focus: Option<CropFocus>,
+    encoder_override: Option<String>,
+    voice_leveling: Option<VoiceLevelPreset>,
+    stabilization: Option<StabilizationSettings>,
+    speed: Option<SpeedMode>,
+    quality_search: Option<bool>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let input = resolve_input(&input);
     let info = probe_media_core(&input).map_err(|error| error.to_string())?;
     let preset = preset_by_id(&preset_id).map_err(|error| error.to_string())?;
@@ -3171,6 +4049,7 @@ fn start_encode(
         fill,
         orientation,
         trim,
+        crop_focus: crop_focus.unwrap_or_default(),
         encoder_preference: if watermark_active {
             EncoderPreference::Software
         } else {
@@ -3185,6 +4064,7 @@ fn start_encode(
         speed: speed.unwrap_or(settings.speed),
         enhance: settings.enhance,
         source_profile: Some(source_profile_for(state.inner(), &catalog, &info, &settings.enhance)),
+        gpu_omit_cpu_filters: settings.gpu_omit_cpu_filters,
     };
     let mut plan =
         plan_encode_core(&info, &preset, &options, &catalog).map_err(|error| error.to_string())?;
@@ -3446,8 +4326,15 @@ fn set_settings(
     state: State<AppState>,
     mut settings: Settings,
 ) -> Result<(), String> {
+    let existing = state.settings.lock().unwrap().clone();
     if settings.telegram_bot_token.is_none() {
-        settings.telegram_bot_token = state.settings.lock().unwrap().telegram_bot_token.clone();
+        settings.telegram_bot_token = existing.telegram_bot_token;
+    }
+    if settings.telegram_bot_username.is_none() {
+        settings.telegram_bot_username = existing.telegram_bot_username;
+    }
+    if settings.telegram_bot_name.is_none() {
+        settings.telegram_bot_name = existing.telegram_bot_name;
     }
     fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
     save_settings(&app, &settings)?;
@@ -3597,7 +4484,29 @@ fn run_encode_plan(
     let args =
         build_ffmpeg_args(&partial_plan).map_err(|error| JobError::Failed(error.to_string()))?;
     let binary = encode_binary(ffmpeg, &plan.encoder);
-    run_ffmpeg_job(
+    let shared = app.state::<AppState>().shared_encodes.clone();
+    let mut claim = None;
+    if let Some(key) = shared_encode_key(&args, &binary, &plan.input) {
+        match shared.claim(key, cancelled)? {
+            Ok(source) => {
+                let started = Instant::now();
+                copy_shared_output(&source, &plan.output)?;
+                let _ = app.emit(
+                    "encode-note",
+                    serde_json::json!({
+                        "jobId": job_id,
+                        "message": format!(
+                            "Mismo archivo que {}: se copia sin volver a codificar.",
+                            source.file_name().unwrap_or_default().to_string_lossy()
+                        )
+                    }),
+                );
+                return Ok(done_payload(job_id, &plan.output, started));
+            }
+            Err(reserved) => claim = Some(reserved),
+        }
+    }
+    let result = run_ffmpeg_job(
         app,
         job_id,
         &args,
@@ -3608,7 +4517,28 @@ fn run_encode_plan(
         pid_slot,
         &binary,
         &[],
-    )
+    );
+    if let (Ok(_), Some(claim)) = (&result, claim) {
+        claim.complete(PathBuf::from(&plan.output));
+    }
+    result
+}
+
+/// Copia una salida ya codificada (vía `.part` y renombrado, como una
+/// codificación normal).
+fn copy_shared_output(source: &Path, output: &str) -> Result<(), JobError> {
+    if let Some(parent) = Path::new(output).parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| JobError::Failed(format!("no se pudo crear la carpeta: {error}")))?;
+    }
+    let partial = partial_path(output);
+    fs::copy(source, &partial).map_err(|error| {
+        let _ = fs::remove_file(&partial);
+        JobError::Failed(format!("no se pudo copiar el archivo ya codificado: {error}"))
+    })?;
+    let _ = fs::remove_file(output);
+    fs::rename(&partial, output)
+        .map_err(|error| JobError::Failed(format!("no se pudo mover el archivo final: {error}")))
 }
 
 /// Ejecuta FFmpeg en segundo plano con progreso, cancelación y renombrado atómico.
@@ -3812,7 +4742,14 @@ fn save_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     }
 
     let raw = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
-    fs::write(path, raw).map_err(|error| error.to_string())
+    fs::write(&path, raw).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // El archivo puede contener el token del bot de Telegram.
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn queue_file_path(app: &AppHandle) -> Option<PathBuf> {
@@ -3908,6 +4845,291 @@ fn studio_save(app: AppHandle, state: String) -> Result<(), String> {
         return Err("no se pudo resolver la carpeta de configuración".to_string());
     };
     state_save_to_path(&path, &state)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioInputDevice {
+    id: String,
+    label: String,
+    is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioRecordingStart {
+    id: String,
+    path: String,
+    started_at_ms: u64,
+    sample_rate: u32,
+    channels: u32,
+}
+
+fn ffmpeg_has_input_device(name: &str) -> bool {
+    let Some(ffmpeg) = vc_core::util::ffmpeg_bin() else {
+        return false;
+    };
+    let Ok(output) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-devices"])
+        .output()
+    else {
+        return false;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.lines().any(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .is_some_and(|value| value == name)
+    })
+}
+
+fn audio_input_devices() -> Vec<AudioInputDevice> {
+    let pulse_supported = ffmpeg_has_input_device("pulse");
+    let alsa_supported = ffmpeg_has_input_device("alsa");
+    let mut devices = Vec::new();
+    if pulse_supported {
+        let default_name = Command::new("pactl")
+            .args(["get-default-source"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .filter(|name| !name.is_empty());
+        if let Ok(output) = Command::new("pactl")
+            .args(["list", "short", "sources"])
+            .output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let mut parts = line.split_whitespace();
+                let _index = parts.next();
+                let Some(name) = parts.next() else {
+                    continue;
+                };
+                if name.ends_with(".monitor") {
+                    continue;
+                }
+                devices.push(AudioInputDevice {
+                    id: format!("pulse:{name}"),
+                    label: name.to_string(),
+                    is_default: default_name.as_deref() == Some(name),
+                });
+            }
+        }
+        if devices.is_empty() {
+            devices.push(AudioInputDevice {
+                id: "pulse:default".to_string(),
+                label: "Entrada predeterminada (PulseAudio)".to_string(),
+                is_default: true,
+            });
+        }
+    }
+    if devices.is_empty() && alsa_supported {
+        devices.push(AudioInputDevice {
+            id: "alsa:default".to_string(),
+            label: "Entrada predeterminada (ALSA)".to_string(),
+            is_default: true,
+        });
+    }
+    if !devices.is_empty() && !devices.iter().any(|device| device.is_default) {
+        if let Some(first) = devices.first_mut() {
+            first.is_default = true;
+        }
+    }
+    devices
+}
+
+#[tauri::command]
+fn list_audio_inputs() -> Result<Vec<AudioInputDevice>, String> {
+    Ok(audio_input_devices())
+}
+
+#[tauri::command]
+fn start_audio_recording(
+    app: AppHandle,
+    state: State<AppState>,
+    device_id: Option<String>,
+) -> Result<StudioRecordingStart, String> {
+    let ffmpeg =
+        vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
+    let mut guard = state.recordings.lock().unwrap();
+    if guard.is_some() {
+        return Err("Ya hay una grabación en curso.".to_string());
+    }
+    let devices = audio_input_devices();
+    if devices.is_empty() {
+        return Err(
+            "No hay entradas de audio disponibles (FFmpeg necesita soporte pulse o alsa)."
+                .to_string(),
+        );
+    }
+    let selected = device_id
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            devices
+                .iter()
+                .find(|device| device.is_default)
+                .or_else(|| devices.first())
+                .map(|device| device.id.clone())
+                .unwrap_or_else(|| "pulse:default".to_string())
+        });
+    let (backend, device) = match selected.split_once(':') {
+        Some((backend @ ("pulse" | "alsa"), value)) if !value.is_empty() => (backend, value),
+        _ => return Err(format!("Dispositivo de entrada no válido: {selected}")),
+    };
+    let base = app
+        .path()
+        .app_data_dir()
+        .or_else(|_| app.path().app_cache_dir())
+        .map_err(|error| error.to_string())?;
+    let directory = base.join("recordings");
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let started_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let mut path = directory.join(format!("rec-{started_at_ms}.wav"));
+    let mut index = 1;
+    while path.exists() {
+        path = directory.join(format!("rec-{started_at_ms}-{index}.wav"));
+        index += 1;
+    }
+    let mut child = Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            backend,
+            "-i",
+            device,
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("No se pudo iniciar la grabación: {error}"))?;
+    // Si FFmpeg falla al abrir el dispositivo, avisar antes de mostrar "REC".
+    thread::sleep(Duration::from_millis(180));
+    if let Ok(Some(status)) = child.try_wait() {
+        let mut stderr = String::new();
+        if let Some(mut handle) = child.stderr.take() {
+            let _ = handle.read_to_string(&mut stderr);
+        }
+        let _ = fs::remove_file(&path);
+        let message = stderr.trim().to_string();
+        return Err(if message.is_empty() {
+            format!("No se pudo iniciar la grabación ({status}).")
+        } else {
+            message
+        });
+    }
+    let id = format!("rec-{started_at_ms}-{index}");
+    let path_string = path.to_string_lossy().to_string();
+    *guard = Some(ActiveRecording {
+        id: id.clone(),
+        child,
+        path,
+        started_at_ms,
+    });
+    Ok(StudioRecordingStart {
+        id,
+        path: path_string,
+        started_at_ms,
+        sample_rate: 48_000,
+        channels: 2,
+    })
+}
+
+#[tauri::command]
+fn stop_audio_recording(state: State<AppState>, id: String) -> Result<AudioFileInfo, String> {
+    let mut guard = state.recordings.lock().unwrap();
+    let Some(mut active) = guard.take() else {
+        return Err("No hay una grabación en curso.".to_string());
+    };
+    if active.id != id {
+        *guard = Some(active);
+        return Err("La grabación indicada no está activa.".to_string());
+    }
+    drop(guard);
+    let path = active.path.clone();
+    if let Some(mut stdin) = active.child.stdin.take() {
+        let _ = stdin.write_all(b"q\n");
+        let _ = stdin.flush();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut success = false;
+    let mut exited = false;
+    loop {
+        match active.child.try_wait() {
+            Ok(Some(status)) => {
+                success = status.success();
+                exited = true;
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(40));
+            }
+            _ => break,
+        }
+    }
+    if !exited {
+        let _ = active.child.kill();
+        success = active
+            .child
+            .wait()
+            .map(|status| status.success())
+            .unwrap_or(false);
+    }
+    let mut stderr = String::new();
+    if let Some(mut handle) = active.child.stderr.take() {
+        let _ = handle.read_to_string(&mut stderr);
+    }
+    if !success || !path.is_file() {
+        let _ = fs::remove_file(&path);
+        let message = stderr.trim().to_string();
+        return Err(if message.is_empty() {
+            "No se pudo guardar la grabación.".to_string()
+        } else {
+            message
+        });
+    }
+    let info = probe_audio_core(&path).map_err(|error| error.to_string())?;
+    if info.duration_sec <= 0.05 {
+        let _ = fs::remove_file(&path);
+        return Err("La grabación es demasiado corta.".to_string());
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+fn cancel_audio_recording(state: State<AppState>, id: String) -> Result<(), String> {
+    let mut guard = state.recordings.lock().unwrap();
+    let Some(mut active) = guard.take() else {
+        return Ok(());
+    };
+    if active.id != id {
+        *guard = Some(active);
+        return Ok(());
+    }
+    drop(guard);
+    let _ = active.child.kill();
+    let _ = active.child.wait();
+    let _ = fs::remove_file(&active.path);
+    Ok(())
 }
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -4968,9 +6190,8 @@ fn start_studio_export(
 }
 
 #[tauri::command]
-fn analyze_vmaf(
+async fn analyze_vmaf(
     app: AppHandle,
-    state: State<AppState>,
     job_id: String,
     input: String,
     output: String,
@@ -4978,7 +6199,37 @@ fn analyze_vmaf(
     fill: FillMode,
     orientation: Option<Orientation>,
     trim: Option<TrimRange>,
+    crop_focus: Option<CropFocus>,
 ) -> Result<VmafResultPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_vmaf_blocking(
+            app,
+            job_id,
+            input,
+            output,
+            preset_id,
+            fill,
+            orientation,
+            trim,
+            crop_focus,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn analyze_vmaf_blocking(
+    app: AppHandle,
+    job_id: String,
+    input: String,
+    output: String,
+    preset_id: String,
+    fill: FillMode,
+    orientation: Option<Orientation>,
+    trim: Option<TrimRange>,
+    crop_focus: Option<CropFocus>,
+) -> Result<VmafResultPayload, String> {
+    let state = app.state::<AppState>();
     let cancelled = Arc::new(AtomicBool::new(false));
     let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
     state.jobs.lock().unwrap().insert(
@@ -5007,12 +6258,14 @@ fn analyze_vmaf(
             fill,
             orientation,
             trim,
+            crop_focus: crop_focus.unwrap_or_default(),
             encoder_preference: settings.encoder_preference,
             encoder_override: None,
             output: PathBuf::from(&output),
             speed: settings.speed,
             enhance: settings.enhance,
             source_profile: Some(source_profile_for(state.inner(), &catalog, &info, &settings.enhance)),
+            gpu_omit_cpu_filters: settings.gpu_omit_cpu_filters,
         };
         let plan = plan_encode_core(&info, &preset, &options, &catalog)
             .map_err(|error| error.to_string())?;
@@ -6127,6 +7380,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             start_media_server()?;
             let settings = load_settings(app.handle());
@@ -6137,6 +7391,8 @@ pub fn run() {
                 preview: Arc::new(PreviewState::default()),
                 source_profiles: Mutex::new(HashMap::new()),
                 lanes: Arc::new(Lanes::default()),
+                shared_encodes: Arc::new(SharedEncodes::default()),
+                recordings: Mutex::new(None),
             });
 
             Ok(())
@@ -6174,6 +7430,12 @@ pub fn run() {
             read_studio_preview,
             render_studio_handoff,
             start_studio_export,
+            analyze_studio_clip_loudness,
+            detect_audio_silences,
+            list_audio_inputs,
+            start_audio_recording,
+            stop_audio_recording,
+            cancel_audio_recording,
             scan_video_folder,
             scan_audio_folder,
             scan_image_folder,
@@ -6197,9 +7459,18 @@ pub fn run() {
             suggest_auto_color,
             list_builtin_stickers,
             telegram_get_token,
+            telegram_connection_status,
+            telegram_connect,
+            telegram_disconnect,
+            open_telegram_botfather,
             telegram_forget_token,
             telegram_list_stickers,
             telegram_import_stickers,
+            sticker_groups_list,
+            sticker_group_create,
+            sticker_group_rename,
+            sticker_group_set_cover,
+            sticker_group_add_content,
             sticker_convert_file,
             analyze_vmaf,
             start_editor_export
@@ -6212,6 +7483,13 @@ pub fn run() {
             && let Some(state) = app_handle.try_state::<AppState>()
         {
             kill_all_jobs(state.inner());
+            if let Ok(mut guard) = state.recordings.lock()
+                && let Some(mut active) = guard.take()
+            {
+                let _ = active.child.kill();
+                let _ = active.child.wait();
+                let _ = fs::remove_file(&active.path);
+            }
         }
     });
 }
@@ -6219,6 +7497,45 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codificaciones_identicas_se_reutilizan() {
+        let dir = std::env::temp_dir().join(format!("vc-compartida-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("fuente.mp4");
+        fs::write(&input, b"fuente").unwrap();
+        let input = input.to_string_lossy().to_string();
+        let args = |output: &str| {
+            vec!["-i".to_string(), input.clone(), "-crf".to_string(), "16".to_string(), output.to_string()]
+        };
+        // La salida no cuenta; cualquier otro argumento sí.
+        let key = shared_encode_key(&args("/a/instagram.mp4"), "ffmpeg", &input).unwrap();
+        assert_eq!(shared_encode_key(&args("/a/tiktok.mp4"), "ffmpeg", &input), Some(key));
+        let mut other = args("/a/tiktok.mp4");
+        other[3] = "18".to_string();
+        assert_ne!(shared_encode_key(&other, "ffmpeg", &input), Some(key));
+
+        let shared = Arc::new(SharedEncodes::default());
+        let cancelled = AtomicBool::new(false);
+        // Falla (se suelta sin completar): el siguiente vuelve a codificar.
+        let first = shared.claim(key, &cancelled).ok().unwrap();
+        assert!(first.is_err());
+        drop(first);
+        let second = shared.claim(key, &cancelled).ok().unwrap();
+        let Err(claim) = second else { panic!("debía codificar") };
+        let output = dir.join("instagram.mp4");
+        fs::write(&output, b"codificado").unwrap();
+        claim.complete(output.clone());
+        match shared.claim(key, &cancelled).ok().unwrap() {
+            Ok(path) => assert_eq!(path, output),
+            Err(_) => panic!("debía reutilizar"),
+        }
+        // Si el archivo cambió (lo editaron o borraron), se vuelve a codificar.
+        fs::write(&output, b"otro contenido distinto").unwrap();
+        assert!(shared.claim(key, &cancelled).ok().unwrap().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn carriles_reparten_gpu_y_cpu() {
@@ -6536,6 +7853,8 @@ mod tests {
                     volume: 1.0,
                     muted: false,
                     solo: false,
+                    role: StudioTrackRole::Neutral,
+                    ducking: StudioDucking::default(),
                 },
                 StudioTrack {
                     id: "t2".into(),
@@ -6543,6 +7862,8 @@ mod tests {
                     volume: 0.5,
                     muted: true,
                     solo: false,
+                    role: StudioTrackRole::Neutral,
+                    ducking: StudioDucking::default(),
                 },
             ],
             clips: vec![
@@ -6662,6 +7983,82 @@ mod tests {
         assert!(response.contains("Access-Control-Allow-Origin: *"));
         assert!(response.contains("Content-Range: bytes 4-9/16"));
         assert!(response.ends_with("456789"));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn telegram_detecta_stickers_ya_importados() {
+        let directory =
+            std::env::temp_dir().join(format!("vc-telegram-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let sticker = vc_core::telegram::TelegramSticker {
+            index: 0,
+            file_id: "file-1".to_string(),
+            file_unique_id: "unique-1".to_string(),
+            emoji: "😀".to_string(),
+            width: 512,
+            height: 512,
+            is_animated: true,
+            is_video: false,
+            thumbnail_file_id: None,
+        };
+        let mut manifest = load_telegram_manifest(&directory);
+        assert!(telegram_imported_file_name(&directory, &manifest, &sticker).is_none());
+
+        // Import antiguo sin manifiesto: se detecta por el prefijo del nombre.
+        fs::write(directory.join("01 😀.webp"), b"webp").unwrap();
+        assert_eq!(
+            telegram_imported_file_name(&directory, &manifest, &sticker).as_deref(),
+            Some("01 😀.webp")
+        );
+        telegram_register_imported_sticker(
+            &directory,
+            &mut manifest,
+            "MiPack",
+            &sticker,
+            "01 😀.webp".to_string(),
+        )
+        .unwrap();
+        let reloaded = load_telegram_manifest(&directory);
+        assert_eq!(reloaded.pack_name, "MiPack");
+        assert!(reloaded.stickers.contains_key("unique-1"));
+        assert_eq!(
+            telegram_imported_file_name(&directory, &reloaded, &sticker).as_deref(),
+            Some("01 😀.webp")
+        );
+
+        // Si el usuario borra el archivo de la Biblioteca, se puede reimportar.
+        fs::remove_file(directory.join("01 😀.webp")).unwrap();
+        assert!(telegram_imported_file_name(&directory, &reloaded, &sticker).is_none());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn grupo_de_stickers_guarda_nombre_y_portada() {
+        let directory =
+            std::env::temp_dir().join(format!("vc-sticker-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(".vc-sticker-cover.png"), b"png").unwrap();
+        let manifest = TelegramPackManifest {
+            title: Some("Mis favoritos".to_string()),
+            cover: Some(".vc-sticker-cover.png".to_string()),
+            ..Default::default()
+        };
+        save_telegram_manifest(&directory, &manifest).unwrap();
+        let view = sticker_group_view("imagenes/Stickers/MisFavoritos", &directory, "custom");
+        assert_eq!(view.title, "Mis favoritos");
+        assert_eq!(view.kind, "custom");
+        assert!(
+            view.cover_path
+                .as_deref()
+                .is_some_and(|path| path.ends_with(".vc-sticker-cover.png"))
+        );
+
+        let loaded = load_telegram_manifest(&directory);
+        assert_eq!(loaded.title.as_deref(), Some("Mis favoritos"));
+        assert_eq!(loaded.cover.as_deref(), Some(".vc-sticker-cover.png"));
         let _ = fs::remove_dir_all(&directory);
     }
 }

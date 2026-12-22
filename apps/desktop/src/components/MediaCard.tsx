@@ -1,4 +1,5 @@
-import type { MediaInfo } from "../types";
+import type { CropFocus, MediaInfo } from "../types";
+import { cropGeometry } from "../lib/crop";
 import {
   formatBytes,
   formatDuration,
@@ -8,12 +9,19 @@ import {
 } from "../lib/format";
 import { IconPlay, IconVideo, IconX } from "./Icons";
 
+export type MediaCropPreview = {
+  focus: CropFocus;
+  targetWidth: number;
+  targetHeight: number;
+};
+
 type Props = {
   media: MediaInfo;
   thumbnail: string | null;
   onPreview: () => void;
   onRemove: () => void;
   disabled: boolean;
+  cropPreview?: MediaCropPreview | null;
 };
 
 export function MediaCard({
@@ -22,7 +30,22 @@ export function MediaCard({
   onPreview,
   onRemove,
   disabled,
+  cropPreview = null,
 }: Props) {
+  const crop = cropPreview
+    ? cropGeometry(
+        media.displayWidth,
+        media.displayHeight,
+        cropPreview.targetWidth,
+        cropPreview.targetHeight,
+        cropPreview.focus,
+      )
+    : null;
+  const showCrop = Boolean(crop?.axis);
+  const cropWidth = crop ? media.displayWidth * crop.widthFrac : 0;
+  const cropHeight = crop ? media.displayHeight * crop.heightFrac : 0;
+  const cropLeft = crop ? media.displayWidth * crop.left : 0;
+  const cropTop = crop ? media.displayHeight * crop.top : 0;
   const audio = media.audio
     ? `${media.audio.codec.toUpperCase()} · ${Math.round(media.audio.sampleRate / 1000)} kHz`
     : "Sin audio";
@@ -39,13 +62,42 @@ export function MediaCard({
 
   return (
     <section className="panel media-card">
-      <div className="media-thumb">
+      <div className={`media-thumb ${showCrop ? "is-crop-preview" : ""}`}>
         {thumbnail ? (
           <img src={thumbnail} alt="" />
         ) : (
           <div className="media-thumb-placeholder">
             <IconVideo size={38} />
           </div>
+        )}
+        {showCrop && crop && cropPreview && (
+          <>
+            <svg
+              className="media-crop-overlay"
+              viewBox={`0 0 ${Math.max(1, media.displayWidth)} ${Math.max(1, media.displayHeight)}`}
+              preserveAspectRatio="xMidYMid meet"
+              aria-hidden="true"
+            >
+              <path
+                d={`M0 0 H${media.displayWidth} V${media.displayHeight} H0 Z M${cropLeft} ${cropTop} H${cropLeft + cropWidth} V${cropTop + cropHeight} H${cropLeft} Z`}
+                fill="rgba(3, 5, 9, 0.62)"
+                fillRule="evenodd"
+              />
+              <rect
+                x={cropLeft}
+                y={cropTop}
+                width={cropWidth}
+                height={cropHeight}
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.92)"
+                strokeWidth={2}
+                vectorEffect="non-scaling-stroke"
+              />
+            </svg>
+            <span className="media-crop-badge">
+              Recorte {cropPreview.targetWidth}×{cropPreview.targetHeight}
+            </span>
+          </>
         )}
         <div className="media-overlay">
           <div className="media-overlay-text">

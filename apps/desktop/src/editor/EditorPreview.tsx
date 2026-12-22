@@ -36,6 +36,7 @@ import {
   clipInstantSpeedAtElapsed,
   clipSourceSpan,
   findAsset,
+  graphicDisplayName,
   graphicFadeFactor,
   graphicProgress,
   imageFadeFactor,
@@ -2034,6 +2035,51 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         (option) => option.value === previewResolution,
       ) ?? PREVIEW_RESOLUTIONS[0];
 
+    const selectedGraphic = selectedGraphicId
+      ? (project.graphics ?? []).find(
+          (graphic) => graphic.id === selectedGraphicId,
+        ) ?? null
+      : null;
+    const selectedGraphicActive = selectedGraphic
+      ? isGraphicActive(selectedGraphic, currentTime)
+      : false;
+    const selectedGraphicPose =
+      selectedGraphic && selectedGraphicActive
+        ? graphicPose(project, selectedGraphic, currentTime)
+        : null;
+    let selectedGraphicOverlapCount = 0;
+    if (selectedGraphic && selectedGraphicActive) {
+      const boxOf = (graphic: EditorGraphic) => {
+        const pose = graphicPose(project, graphic, currentTime);
+        const left = pose ? pose.x - graphic.width / 2 : graphic.x;
+        const top = pose ? pose.y - graphic.height / 2 : graphic.y;
+        return {
+          left,
+          top,
+          right: left + graphic.width,
+          bottom: top + graphic.height,
+        };
+      };
+      const selectedBox = boxOf(selectedGraphic);
+      selectedGraphicOverlapCount =
+        1 +
+        (project.graphics ?? []).filter((graphic) => {
+          if (
+            graphic.id === selectedGraphic.id ||
+            !isGraphicActive(graphic, currentTime)
+          ) {
+            return false;
+          }
+          const box = boxOf(graphic);
+          return (
+            box.left < selectedBox.right &&
+            box.right > selectedBox.left &&
+            box.top < selectedBox.bottom &&
+            box.bottom > selectedBox.top
+          );
+        }).length;
+    }
+
     // Ventana de clips precargados: se recalcula cada medio segundo, no en
     // cada fotograma de la reproducción.
     const poolTime = Math.floor(currentTime * 2) / 2;
@@ -2223,11 +2269,51 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       window.addEventListener("pointerup", up);
     };
 
+    const cycleGraphicAtPoint = (event: ReactPointerEvent<HTMLElement>) => {
+      const hitIds = new Set<string>();
+      for (const element of document.elementsFromPoint(
+        event.clientX,
+        event.clientY,
+      )) {
+        const id = (element as HTMLElement).dataset?.graphicId;
+        if (id) {
+          hitIds.add(id);
+        }
+      }
+      if (hitIds.size === 0) {
+        return;
+      }
+      const candidates = (projectRef.current.graphics ?? []).filter(
+        (graphic) => hitIds.has(graphic.id),
+      );
+      if (candidates.length === 0) {
+        return;
+      }
+      const index = candidates.findIndex(
+        (graphic) => graphic.id === selectedGraphicId,
+      );
+      const next =
+        index === -1
+          ? candidates[candidates.length - 1]
+          : candidates[
+              (index - 1 + candidates.length) % candidates.length
+            ];
+      if (next && next.id !== selectedGraphicId) {
+        onSelectGraphicRef.current(next.id);
+      }
+    };
+
     const beginGraphicDrag = (
       event: ReactPointerEvent<HTMLDivElement>,
       graphic: EditorGraphic,
     ) => {
       if (event.button !== 0) {
+        return;
+      }
+      if (event.altKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        cycleGraphicAtPoint(event);
         return;
       }
       event.preventDefault();
@@ -2553,6 +2639,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               return (
                 <div
                   key={graphic.id}
+                  data-graphic-id={graphic.id}
                   className={`editor-graphic-preview is-${graphic.kind} ${
                     selected ? "is-selected" : ""
                   }`}
@@ -2660,6 +2747,67 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 </div>
               );
             })}
+
+            {selectedGraphic &&
+              selectedGraphicActive &&
+              !tracking.visible &&
+              (() => {
+                const left = selectedGraphicPose
+                  ? selectedGraphicPose.x - selectedGraphic.width / 2
+                  : selectedGraphic.x;
+                const top = selectedGraphicPose
+                  ? selectedGraphicPose.y - selectedGraphic.height / 2
+                  : selectedGraphic.y;
+                const rawLeftPct = left * 100;
+                const labelLeft = Math.max(2, Math.min(98, rawLeftPct));
+                const labelTop = Math.max(2, Math.min(92, top * 100));
+                const labelAlignLeft = rawLeftPct > 52;
+                return (
+                  <>
+                    <div
+                      className={`editor-graphic-selection is-${selectedGraphic.kind}`}
+                      data-graphic-id={selectedGraphic.id}
+                      style={{
+                        left: `${left * 100}%`,
+                        top: `${top * 100}%`,
+                        transform: selectedGraphicPose
+                          ? `rotate(${selectedGraphicPose.angle}deg) scale(${selectedGraphicPose.scale})`
+                          : undefined,
+                        width: `${selectedGraphic.width * 100}%`,
+                        height: `${selectedGraphic.height * 100}%`,
+                      }}
+                      title="Arrastra para mover · Alt+clic para cambiar entre gráficos superpuestos"
+                      onPointerDown={(event) =>
+                        beginGraphicDrag(event, selectedGraphic)
+                      }
+                    >
+                      {(["tl", "tr", "bl", "br"] as const).map((corner) => (
+                        <span
+                          key={corner}
+                          className={`editor-graphic-selection-corner is-${corner}`}
+                        />
+                      ))}
+                    </div>
+                    <span
+                      className="editor-graphic-selection-label"
+                      style={{
+                        left: `${labelLeft}%`,
+                        top: `${labelTop}%`,
+                        transform: labelAlignLeft
+                          ? "translateX(-100%)"
+                          : undefined,
+                      }}
+                    >
+                      <strong>{graphicDisplayName(selectedGraphic)}</strong>
+                      {selectedGraphicOverlapCount > 1 && (
+                        <em>
+                          {selectedGraphicOverlapCount} superpuestos · Alt+clic
+                        </em>
+                      )}
+                    </span>
+                  </>
+                );
+              })()}
 
             {tracking.visible &&
               !selectedLocked &&

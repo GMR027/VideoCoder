@@ -46,21 +46,43 @@ pub struct SignalStats {
     pub satavg: f64,
 }
 
-/// Analiza fotogramas muestreados a 1 fps con `signalstats`.
-pub fn build_signalstats_args(path: &str, start_sec: f64, duration_sec: f64) -> Vec<String> {
-    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-    if start_sec.is_finite() && start_sec > 0.0 {
-        args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+/// Fotogramas que se muestrean para estimar la exposición y el color.
+pub const COLOR_SAMPLES: usize = 8;
+
+/// Posiciones (en segundos) repartidas por el tramo que se va a analizar.
+pub fn color_sample_positions(start_sec: f64, duration_sec: f64) -> Vec<f64> {
+    let start = if start_sec.is_finite() {
+        start_sec.max(0.0)
+    } else {
+        0.0
+    };
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return vec![start];
     }
-    if duration_sec.is_finite() && duration_sec > 0.0 {
-        args.extend(["-t".into(), format!("{duration_sec:.3}")]);
+    (0..COLOR_SAMPLES)
+        .map(|index| start + duration_sec * (index as f64 + 0.5) / COLOR_SAMPLES as f64)
+        .collect()
+}
+
+/// Extrae un solo fotograma en `at_sec` (saltando al fotograma clave más
+/// cercano) y calcula sus estadísticas de color con `signalstats`.
+pub fn build_signalstats_args(path: &str, at_sec: f64) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    if at_sec.is_finite() && at_sec > 0.0 {
+        args.extend([
+            "-ss".into(),
+            format!("{at_sec:.3}"),
+            "-noaccurate_seek".into(),
+        ]);
     }
     args.extend([
         "-i".into(),
         path.to_string(),
         "-an".into(),
+        "-frames:v".into(),
+        "1".into(),
         "-vf".into(),
-        "fps=1,scale=160:-2,signalstats,metadata=print:file=-".into(),
+        "scale=160:-2,signalstats,metadata=print:file=-".into(),
         "-f".into(),
         "null".into(),
         "-".into(),
@@ -168,6 +190,61 @@ pub fn suggest_from_stats(stats: &SignalStats) -> AutoColorSuggestion {
     }
 }
 
+/// Combina estadísticas de varios fotogramas muestreados (media ponderada por
+/// número de fotogramas). Devuelve `None` si no hubo ninguno válido.
+pub fn merge_signal_stats(samples: &[SignalStats]) -> Option<SignalStats> {
+    let frames: u64 = samples.iter().map(|sample| sample.frames).sum();
+    if frames == 0 {
+        return None;
+    }
+    let weighted = |value: fn(&SignalStats) -> f64| {
+        samples
+            .iter()
+            .map(|sample| value(sample) * sample.frames as f64)
+            .sum::<f64>()
+            / frames as f64
+    };
+    Some(SignalStats {
+        frames,
+        yavg: weighted(|sample| sample.yavg),
+        ymin: weighted(|sample| sample.ymin),
+        ymax: weighted(|sample| sample.ymax),
+        uavg: weighted(|sample| sample.uavg),
+        vavg: weighted(|sample| sample.vavg),
+        satavg: weighted(|sample| sample.satavg),
+    })
+}
+
+/// Analiza unos cuantos fotogramas repartidos por el tramo con `signalstats`
+/// en vez de decodificar el video completo, que en 4K tarda minutos.
+pub fn sample_signal_stats(
+    ffmpeg: &Path,
+    path: &str,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Option<SignalStats> {
+    let mut samples = Vec::new();
+    for at_sec in color_sample_positions(start_sec, duration_sec) {
+        let args = build_signalstats_args(path, at_sec);
+        let Ok(output) = Command::new(ffmpeg).args(&args).output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let raw = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats = parse_signalstats(&raw);
+        if stats.frames > 0 {
+            samples.push(stats);
+        }
+    }
+    merge_signal_stats(&samples)
+}
+
 pub fn analyze_auto_color(
     path: &str,
     start_sec: f64,
@@ -178,30 +255,10 @@ pub fn analyze_auto_color(
         return Err(Error::FileNotFound(file.to_path_buf()));
     }
     let ffmpeg = ffmpeg_bin().ok_or(Error::FfmpegNotFound)?;
-    let args = build_signalstats_args(path, start_sec, duration_sec);
-    let output = Command::new(ffmpeg)
-        .args(&args)
-        .output()
-        .map_err(|source| Error::Process {
-            tool: "ffmpeg".to_string(),
-            source,
+    let stats = sample_signal_stats(Path::new(&ffmpeg), path, start_sec, duration_sec)
+        .ok_or_else(|| {
+            Error::Other("No se pudieron leer estadísticas de color del archivo.".to_string())
         })?;
-    if !output.status.success() {
-        return Err(Error::EncodeFailed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    let raw = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stats = parse_signalstats(&raw);
-    if stats.frames == 0 {
-        return Err(Error::Other(
-            "No se pudieron leer estadísticas de color del archivo.".to_string(),
-        ));
-    }
     Ok(suggest_from_stats(&stats))
 }
 
@@ -262,13 +319,42 @@ lavfi.signalstats.SATAVG=87.72
     }
 
     #[test]
-    fn argumentos_incluyen_signalstats_y_rango() {
-        let args = build_signalstats_args("/tmp/video.mp4", 2.0, 10.0);
-        assert!(args.windows(2).any(|pair| pair == ["-ss", "2.000"]));
-        assert!(args.windows(2).any(|pair| pair == ["-t", "10.000"]));
+    fn argumentos_incluyen_signalstats_en_un_fotograma() {
+        let args = build_signalstats_args("/tmp/video.mp4", 12.5);
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "12.500"]));
+        assert!(args.iter().any(|arg| arg == "-noaccurate_seek"));
+        assert!(args.windows(2).any(|pair| pair == ["-frames:v", "1"]));
         assert!(
             args.iter()
                 .any(|arg| arg.contains("signalstats") && arg.contains("metadata=print"))
         );
+    }
+
+    #[test]
+    fn posiciones_de_muestreo_repartidas() {
+        let positions = color_sample_positions(10.0, 80.0);
+        assert_eq!(positions.len(), COLOR_SAMPLES);
+        assert!(positions[0] > 10.0);
+        assert!(*positions.last().unwrap() < 90.0);
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(color_sample_positions(0.0, 0.0), vec![0.0]);
+    }
+
+    #[test]
+    fn combina_estadisticas_ponderadas() {
+        let a = SignalStats {
+            frames: 1,
+            yavg: 100.0,
+            ..Default::default()
+        };
+        let b = SignalStats {
+            frames: 3,
+            yavg: 120.0,
+            ..Default::default()
+        };
+        let merged = merge_signal_stats(&[a, b]).unwrap();
+        assert_eq!(merged.frames, 4);
+        assert!((merged.yavg - 115.0).abs() < 0.01);
+        assert!(merge_signal_stats(&[]).is_none());
     }
 }

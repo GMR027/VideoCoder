@@ -46,5 +46,10 @@
   "upgradeTo": {
     "presetId": "youtube-4k",
     "minShortSide": 1440
+  },
+  "suggest": {
+    "presetId": "youtube-1440p",
+    "minShortSide": 1000,
+    "reason": "YouTube da su códec de mayor calidad (VP9/AV1) y más bitrate a las subidas de 1440p o más, aunque se vean en 1080p. Se reescala, así que tarda más y pesa más."
   }
 }

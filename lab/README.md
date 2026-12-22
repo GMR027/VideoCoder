@@ -161,3 +161,47 @@ v4.25 (vs-mlrt `rife_v2`, entrada `[N,7,H,W]`), ambos con SHA-256. El worker
 TensorRT guarda los motores en `trt-cache/` (la primera vez tarda unos minutos). Si TensorRT no
 carga, usa CUDA; si la cadena falla, la app reintenta con ncnn-Vulkan. Falta probarlo en una
 tarjeta NVIDIA real; en esta máquina solo se validaron modelos y lógica con pruebas.
+
+## Motor de codificación: mediciones (2026-12-21)
+
+Ryzen 5 8600G (6c/12t, AVX-512), RX 6600, clip 4K HEVC de cámara de 23 s.
+`VC_TRACE=1 vc encode …` imprime el tiempo de cada paso de la búsqueda.
+
+| Medición | Resultado | Decisión |
+| --- | --- | --- |
+| Segmentos en paralelo (2 procesos) | SVT-AV1 +7 %, x265 +12 % | descartado: un proceso ya usa 760–990 % de CPU |
+| Decodificar en GPU (VA-API) | ahorra ~6 % de CPU | descartado; además el FFmpeg estático de `~/.local/bin` aborta con la libva del sistema |
+| Referencia de la búsqueda en y4m en vez de FFV1 | prueba −36 %, VMAF −48 %, mismo puntaje | **activo** |
+| Búsqueda Archivo AV1 | 59 s → 38 s; 0 s con caché | **activo** |
+| Búsqueda Instagram con techo de 24 Mbps | 48 s (4 pruebas) → 29 s (2) | **activo**: detecta cuándo manda el techo |
+| `scale_vaapi` → encoder VA-API | perdía los últimos 12 fotogramas | **corregido** (hwdownload/hwupload tras escalar) |
+| h264_vaapi para "Subir a red" | VMAF 97 en 1080p pide ~48 Mbps; en 4K a 69 Mbps queda en 88.8 (x264: 96.4 a 41 Mbps) | opcional (`--gpu-verify`), apagado por defecto |
+| Síntesis de grano SVT-AV1 (mismo CRF) | −4 a −9 % de tamaño, +65 % de tiempo | descartado |
+
+### Segunda compresión: el máster no decide (2026-12-21)
+
+Simulación de Instagram (x264 medium a 3.5 Mbps, techo 5 Mbps) sobre el clip
+del mar, medido contra la fuente:
+
+| Máster subido | Peso | VMAF tras la plataforma |
+| --- | --- | --- |
+| Fuente sin comprimir | 2.2 GB | 66.1 |
+| x264 slower CRF 16 (antes) | 85 MB | 65.9 |
+| x264 medium CRF 16 (ahora) | 87 MB | 66.3 |
+| h264_vaapi QP 14 | 139 MB | 65.8 |
+| Limpieza y/o nitidez (5 variantes) | 73–89 MB | 65.7–66.4 |
+
+Por eso «Subir a red» ya no busca CRF y usa el preset rápido en modo Calidad:
+Instagram pasó de 99 s a 18 s con el mismo peso. Falta calibrar con subidas
+reales (descargar con yt-dlp y medir), porque la simulación es aproximada.
+
+### Aplicado tras la calibración (2026-12-21)
+
+- YouTube real (720p H.264 servido): subir 4K o 1080p dio VMAF 38.2 frente a
+  37.8; techo a ese bitrate 43.7. El máster no decide.
+- «Subir a red» usa siempre el preset rápido, también en Monstruo (el lento
+  daba +0.05 VMAF en Instagram con 2.4× más tiempo).
+- Instagram baja su techo a 20 Mbps, igual que TikTok y Facebook: los tres
+  generan la misma orden y en un lote se codifica una vez y se copia.
+- Pendiente de datos reales (no aplicado): techos más bajos para subir más
+  rápido y quitar el paso a 4K de YouTube (faltan las versiones VP9/AV1).

@@ -12,7 +12,9 @@ function sameFx(left: EditorAudioFx, right: EditorAudioFx): boolean {
     Math.abs(left.highpassHz - right.highpassHz) < 0.01 &&
     Math.abs(left.denoiseDb - right.denoiseDb) < 0.01 &&
     left.compressor === right.compressor &&
-    left.eqPreset === right.eqPreset
+    left.eqPreset === right.eqPreset &&
+    left.deesser === right.deesser &&
+    Math.abs(left.gateThresholdDb - right.gateThresholdDb) < 0.01
   );
 }
 
@@ -133,6 +135,53 @@ export function AudioFxControls({ fx, onChange, hideNote }: Props) {
           <option value="bright">Brillante</option>
         </select>
       </label>
+      <label className="field-check">
+        <input
+          type="checkbox"
+          checked={fx.deesser}
+          onChange={(event) =>
+            onChange({ ...fx, deesser: event.target.checked })
+          }
+        />
+        <span>De-esser</span>
+      </label>
+      <label className="field-check">
+        <input
+          type="checkbox"
+          checked={fx.gateThresholdDb < -1}
+          onChange={(event) =>
+            onChange({
+              ...fx,
+              gateThresholdDb: event.target.checked ? -45 : 0,
+            })
+          }
+        />
+        <span>Puerta de ruido</span>
+      </label>
+      {fx.gateThresholdDb < -1 && (
+        <label className="field-row">
+          <span>Umbral de puerta</span>
+          <span className="field-with-unit">
+            <input
+              type="number"
+              min={-60}
+              max={-15}
+              step={1}
+              value={Math.round(fx.gateThresholdDb)}
+              onChange={(event) =>
+                onChange({
+                  ...fx,
+                  gateThresholdDb: Math.max(
+                    -60,
+                    Math.min(-15, Number(event.target.value) || -45),
+                  ),
+                })
+              }
+            />
+            <em>dBFS</em>
+          </span>
+        </label>
+      )}
       {!hideNote && (
         <div className="field-note">
           Los efectos se aplican al exportar. Usa “Con efectos” abajo para

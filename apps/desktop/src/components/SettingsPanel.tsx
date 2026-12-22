@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
@@ -32,6 +32,8 @@ type Props = {
   onSave: (settings: Settings) => Promise<void>;
   onOpenFolder: (path: string) => void;
 };
+
+type SettingsTab = "basic" | "advanced";
 
 const speedOptions: Array<{
   value: SpeedMode;
@@ -76,8 +78,8 @@ const encoderOptions: Array<{
 }> = [
   {
     value: "auto",
-    label: "Ambos (GPU + CPU)",
-    desc: "Exporta por CPU en modo Calidad y por GPU en modo Rápido. La vista previa usa la GPU si está disponible.",
+    label: "Automático (GPU o CPU)",
+    desc: "Usa GPU en modo Rápido y CPU en Calidad/Monstruo. En la cola pueden trabajar GPU y CPU a la vez en videos distintos.",
   },
   {
     value: "hardware",
@@ -91,6 +93,26 @@ const encoderOptions: Array<{
   },
 ];
 
+function SettingsSection({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className="settings-section">
+      <div className="settings-section-head">
+        <h3 className="settings-section-title">{title}</h3>
+        {description && <p className="settings-section-desc">{description}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
 export function SettingsPanel({
   settings,
   catalog,
@@ -99,6 +121,7 @@ export function SettingsPanel({
   onOpenFolder,
 }: Props) {
   const [draft, setDraft] = useState<Settings>(settings);
+  const [tab, setTab] = useState<SettingsTab>("basic");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [acceleration, setAcceleration] =
@@ -202,13 +225,22 @@ export function SettingsPanel({
   const gpuLabel = acceleration?.preferred.hardware
     ? acceleration.preferred.label
     : hardwareLabel;
+  const effectiveSpeed = draft.speed ?? "quality";
+  const omitCpuFilters = draft.gpuOmitCpuFilters ?? false;
+  const usesCpuInAuto =
+    draft.encoderPreference === "auto" && effectiveSpeed !== "fast";
+  const gpuUsageDetail = omitCpuFilters
+    ? "Decodifica, escala y codifica en GPU sin filtros de mejora (máxima velocidad)."
+    : "Decodifica, escala y codifica en GPU; la CPU aplica color automático, CAS, deband o ruido si están activos.";
   const usage =
-    draft.encoderPreference === "software"
+    draft.encoderPreference === "software" || usesCpuInAuto
       ? {
           tone: "is-software",
           title: "En uso: CPU (software)",
           detail:
-            "x264 / x265 y proxies de vista previa por procesador. Máxima compatibilidad.",
+            draft.encoderPreference === "auto"
+              ? "En modo Calidad o Monstruo se usa x264/x265/SVT-AV1 por CPU. Elige Rápido o GPU (hardware) para exportar con la tarjeta."
+              : "x264 / x265 y proxies de vista previa por procesador. Máxima compatibilidad.",
         }
       : draft.encoderPreference === "hardware"
         ? gpuAvailable
@@ -216,8 +248,8 @@ export function SettingsPanel({
               tone: "is-hardware",
               title: `En uso: GPU · ${gpuLabel}`,
               detail: acceleration?.preferred.hardware
-                ? `Decodificación ${acceleration.preferred.decoder} · Codificación ${acceleration.preferred.encoder}`
-                : "Exportación y proxies con aceleración por hardware.",
+                ? `Decodificación ${acceleration.preferred.decoder} · Codificación ${acceleration.preferred.encoder}. ${gpuUsageDetail}`
+                : gpuUsageDetail,
             }
           : {
               tone: "is-software",
@@ -228,8 +260,8 @@ export function SettingsPanel({
         : gpuAvailable
           ? {
               tone: "is-hardware",
-              title: "En uso: GPU + CPU (ambos)",
-              detail: `${gpuLabel} para acelerar y CPU como respaldo automático.`,
+              title: "En uso: GPU + CPU",
+              detail: gpuUsageDetail,
             }
           : {
               tone: "is-software",
@@ -250,7 +282,12 @@ export function SettingsPanel({
         }
       }}
     >
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Ajustes">
+      <div
+        className="modal settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Ajustes"
+      >
         <div className="modal-head">
           <div className="modal-title-row">
             <span className="modal-icon">
@@ -268,378 +305,502 @@ export function SettingsPanel({
           </button>
         </div>
 
-        <div className="field">
-          <div className="field-label">Carpeta de salida</div>
-          <div className="field-row">
-            <input
-              className="text-input"
-              value={draft.outputDir}
-              onChange={(event) =>
-                setDraft({ ...draft, outputDir: event.target.value })
-              }
-              spellCheck={false}
-              placeholder="~/Vídeos/VC"
-            />
-            <button
-              type="button"
-              className="secondary-button compact"
-              onClick={() => void pickFolder()}
-            >
-              <IconFolder size={15} /> Elegir
-            </button>
-          </div>
+        <div className="settings-tabs" role="tablist" aria-label="Tipo de ajustes">
           <button
             type="button"
-            className="link-button"
-            onClick={() => onOpenFolder(draft.outputDir)}
+            role="tab"
+            aria-selected={tab === "basic"}
+            className={`settings-tab ${tab === "basic" ? "is-active" : ""}`}
+            onClick={() => setTab("basic")}
           >
-            Abrir carpeta de salida
+            <span>Básicos</span>
+            <small>Salida, calidad, imagen y audio</small>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "advanced"}
+            className={`settings-tab ${tab === "advanced" ? "is-active" : ""}`}
+            onClick={() => setTab("advanced")}
+          >
+            <span>Avanzados</span>
+            <small>GPU, VMAF, IA, estabilización y marca de agua</small>
           </button>
         </div>
 
-        <div className="field">
-          <div className="field-label">Motor de calidad</div>
-          <div className="encoder-choice">
-            {speedOptions.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                className={`encoder-option ${
-                  (draft.speed ?? "quality") === option.value ? "is-selected" : ""
-                }`}
-                onClick={() => setDraft({ ...draft, speed: option.value })}
-                aria-pressed={(draft.speed ?? "quality") === option.value}
-              >
-                <span className="encoder-radio" />
-                <span className="encoder-option-text">
-                  <span className="encoder-option-name">{option.label}</span>
-                  <span className="encoder-option-desc">{option.desc}</span>
-                </span>
-              </button>
-            ))}
-          </div>
-          <label className="field-row">
-            <input
-              type="checkbox"
-              checked={draft.qualitySearch ?? true}
-              onChange={(event) =>
-                setDraft({ ...draft, qualitySearch: event.target.checked })
-              }
-            />
-            <span>
-              Calidad por video (VMAF): prueba muestras con varios CRF y elige el
-              archivo más ligero que conserva la calidad. Añade ~1 min por video.
-            </span>
-          </label>
-        </div>
-
-        <div className="field">
-          <div className="field-label">Mejoras de imagen</div>
-          <label className="field-row">
-            <span>Limpieza de ruido</span>
-            <select
-              value={(draft.enhance ?? defaultEnhance).denoise}
-              onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  enhance: {
-                    ...(draft.enhance ?? defaultEnhance),
-                    denoise: event.target.value as EnhanceLevel,
-                  },
-                })
-              }
-            >
-              {enhanceLevels.map((level) => (
-                <option key={level.value} value={level.value}>
-                  {level.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field-row">
-            <span>Nitidez adaptativa</span>
-            <select
-              value={(draft.enhance ?? defaultEnhance).sharpen}
-              onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  enhance: {
-                    ...(draft.enhance ?? defaultEnhance),
-                    sharpen: event.target.value as EnhanceLevel,
-                  },
-                })
-              }
-            >
-              {enhanceLevels.map((level) => (
-                <option key={level.value} value={level.value}>
-                  {level.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field-row">
-            <input
-              type="checkbox"
-              checked={(draft.enhance ?? defaultEnhance).deband}
-              onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  enhance: {
-                    ...(draft.enhance ?? defaultEnhance),
-                    deband: event.target.checked,
-                  },
-                })
-              }
-            />
-            <span>Quitar bandas en cielos y degradados (salidas de 8 bits)</span>
-          </label>
-          <label className="field-row">
-            <input
-              type="checkbox"
-              checked={(draft.enhance ?? defaultEnhance).autoColor}
-              onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  enhance: {
-                    ...(draft.enhance ?? defaultEnhance),
-                    autoColor: event.target.checked,
-                  },
-                })
-              }
-            />
-            <span>Color y luz automáticos (suave, respeta el balance de blancos)</span>
-          </label>
-        </div>
-
-        <AiToolsPanel
-          enhance={draft.enhance ?? defaultEnhance}
-          onChange={(enhance) => setDraft({ ...draft, enhance })}
-        />
-
-        <div className="field">
-          <div className="field-label">CPU / GPU (encoder)</div>
-          <div className={`settings-usage ${usage.tone}`}>
-            <span className="settings-usage-dot" />
-            <div>
-              <strong>{usage.title}</strong>
-              <em>{usage.detail}</em>
-            </div>
-          </div>
-          <div className="encoder-choice">
-            {encoderOptions.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                className={`encoder-option ${
-                  draft.encoderPreference === option.value ? "is-selected" : ""
-                }`}
-                onClick={() =>
-                  setDraft({ ...draft, encoderPreference: option.value })
-                }
-                aria-pressed={draft.encoderPreference === option.value}
-              >
-                <span className="encoder-radio" />
-                <span className="encoder-option-text">
-                  <span className="encoder-option-name">{option.label}</span>
-                  <span className="encoder-option-desc">{option.desc}</span>
-                </span>
-              </button>
-            ))}
-          </div>
-          <div className="settings-encoders">
-            <div>H.264 por hardware: {hardwareLabel}</div>
-            <div>{ffmpegLabel}</div>
-          </div>
-        </div>
-
-        <div className="field">
-          <div className="field-label">Nivelación de voz</div>
-          <label className="field-row">
-            <span>Preset para el Preparador individual</span>
-            <select
-              value={draft.voiceLeveling ?? "off"}
-              onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  voiceLeveling: event.target.value as Settings["voiceLeveling"],
-                })
-              }
-            >
-              <option value="off">Desactivado</option>
-              <option value="normalize">Solo normalizar</option>
-              <option value="soft">Suave</option>
-              <option value="balanced">Equilibrado</option>
-              <option value="strong">Fuerte</option>
-              <option value="music">Música / ambiente</option>
-              <option value="auto">Automático</option>
-            </select>
-          </label>
-          <div className="field-note">
-            Reduce las diferencias de volumen entre voces y también nivela la
-            música. En el Lote se elige un preset por lote.
-          </div>
-        </div>
-
-        <div className="field">
-          <div className="field-label">Estabilización de imagen</div>
-          <StabilizationControls
-            value={stabilization}
-            onChange={(next) => setDraft({ ...draft, stabilization: next })}
-            catalog={catalog}
-            compact
-          />
-          <div className="field-note">
-            Valor por defecto del Preparador individual y del Lote; en el
-            Lote se puede cambiar por lote. En el Editor se activa por clip.
-          </div>
-        </div>
-
-        <div className="field">
-          <div className="field-label">Marca de agua / logo global</div>
-          <label className="field-check">
-            <input
-              type="checkbox"
-              checked={watermark.enabled}
-              disabled={!watermark.path}
-              onChange={(event) =>
-                updateWatermark({ enabled: event.target.checked })
-              }
-            />
-            <span>Aplicar marca de agua en todas las exportaciones</span>
-          </label>
-          <div className="field-row">
-            <input
-              className="text-input"
-              value={watermark.path ?? ""}
-              readOnly
-              placeholder="PNG, SVG, JPG o WebP con transparencia…"
-            />
-            <button
-              type="button"
-              className="secondary-button compact"
-              onClick={() => void pickWatermark()}
-            >
-              <IconImage size={15} /> Elegir logo
-            </button>
-          </div>
-          {watermark.path && (
-            <div className="watermark-preview-row">
-              <span className="watermark-preview-box">
-                <img src={convertFileSrc(watermark.path)} alt="Logo" />
-              </span>
-              <span className="watermark-preview-name" title={watermark.path}>
-                {watermark.path.split("/").pop()}
-              </span>
-              <button
-                type="button"
-                className="icon-button mini"
-                title="Quitar marca de agua"
-                onClick={() => updateWatermark({ path: null, enabled: false })}
-              >
-                <IconTrash size={13} />
-              </button>
-            </div>
-          )}
-          {watermark.path && (
+        <div className="settings-body" role="tabpanel">
+          {tab === "basic" ? (
             <>
-              <label className="field-row">
-                <span>Posición</span>
-                <select
-                  value={watermark.position}
-                  onChange={(event) =>
-                    updateWatermark({
-                      position: event.target
-                        .value as Settings["watermark"]["position"],
-                    })
+              <SettingsSection
+                title="Salida"
+                description="Dónde se guardan los videos preparados."
+              >
+                <div className="field">
+                  <div className="field-row">
+                    <input
+                      className="text-input"
+                      value={draft.outputDir}
+                      onChange={(event) =>
+                        setDraft({ ...draft, outputDir: event.target.value })
+                      }
+                      spellCheck={false}
+                      placeholder="~/Vídeos/VC"
+                    />
+                    <button
+                      type="button"
+                      className="secondary-button compact"
+                      onClick={() => void pickFolder()}
+                    >
+                      <IconFolder size={15} /> Elegir
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() => onOpenFolder(draft.outputDir)}
+                  >
+                    Abrir carpeta de salida
+                  </button>
+                </div>
+              </SettingsSection>
+
+              <SettingsSection
+                title="Calidad y velocidad"
+                description="Equilibrio entre rapidez, tamaño y calidad del archivo."
+              >
+                <div className="encoder-choice">
+                  {speedOptions.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={`encoder-option ${
+                        (draft.speed ?? "quality") === option.value
+                          ? "is-selected"
+                          : ""
+                      }`}
+                      onClick={() => setDraft({ ...draft, speed: option.value })}
+                      aria-pressed={(draft.speed ?? "quality") === option.value}
+                    >
+                      <span className="encoder-radio" />
+                      <span className="encoder-option-text">
+                        <span className="encoder-option-name">{option.label}</span>
+                        <span className="encoder-option-desc">{option.desc}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </SettingsSection>
+
+              <SettingsSection
+                title="Mejoras de imagen"
+                description="Ajustes suaves que se aplican al exportar."
+              >
+                <div className="field">
+                  <label className="field-row">
+                    <span>Limpieza de ruido</span>
+                    <select
+                      value={(draft.enhance ?? defaultEnhance).denoise}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          enhance: {
+                            ...(draft.enhance ?? defaultEnhance),
+                            denoise: event.target.value as EnhanceLevel,
+                          },
+                        })
+                      }
+                    >
+                      {enhanceLevels.map((level) => (
+                        <option key={level.value} value={level.value}>
+                          {level.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="field">
+                  <label className="field-row">
+                    <span>Nitidez adaptativa</span>
+                    <select
+                      value={(draft.enhance ?? defaultEnhance).sharpen}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          enhance: {
+                            ...(draft.enhance ?? defaultEnhance),
+                            sharpen: event.target.value as EnhanceLevel,
+                          },
+                        })
+                      }
+                    >
+                      {enhanceLevels.map((level) => (
+                        <option key={level.value} value={level.value}>
+                          {level.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <label className="settings-check">
+                  <input
+                    type="checkbox"
+                    checked={(draft.enhance ?? defaultEnhance).deband}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        enhance: {
+                          ...(draft.enhance ?? defaultEnhance),
+                          deband: event.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  <span>
+                    Quitar bandas en cielos y degradados (salidas de 8 bits)
+                  </span>
+                </label>
+                <label className="settings-check">
+                  <input
+                    type="checkbox"
+                    checked={(draft.enhance ?? defaultEnhance).autoColor}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        enhance: {
+                          ...(draft.enhance ?? defaultEnhance),
+                          autoColor: event.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  <span>
+                    Color y luz automáticos (suave, respeta el balance de
+                    blancos)
+                  </span>
+                </label>
+              </SettingsSection>
+
+              <SettingsSection
+                title="Audio"
+                description="Nivelación de voz para el Preparador individual y el Lote."
+              >
+                <div className="field">
+                  <label className="field-row">
+                    <span>Preset de nivelación de voz</span>
+                    <select
+                      value={draft.voiceLeveling ?? "off"}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          voiceLeveling: event.target
+                            .value as Settings["voiceLeveling"],
+                        })
+                      }
+                    >
+                      <option value="off">Desactivado</option>
+                      <option value="normalize">Solo normalizar</option>
+                      <option value="soft">Suave</option>
+                      <option value="balanced">Equilibrado</option>
+                      <option value="strong">Fuerte</option>
+                      <option value="music">Música / ambiente</option>
+                      <option value="auto">Automático</option>
+                    </select>
+                  </label>
+                  <div className="field-note">
+                    Reduce las diferencias de volumen entre voces y también
+                    nivela la música. En el Lote se elige un preset por lote.
+                  </div>
+                </div>
+              </SettingsSection>
+            </>
+          ) : (
+            <>
+              <SettingsSection
+                title="Codificación y rendimiento"
+                description="Encoder, uso de GPU/CPU y búsqueda de calidad por VMAF."
+              >
+                <div className="field">
+                  <div className="field-label">Encoder</div>
+                  <div className={`settings-usage ${usage.tone}`}>
+                    <span className="settings-usage-dot" />
+                    <div>
+                      <strong>{usage.title}</strong>
+                      <em>{usage.detail}</em>
+                    </div>
+                  </div>
+                  <div className="encoder-choice">
+                    {encoderOptions.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        className={`encoder-option ${
+                          draft.encoderPreference === option.value
+                            ? "is-selected"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            encoderPreference: option.value,
+                          })
+                        }
+                        aria-pressed={draft.encoderPreference === option.value}
+                      >
+                        <span className="encoder-radio" />
+                        <span className="encoder-option-text">
+                          <span className="encoder-option-name">
+                            {option.label}
+                          </span>
+                          <span className="encoder-option-desc">
+                            {option.desc}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label className="settings-check">
+                    <input
+                      type="checkbox"
+                      checked={omitCpuFilters}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          gpuOmitCpuFilters: event.target.checked,
+                        })
+                      }
+                    />
+                    <span>
+                      Máxima velocidad en GPU: omite las mejoras que solo corren
+                      en CPU (color automático, nitidez CAS, quitar bandas y
+                      reducción de ruido). Solo aplica al exportar con GPU.
+                    </span>
+                  </label>
+                </div>
+
+                <div className="field">
+                  <div className="field-label">Búsqueda de calidad</div>
+                  <label className="settings-check">
+                    <input
+                      type="checkbox"
+                      checked={draft.qualitySearch ?? true}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          qualitySearch: event.target.checked,
+                        })
+                      }
+                    />
+                    <span>
+                      Calidad por video (VMAF): prueba muestras con varios CRF
+                      y elige el archivo más ligero que conserva la calidad.
+                      Añade ~1 min por video (solo con encoder por CPU).
+                    </span>
+                  </label>
+                </div>
+
+                <div className="settings-encoders">
+                  <div>H.264 por hardware: {hardwareLabel}</div>
+                  <div>{ffmpegLabel}</div>
+                </div>
+              </SettingsSection>
+
+              <SettingsSection
+                title="IA local (GPU)"
+                description="Superresolución e interpolación con Real-ESRGAN y RIFE."
+              >
+                <AiToolsPanel
+                  enhance={draft.enhance ?? defaultEnhance}
+                  onChange={(enhance) => setDraft({ ...draft, enhance })}
+                />
+              </SettingsSection>
+
+              <SettingsSection
+                title="Estabilización de imagen"
+                description="Valor por defecto del Preparador individual y del Lote; en el Editor se activa por clip."
+              >
+                <StabilizationControls
+                  value={stabilization}
+                  onChange={(next) =>
+                    setDraft({ ...draft, stabilization: next })
                   }
-                >
-                  <option value="topLeft">Arriba izquierda</option>
-                  <option value="topRight">Arriba derecha</option>
-                  <option value="bottomLeft">Abajo izquierda</option>
-                  <option value="bottomRight">Abajo derecha</option>
-                  <option value="center">Centro</option>
-                </select>
-              </label>
-              <label className="field-row">
-                <span>Tamaño (ancho)</span>
-                <span className="field-range">
-                  <input
-                    type="range"
-                    min={3}
-                    max={50}
-                    step={1}
-                    value={Math.round(watermark.sizePercent)}
-                    onChange={(event) =>
-                      updateWatermark({
-                        sizePercent: Number(event.target.value),
-                      })
-                    }
-                  />
-                  <em>{Math.round(watermark.sizePercent)}%</em>
-                </span>
-              </label>
-              <label className="field-row">
-                <span>Margen</span>
-                <span className="field-range">
-                  <input
-                    type="range"
-                    min={0}
-                    max={15}
-                    step={0.5}
-                    value={watermark.marginPercent}
-                    onChange={(event) =>
-                      updateWatermark({
-                        marginPercent: Number(event.target.value),
-                      })
-                    }
-                  />
-                  <em>{watermark.marginPercent}%</em>
-                </span>
-              </label>
-              <label className="field-row">
-                <span>Opacidad</span>
-                <span className="field-range">
-                  <input
-                    type="range"
-                    min={5}
-                    max={100}
-                    step={5}
-                    value={Math.round(watermark.opacity)}
-                    onChange={(event) =>
-                      updateWatermark({ opacity: Number(event.target.value) })
-                    }
-                  />
-                  <em>{Math.round(watermark.opacity)}%</em>
-                </span>
-              </label>
+                  catalog={catalog}
+                  compact
+                />
+              </SettingsSection>
+
+              <SettingsSection
+                title="Marca de agua / logo global"
+                description="Se aplica al Preparador (Individual y Lote) y al Editor. Con marca de agua el preparador usa codificación por software para garantizar la superposición."
+              >
+                <div className="field">
+                  <label className="settings-check">
+                    <input
+                      type="checkbox"
+                      checked={watermark.enabled}
+                      disabled={!watermark.path}
+                      onChange={(event) =>
+                        updateWatermark({ enabled: event.target.checked })
+                      }
+                    />
+                    <span>
+                      Aplicar marca de agua en todas las exportaciones
+                    </span>
+                  </label>
+                </div>
+                <div className="field">
+                  <div className="field-row">
+                    <input
+                      className="text-input"
+                      value={watermark.path ?? ""}
+                      readOnly
+                      placeholder="PNG, SVG, JPG o WebP con transparencia…"
+                    />
+                    <button
+                      type="button"
+                      className="secondary-button compact"
+                      onClick={() => void pickWatermark()}
+                    >
+                      <IconImage size={15} /> Elegir logo
+                    </button>
+                  </div>
+                </div>
+                {watermark.path && (
+                  <div className="field">
+                    <div className="watermark-preview-row">
+                      <span className="watermark-preview-box">
+                        <img src={convertFileSrc(watermark.path)} alt="Logo" />
+                      </span>
+                      <span
+                        className="watermark-preview-name"
+                        title={watermark.path}
+                      >
+                        {watermark.path.split("/").pop()}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-button mini"
+                        title="Quitar marca de agua"
+                        onClick={() =>
+                          updateWatermark({ path: null, enabled: false })
+                        }
+                      >
+                        <IconTrash size={13} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {watermark.path && (
+                  <>
+                    <div className="field">
+                      <label className="field-row">
+                        <span>Posición</span>
+                        <select
+                          value={watermark.position}
+                          onChange={(event) =>
+                            updateWatermark({
+                              position: event.target
+                                .value as Settings["watermark"]["position"],
+                            })
+                          }
+                        >
+                          <option value="topLeft">Arriba izquierda</option>
+                          <option value="topRight">Arriba derecha</option>
+                          <option value="bottomLeft">Abajo izquierda</option>
+                          <option value="bottomRight">Abajo derecha</option>
+                          <option value="center">Centro</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="field">
+                      <label className="field-row">
+                        <span>Tamaño (ancho)</span>
+                        <span className="field-range">
+                          <input
+                            type="range"
+                            min={3}
+                            max={50}
+                            step={1}
+                            value={Math.round(watermark.sizePercent)}
+                            onChange={(event) =>
+                              updateWatermark({
+                                sizePercent: Number(event.target.value),
+                              })
+                            }
+                          />
+                          <em>{Math.round(watermark.sizePercent)}%</em>
+                        </span>
+                      </label>
+                    </div>
+                    <div className="field">
+                      <label className="field-row">
+                        <span>Margen</span>
+                        <span className="field-range">
+                          <input
+                            type="range"
+                            min={0}
+                            max={15}
+                            step={0.5}
+                            value={watermark.marginPercent}
+                            onChange={(event) =>
+                              updateWatermark({
+                                marginPercent: Number(event.target.value),
+                              })
+                            }
+                          />
+                          <em>{watermark.marginPercent}%</em>
+                        </span>
+                      </label>
+                    </div>
+                    <div className="field">
+                      <label className="field-row">
+                        <span>Opacidad</span>
+                        <span className="field-range">
+                          <input
+                            type="range"
+                            min={5}
+                            max={100}
+                            step={5}
+                            value={Math.round(watermark.opacity)}
+                            onChange={(event) =>
+                              updateWatermark({
+                                opacity: Number(event.target.value),
+                              })
+                            }
+                          />
+                          <em>{Math.round(watermark.opacity)}%</em>
+                        </span>
+                      </label>
+                    </div>
+                  </>
+                )}
+              </SettingsSection>
             </>
           )}
-          <div className="field-note">
-            Se aplica al preparador (Individual y Lote) y a las exportaciones
-            del Editor. Con marca de agua el preparador usa codificación por
-            software para garantizar la superposición.
+        </div>
+
+        <div className="settings-footer">
+          {error && <div className="inline-error">{error}</div>}
+          <div className="modal-actions">
+            <button type="button" className="secondary-button" onClick={onClose}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              className="primary-button small"
+              disabled={!draft.outputDir.trim() || saving}
+              onClick={() => void save()}
+            >
+              {saving ? "Guardando…" : "Guardar"}
+            </button>
           </div>
-        </div>
 
-        {error && <div className="inline-error">{error}</div>}
-
-        <div className="modal-actions">
-          <button type="button" className="secondary-button" onClick={onClose}>
-            Cancelar
-          </button>
-          <button
-            type="button"
-            className="primary-button small"
-            disabled={!draft.outputDir.trim() || saving}
-            onClick={() => void save()}
-          >
-            {saving ? "Guardando…" : "Guardar"}
-          </button>
-        </div>
-
-        <div className="modal-foot">
-          Todo se procesa en tu equipo. La app no sube tus videos a ningún
-          servidor.
+          <div className="modal-foot">
+            Todo se procesa en tu equipo. La app no sube tus videos a ningún
+            servidor.
+          </div>
         </div>
       </div>
     </div>

@@ -6,6 +6,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ArchiveCodec,
   BatchJob,
+  CropFocus,
   DonePayload,
   EncodeErrorPayload,
   EncodeNotePayload,
@@ -37,7 +38,14 @@ import {
   newJobId,
   orientedSize,
 } from "./lib/format";
+import {
+  clampCropFocus,
+  cropGeometry,
+  cropPositionLabel,
+  DEFAULT_CROP_FOCUS,
+} from "./lib/crop";
 import { BatchCard } from "./components/BatchCard";
+import { CropModal } from "./components/CropModal";
 import { DropZone } from "./components/DropZone";
 import { MediaCard } from "./components/MediaCard";
 import { PresetPicker } from "./components/PresetPicker";
@@ -97,6 +105,8 @@ export default function App() {
   const [archiveCodec, setArchiveCodec] = useState<ArchiveCodec>("av1");
   const [orientation, setOrientation] = useState<Orientation>("horizontal");
   const [fill, setFill] = useState<FillMode>("blur");
+  const [cropFocus, setCropFocus] = useState<CropFocus>(DEFAULT_CROP_FOCUS);
+  const [cropModalOpen, setCropModalOpen] = useState(false);
   const [trim, setTrim] = useState<TrimRange | null>(null);
   const [trimOpen, setTrimOpen] = useState(false);
   const [stabilization, setStabilization] = useState<StabilizationSettings>(
@@ -153,6 +163,7 @@ export default function App() {
     encoderPreference: "auto",
     speed: "quality",
     qualitySearch: true,
+    gpuOmitCpuFilters: false,
     enhance: { denoise: "auto", sharpen: "auto", deband: true, autoColor: false },
     watermark: {
       enabled: false,
@@ -223,6 +234,56 @@ export default function App() {
     const target = activePresetSize.width / activePresetSize.height;
     return Math.abs(source - target) > 0.02;
   }, [media, activePresetSize]);
+
+  const cropGeometryPreview = useMemo(() => {
+    if (!media || !activePresetSize) {
+      return null;
+    }
+    return cropGeometry(
+      media.displayWidth,
+      media.displayHeight,
+      activePresetSize.width,
+      activePresetSize.height,
+      cropFocus,
+    );
+  }, [media, activePresetSize, cropFocus]);
+
+  const cropActive =
+    fill === "fill" &&
+    aspectMismatch &&
+    activePreset?.kind === "social" &&
+    quality !== "archive" &&
+    Boolean(cropGeometryPreview?.axis);
+
+  const needsCropFor = useCallback(
+    (preset: Preset | null | undefined, nextOrientation: Orientation) => {
+      if (
+        !media ||
+        !preset ||
+        preset.kind !== "social" ||
+        quality === "archive"
+      ) {
+        return false;
+      }
+      const size = orientedSize(preset, nextOrientation);
+      if (!size) {
+        return false;
+      }
+      const sourceAspect = media.displayWidth / media.displayHeight;
+      const targetAspect = size.width / size.height;
+      return (
+        Math.abs(sourceAspect - targetAspect) > 0.02 &&
+        cropGeometry(
+          media.displayWidth,
+          media.displayHeight,
+          size.width,
+          size.height,
+          cropFocus,
+        ).axis !== null
+      );
+    },
+    [media, quality, cropFocus],
+  );
 
   const hardwareEncoder = useMemo(
     () =>
@@ -311,6 +372,7 @@ export default function App() {
           encoderPreference: "auto",
     speed: "quality",
     qualitySearch: true,
+    gpuOmitCpuFilters: false,
     enhance: { denoise: "auto", sharpen: "auto", deband: true, autoColor: false },
           watermark: {
             enabled: false,
@@ -364,6 +426,8 @@ export default function App() {
     setMedia(null);
     setThumbnail(null);
     setRecommendedId(null);
+    setCropFocus(DEFAULT_CROP_FOCUS);
+    setCropModalOpen(false);
     setBatch(null);
     setBatchRunning(false);
     batchRef.current = null;
@@ -814,6 +878,7 @@ export default function App() {
           fill,
           orientation,
           trim,
+          cropFocus,
           encoderOverride: null,
         });
         if (!cancelled) {
@@ -850,6 +915,7 @@ export default function App() {
     fill,
     orientation,
     trim,
+    cropFocus,
     step,
   ]);
 
@@ -877,6 +943,7 @@ export default function App() {
         fill,
         orientation,
         trim,
+        cropFocus,
         encoderOverride: null,
         voiceLeveling: currentSettings.voiceLeveling ?? "off",
         stabilization,
@@ -895,6 +962,7 @@ export default function App() {
     fill,
     orientation,
     trim,
+    cropFocus,
     engineBusy,
     currentSettings.voiceLeveling,
     stabilization,
@@ -1077,6 +1145,8 @@ export default function App() {
     setNote(null);
     setTrim(null);
     setTrimOpen(false);
+    setCropFocus(DEFAULT_CROP_FOCUS);
+    setCropModalOpen(false);
     setStep("idle");
     setRecommendedId(null);
     setBatch(null);
@@ -1088,17 +1158,26 @@ export default function App() {
   const choosePreset = useCallback(
     (id: string) => {
       setPresetId(id);
+      if (fill === "fill") {
+        const nextPreset = presets.find((preset) => preset.id === id) ?? null;
+        if (needsCropFor(nextPreset, orientation)) {
+          setCropModalOpen(true);
+        }
+      }
       if (step === "error" && media) {
         setError(null);
         setStep("ready");
       }
     },
-    [step, media],
+    [presets, fill, orientation, needsCropFor, step, media],
   );
 
   const chooseQuality = useCallback(
     (next: QualityChoice) => {
       setQuality(next);
+      if (next === "archive") {
+        setCropModalOpen(false);
+      }
       if (step === "error" && media) {
         setError(null);
         setStep("ready");
@@ -1109,18 +1188,38 @@ export default function App() {
 
   const chooseFill = useCallback(
     (next: FillMode) => {
+      if (next === "fill" && needsCropFor(activePreset, orientation)) {
+        setCropModalOpen(true);
+        return;
+      }
       setFill(next);
       if (step === "error" && media) {
         setError(null);
         setStep("ready");
       }
     },
-    [step, media],
+    [activePreset, orientation, needsCropFor, step, media],
   );
 
   const chooseOrientation = useCallback(
     (next: Orientation) => {
       setOrientation(next);
+      if (fill === "fill" && needsCropFor(activePreset, next)) {
+        setCropModalOpen(true);
+      }
+      if (step === "error" && media) {
+        setError(null);
+        setStep("ready");
+      }
+    },
+    [activePreset, fill, needsCropFor, step, media],
+  );
+
+  const applyCrop = useCallback(
+    (next: CropFocus) => {
+      setCropFocus(clampCropFocus(next));
+      setFill("fill");
+      setCropModalOpen(false);
       if (step === "error" && media) {
         setError(null);
         setStep("ready");
@@ -1330,6 +1429,15 @@ export default function App() {
               disabled={
                 step === "encoding" || (step === "batch" && batchRunning)
               }
+              cropPreview={
+                cropActive && activePresetSize
+                  ? {
+                      focus: cropFocus,
+                      targetWidth: activePresetSize.width,
+                      targetHeight: activePresetSize.height,
+                    }
+                  : null
+              }
             />
           )}
 
@@ -1403,7 +1511,25 @@ export default function App() {
                         {fill === "blur"
                           ? "Fondo difuminado y video centrado."
                           : fill === "fill"
-                            ? "Recorta los lados para llenar el formato."
+                            ? cropActive && cropGeometryPreview?.axis
+                              ? (
+                                  <>
+                                    Sección:{" "}
+                                    {cropPositionLabel(
+                                      cropFocus,
+                                      cropGeometryPreview.axis,
+                                    )}
+                                    .{" "}
+                                    <button
+                                      type="button"
+                                      className="crop-adjust-link"
+                                      onClick={() => setCropModalOpen(true)}
+                                    >
+                                      Cambiar sección
+                                    </button>
+                                  </>
+                                )
+                              : "Recorta los lados para llenar el formato."
                             : "Añade barras negras y conserva el encuadre."}
                       </div>
                     </div>
@@ -1579,6 +1705,7 @@ export default function App() {
                       fill,
                       orientation,
                       trim,
+                      cropFocus,
                     }
                   : null
               }
@@ -1772,6 +1899,25 @@ export default function App() {
           onOpenExternal={() => void openPath(media.path)}
         />
       )}
+
+      {cropModalOpen &&
+        media &&
+        activePresetSize &&
+        activePreset?.kind === "social" &&
+        quality !== "archive" && (
+          <CropModal
+            path={media.path}
+            title={fileName(media.path)}
+            thumbnail={thumbnail}
+            sourceWidth={media.displayWidth}
+            sourceHeight={media.displayHeight}
+            targetWidth={activePresetSize.width}
+            targetHeight={activePresetSize.height}
+            initialFocus={cropFocus}
+            onApply={applyCrop}
+            onClose={() => setCropModalOpen(false)}
+          />
+        )}
 
       {preview && (
         <VideoPreview

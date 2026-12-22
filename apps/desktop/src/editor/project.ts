@@ -131,6 +131,8 @@ export function defaultAudioFx(): EditorAudioFx {
     compressor: false,
     eqPreset: "flat",
     voiceLeveling: "off",
+    deesser: false,
+    gateThresholdDb: 0,
   };
 }
 
@@ -142,6 +144,8 @@ export function audioFxPreset(kind: "none" | "voice" | "ambient"): EditorAudioFx
       compressor: true,
       eqPreset: "voice",
       voiceLeveling: "off",
+      deesser: true,
+      gateThresholdDb: 0,
     };
   }
   if (kind === "ambient") {
@@ -151,6 +155,8 @@ export function audioFxPreset(kind: "none" | "voice" | "ambient"): EditorAudioFx
       compressor: false,
       eqPreset: "flat",
       voiceLeveling: "off",
+      deesser: false,
+      gateThresholdDb: 0,
     };
   }
   return defaultAudioFx();
@@ -165,7 +171,9 @@ export function isAudioFxActive(fx: EditorAudioFx | null | undefined): boolean {
     fx.denoiseDb > 0.001 ||
     fx.compressor ||
     fx.eqPreset !== "flat" ||
-    (fx.voiceLeveling ?? "off") !== "off"
+    (fx.voiceLeveling ?? "off") !== "off" ||
+    fx.deesser ||
+    fx.gateThresholdDb < -1
   );
 }
 
@@ -2873,7 +2881,17 @@ function parseAudioFx(value: unknown): EditorAudioFx {
     compressor: Boolean(source.compressor),
     eqPreset,
     voiceLeveling,
+    deesser: Boolean(source.deesser),
+    gateThresholdDb: normalizeGateThreshold(source.gateThresholdDb),
   };
+}
+
+function normalizeGateThreshold(value: unknown): number {
+  const raw = numberOr(value, 0);
+  if (raw >= -1) {
+    return 0;
+  }
+  return clamp(raw, -60, -15);
 }
 
 function parseAssets(value: unknown): EditorAsset[] {

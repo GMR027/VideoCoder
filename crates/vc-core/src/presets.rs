@@ -29,6 +29,10 @@ pub struct Preset {
     /// Preset superior al que se pasa si la fuente es suficientemente grande.
     #[serde(default)]
     pub upgrade_to: Option<PresetUpgrade>,
+    /// Preset mejor que se sugiere (sin cambiarlo) cuando la fuente llega al
+    /// tamaño indicado; el usuario decide.
+    #[serde(default)]
+    pub suggest: Option<PresetSuggestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,8 +92,18 @@ pub struct Limits {
     pub trim_to_limit: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSuggestion {
+    pub preset_id: String,
+    pub min_short_side: u32,
+    /// Por qué conviene, en una frase para el usuario.
+    pub reason: String,
+}
+
 const BUILTIN_PRESETS: &[&str] = &[
     include_str!("../../../presets/youtube-1080p.json"),
+    include_str!("../../../presets/youtube-1440p.json"),
     include_str!("../../../presets/youtube-4k.json"),
     include_str!("../../../presets/instagram-reels.json"),
     include_str!("../../../presets/tiktok.json"),

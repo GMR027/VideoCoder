@@ -2017,11 +2017,19 @@
 .editor-timeline-body {
   display: flex;
   min-height: 0;
+  align-items: flex-start;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .timeline-headers {
+  position: sticky;
+  left: 0;
+  z-index: 12;
   width: 126px;
+  min-height: 100%;
   flex: none;
+  align-self: flex-start;
   border-right: 1px solid var(--border);
   background: #17191c;
 }
@@ -2060,6 +2068,16 @@
 
 .timeline-track-header.is-locked .track-name {
   color: var(--warning);
+}
+
+.track-lane-count {
+  flex: none;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: var(--select-soft);
+  color: #b9dcff;
+  font-size: 8px;
+  font-weight: 700;
 }
 
 .track-kind {
@@ -2115,10 +2133,44 @@
 }
 
 .timeline-scroll {
-  flex: 1;
+  flex: 1 0 auto;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
+  min-height: 100%;
+  align-self: flex-start;
+  overflow: visible;
+}
+
+.timeline-selection-chip {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 190px;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 3px;
+  border: 1px solid rgba(90, 169, 255, 0.42);
+  border-radius: 999px;
+  background: rgba(90, 169, 255, 0.12);
+  color: #d8ebff;
+  font-size: 9px;
+}
+
+.timeline-selection-kind {
+  display: inline-grid;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  place-items: center;
+  border-radius: 4px;
+  background: var(--select);
+  color: #08111c;
+  font-size: 8px;
+  font-weight: 700;
+}
+
+.timeline-selection-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .editor-timeline.is-panning,
@@ -2197,12 +2249,18 @@
   background: #3a3122;
   cursor: grab;
   user-select: none;
+  transition:
+    opacity 0.12s ease,
+    filter 0.12s ease;
 }
 
 .timeline-title-clip.is-selected {
-  z-index: 4;
-  border-color: var(--warning);
-  box-shadow: 0 0 0 1px var(--warning);
+  z-index: 9;
+  border: 2px solid var(--select);
+  box-shadow:
+    0 0 0 2px rgba(7, 9, 12, 0.92),
+    0 0 0 4px var(--select),
+    0 0 14px rgba(90, 169, 255, 0.45);
 }
 
 .timeline-title-clip:active {
@@ -2210,13 +2268,26 @@
 }
 
 .timeline-title-clip.is-dragging {
-  z-index: 5;
+  z-index: 10;
   opacity: 0.76;
 }
 
-.timeline-title-clip.is-trimming,
+.timeline-title-clip.is-trimming {
+  z-index: 11;
+}
+
 .timeline-audio-clip.is-trimming {
   z-index: 6;
+}
+
+.timeline-track-row.has-selection .timeline-title-clip:not(.is-selected) {
+  opacity: 0.48;
+  filter: saturate(0.75);
+}
+
+.timeline-track-row.has-selection
+  .timeline-title-clip:not(.is-selected):hover {
+  opacity: 0.82;
 }
 
 .timeline-title-name {
@@ -4186,8 +4257,9 @@
 
 .editor-view .editor-timeline-body {
   flex: 1;
-  overflow-x: hidden;
-  overflow-y: auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .editor-split-handle {
@@ -4302,6 +4374,312 @@
   text-overflow: ellipsis;
 }
 
+.graphics-search {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.graphics-search .text-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: none;
+  background: #141619;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 10px;
+}
+
+.graphics-search .text-input:focus {
+  border-color: var(--border-strong);
+}
+
+.graphics-search input[type="search"]::-webkit-search-cancel-button {
+  display: none;
+}
+
+.graphics-library-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.graphics-group-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.graphics-group-actions .telegram-link-button {
+  font-size: 8.5px;
+}
+
+.graphics-new-group {
+  flex: none;
+  color: var(--accent-2);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.graphics-group-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.graphics-group-toolbar .telegram-link-button {
+  font-size: 8.5px;
+}
+
+.telegram-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.telegram-group {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #141619;
+}
+
+.telegram-group-head-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.telegram-group-head {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.telegram-group-edit {
+  flex: none;
+  margin-right: 6px;
+  color: var(--dim);
+}
+
+.telegram-group-edit:hover {
+  color: var(--text);
+}
+
+.telegram-group-head:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.telegram-group-head:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.telegram-group-chevron {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--dim);
+  transition: transform 0.16s ease;
+}
+
+.telegram-group.is-open .telegram-group-chevron {
+  color: var(--muted);
+  transform: rotate(180deg);
+}
+
+.telegram-group-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  overflow: hidden;
+  border-radius: 7px;
+  background: rgba(169, 180, 194, 0.12);
+  color: #d8d3c8;
+}
+
+.telegram-group-icon.has-cover {
+  border: 1px solid var(--border);
+  background: #0b0d10;
+}
+
+.telegram-group-icon img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.telegram-group-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.telegram-group-name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telegram-group-meta {
+  color: var(--dim);
+  font-size: 8.5px;
+}
+
+.telegram-group-grid {
+  padding: 2px 7px 8px;
+}
+
+.telegram-group-empty {
+  padding: 2px 10px 8px;
+  color: var(--dim);
+  font-size: 9.5px;
+}
+
+.telegram-group-add {
+  display: flex;
+  width: calc(100% - 14px);
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin: 0 7px 8px;
+  padding: 6px 8px;
+  border: 1px dashed var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 9px;
+  cursor: pointer;
+}
+
+.telegram-group-add:hover {
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text);
+}
+
+/* Diálogo para crear o editar un grupo de stickers */
+
+.sticker-group-modal {
+  width: min(520px, 100%);
+}
+
+.sticker-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sticker-group-cover-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.sticker-group-cover-preview {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 84px;
+  height: 84px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #141619;
+  color: var(--dim);
+}
+
+.sticker-group-cover-preview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.sticker-group-cover-actions {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.sticker-group-cover-actions .secondary-button {
+  justify-content: center;
+}
+
+.sticker-group-content-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sticker-group-content-row .secondary-button {
+  justify-content: center;
+}
+
+.sticker-group-content-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.4;
+}
+
+.sticker-group-content-list strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sticker-group-content-list span {
+  overflow: hidden;
+  color: var(--dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sticker-group-modal .modal-actions {
+  margin-top: 16px;
+}
+
+.graphics-empty-search {
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  color: var(--dim);
+  font-size: 10px;
+  line-height: 1.45;
+  text-align: center;
+}
+
 .graphics-template-list {
   display: flex;
   flex-direction: column;
@@ -4372,9 +4750,91 @@
 }
 
 .editor-graphic-preview.is-selected {
-  outline: 1px solid var(--accent-2);
-  outline-offset: 2px;
+  cursor: move;
+}
+
+.editor-graphic-selection {
+  position: absolute;
+  z-index: 8;
+  box-sizing: border-box;
+  border: 2px solid var(--select);
   border-radius: 4px;
+  box-shadow:
+    0 0 0 2px rgba(7, 9, 12, 0.86),
+    0 0 0 4px rgba(90, 169, 255, 0.55),
+    0 0 18px rgba(90, 169, 255, 0.35);
+  cursor: move;
+  touch-action: none;
+}
+
+.editor-graphic-selection-corner {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border: 0 solid #dff0ff;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.8));
+}
+
+.editor-graphic-selection-corner.is-tl {
+  top: -3px;
+  left: -3px;
+  border-top-width: 2px;
+  border-left-width: 2px;
+}
+
+.editor-graphic-selection-corner.is-tr {
+  top: -3px;
+  right: -3px;
+  border-top-width: 2px;
+  border-right-width: 2px;
+}
+
+.editor-graphic-selection-corner.is-bl {
+  bottom: -3px;
+  left: -3px;
+  border-bottom-width: 2px;
+  border-left-width: 2px;
+}
+
+.editor-graphic-selection-corner.is-br {
+  right: -3px;
+  bottom: -3px;
+  border-right-width: 2px;
+  border-bottom-width: 2px;
+}
+
+.editor-graphic-selection-label {
+  position: absolute;
+  z-index: 9;
+  display: inline-flex;
+  max-width: 48%;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  padding: 3px 7px;
+  border: 1px solid rgba(90, 169, 255, 0.55);
+  border-radius: 5px;
+  background: rgba(11, 14, 18, 0.92);
+  color: #eaf4ff;
+  font-size: 9px;
+  line-height: 1.25;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.editor-graphic-selection-label strong {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.editor-graphic-selection-label em {
+  flex: none;
+  color: var(--muted);
+  font-size: 8px;
+  font-style: normal;
+  font-weight: 500;
 }
 
 .editor-graphic-sticker {
@@ -4459,8 +4919,39 @@
 }
 
 .timeline-graphic-clip.is-selected {
-  border-color: var(--accent-2);
-  box-shadow: 0 0 0 1px var(--accent-2);
+  border-color: var(--select);
+  box-shadow:
+    0 0 0 2px rgba(7, 9, 12, 0.92),
+    0 0 0 4px var(--select),
+    0 0 14px rgba(90, 169, 255, 0.45);
+}
+
+.timeline-track-row.graphic-row.is-stacked {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent 39px,
+    rgba(255, 255, 255, 0.035) 39px,
+    rgba(255, 255, 255, 0.035) 40px
+  );
+}
+
+.timeline-graphic-clip.is-stacked {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  padding: 3px 14px;
+}
+
+.timeline-graphic-clip.is-stacked .timeline-title-name,
+.timeline-graphic-clip.is-stacked .timeline-title-meta {
+  line-height: 1.1;
+}
+
+.timeline-title-clip.is-selected .timeline-fade-handle::after {
+  width: 8px;
+  height: 8px;
 }
 
 .text-input.compact {
@@ -5457,6 +5948,29 @@
   cursor: default;
 }
 
+.telegram-sticker-card.is-imported {
+  border-style: dashed;
+  border-color: rgba(127, 194, 142, 0.28);
+  background: rgba(127, 194, 142, 0.04);
+  opacity: 0.72;
+  cursor: default;
+}
+
+.telegram-sticker-card.is-imported:hover {
+  border-color: rgba(127, 194, 142, 0.28);
+  background: rgba(127, 194, 142, 0.04);
+}
+
+.telegram-sticker-card.is-imported .telegram-sticker-check {
+  border-color: rgba(127, 194, 142, 0.55);
+  background: rgba(127, 194, 142, 0.22);
+  color: #9ad3a6;
+}
+
+.telegram-sticker-card.is-imported .telegram-sticker-meta em {
+  color: #9ad3a6;
+}
+
 .telegram-sticker-check {
   position: absolute;
   top: 4px;
@@ -5603,4 +6117,318 @@
 .telegram-result-errors li {
   line-height: 1.45;
   word-break: break-word;
+}
+
+/* Telegram: asistente de conexión guiada */
+
+.telegram-modal-title {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.telegram-connection-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.2;
+}
+
+.telegram-connection-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #7fc28e;
+  box-shadow: 0 0 0 3px rgba(127, 194, 142, 0.12);
+}
+
+.telegram-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 34px 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.telegram-body {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.telegram-body .telegram-fields {
+  gap: 8px;
+}
+
+.telegram-body .telegram-pack,
+.telegram-body .telegram-progress,
+.telegram-body .telegram-result,
+.telegram-body .telegram-error {
+  margin-top: 0;
+}
+
+.telegram-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border: 1px solid rgba(120, 190, 140, 0.35);
+  border-radius: 8px;
+  background: rgba(120, 190, 140, 0.07);
+  color: #cfe6d3;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.telegram-notice svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.telegram-connected-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.telegram-connected-bar strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.telegram-intro {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid rgba(169, 180, 194, 0.2);
+  border-radius: 10px;
+  background: rgba(169, 180, 194, 0.06);
+}
+
+.telegram-intro-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: rgba(169, 180, 194, 0.12);
+  color: #d8d3c8;
+}
+
+.telegram-intro strong {
+  display: block;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.telegram-intro p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.telegram-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.telegram-step {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.telegram-step-number {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid rgba(216, 211, 200, 0.28);
+  border-radius: 50%;
+  background: rgba(216, 211, 200, 0.07);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.telegram-step-main {
+  min-width: 0;
+}
+
+.telegram-step-title {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.telegram-step p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.telegram-step code,
+.telegram-hint code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-size: 9.5px;
+}
+
+.telegram-step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.telegram-step-actions .secondary-button {
+  justify-content: center;
+}
+
+.telegram-token-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.telegram-token-row .text-input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
+.telegram-token-row .secondary-button {
+  flex: none;
+  justify-content: center;
+}
+
+.telegram-token-input {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.telegram-token-input .text-input {
+  padding-right: 38px;
+}
+
+.telegram-token-eye {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+}
+
+.telegram-connect-button {
+  justify-content: center;
+  margin-top: 10px;
+  min-width: 150px;
+}
+
+.telegram-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.telegram-account {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+}
+
+.telegram-account-avatar {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgba(127, 194, 142, 0.12);
+  color: #9ad3a6;
+}
+
+.telegram-account strong,
+.telegram-account span {
+  display: block;
+}
+
+.telegram-account strong {
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.telegram-account div > span {
+  overflow: hidden;
+  max-width: 36ch;
+  margin-top: 1px;
+  color: var(--dim);
+  font-size: 9.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telegram-account-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+
+.telegram-account-actions .telegram-link-button {
+  font-size: 10px;
+}
+
+.telegram-error > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.telegram-reconnect-button {
+  flex: none;
+  color: #e2a3a3;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.telegram-search-row .telegram-hint {
+  flex: 1;
+  min-width: 0;
 }

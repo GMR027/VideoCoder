@@ -3,18 +3,21 @@ import { defaultAudioFx } from "../editor/project";
 import { fileName } from "../lib/format";
 import type { VoiceLevelPreset } from "../types";
 import type {
+  AudioSilenceRange,
   StudioAsset,
   StudioAudioFx,
   StudioClip,
+  StudioDucking,
   StudioMaster,
   StudioProject,
   StudioTrack,
+  StudioTrackRole,
 } from "./types";
 
 export const STUDIO_MIN_CLIP_SEC = 0.05;
 export const STUDIO_MIN_SPEED = 0.25;
 export const STUDIO_MAX_SPEED = 4;
-export const STUDIO_MAX_VOLUME = 2;
+export const STUDIO_MAX_VOLUME = 4;
 export const STUDIO_SAMPLE_RATES = [44100, 48000] as const;
 export const STUDIO_MIN_LOUDNESS = -30;
 export const STUDIO_MAX_LOUDNESS = -5;
@@ -156,7 +159,46 @@ export function normalizeStudioFx(raw: unknown): StudioAudioFx {
     compressor: Boolean(source.compressor),
     eqPreset,
     voiceLeveling,
+    deesser: Boolean(source.deesser),
+    gateThresholdDb: (() => {
+      const raw = numberOr(source.gateThresholdDb, 0);
+      return raw < -1 ? clampNumber(raw, -60, -15) : 0;
+    })(),
   };
+}
+
+export function defaultStudioDucking(): StudioDucking {
+  return {
+    enabled: false,
+    reductionDb: 12,
+    attackMs: 20,
+    releaseMs: 350,
+    sensitivity: 0.5,
+  };
+}
+
+export function normalizeStudioDucking(raw: unknown): StudioDucking {
+  const fallback = defaultStudioDucking();
+  if (!raw || typeof raw !== "object") {
+    return fallback;
+  }
+  const source = raw as Partial<StudioDucking>;
+  return {
+    enabled: Boolean(source.enabled),
+    reductionDb: clampNumber(numberOr(source.reductionDb, fallback.reductionDb), 0, 24),
+    attackMs: clampNumber(numberOr(source.attackMs, fallback.attackMs), 1, 2000),
+    releaseMs: clampNumber(numberOr(source.releaseMs, fallback.releaseMs), 10, 9000),
+    sensitivity: clampNumber(numberOr(source.sensitivity, fallback.sensitivity), 0, 1),
+  };
+}
+
+export function normalizeStudioTrackRole(value: unknown): StudioTrackRole {
+  return value === "voz" ||
+    value === "musica" ||
+    value === "efectos" ||
+    value === "neutral"
+    ? value
+    : "neutral";
 }
 
 export function defaultStudioTrack(name = "Pista 1"): StudioTrack {
@@ -166,12 +208,14 @@ export function defaultStudioTrack(name = "Pista 1"): StudioTrack {
     volume: 1,
     muted: false,
     solo: false,
+    role: "neutral",
+    ducking: defaultStudioDucking(),
   };
 }
 
 export function createDefaultStudioProject(): StudioProject {
   return {
-    version: 1,
+    version: 2,
     name: "Proyecto de audio",
     sampleRate: 48000,
     tracks: [defaultStudioTrack("Pista 1")],
@@ -322,6 +366,8 @@ export function normalizeStudioProject(raw: unknown): StudioProject {
           volume: clampVolume(numberOr(track.volume, 1)),
           muted: Boolean(track.muted),
           solo: Boolean(track.solo),
+          role: normalizeStudioTrackRole(track.role),
+          ducking: normalizeStudioDucking(track.ducking),
         }))
     : [];
   const tracks =
@@ -373,7 +419,7 @@ export function normalizeStudioProject(raw: unknown): StudioProject {
       : 48000;
 
   return {
-    version: 1,
+    version: 2,
     name:
       typeof source.name === "string" && source.name.trim()
         ? source.name
@@ -495,5 +541,216 @@ export function makeStudioTrack(project: StudioProject): StudioTrack {
     volume: 1,
     muted: false,
     solo: false,
+    role: "neutral",
+    ducking: defaultStudioDucking(),
+  };
+}
+
+export function formatGainDb(linear: number): string {
+  if (!(linear > 0.0005)) {
+    return "-∞ dB";
+  }
+  const db = 20 * Math.log10(linear);
+  return `${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
+}
+
+export interface StudioLevelAdjustment {
+  gainDb: number;
+  volume: number;
+  clamped: boolean;
+}
+
+/** Volumen absoluto necesario para llevar un clip a un objetivo de loudness. */
+export function volumeForTargetLufs(
+  measuredLufs: number,
+  targetLufs: number,
+): StudioLevelAdjustment {
+  if (!Number.isFinite(measuredLufs) || measuredLufs <= -69) {
+    return { gainDb: 0, volume: 1, clamped: false };
+  }
+  const rawGain = targetLufs - measuredLufs;
+  const gainDb = Math.max(-24, Math.min(12, rawGain));
+  return {
+    gainDb,
+    volume: clampVolume(10 ** (gainDb / 20)),
+    clamped: Math.abs(gainDb - rawGain) > 0.001,
+  };
+}
+
+export interface StudioSilenceCut {
+  startSec: number;
+  endSec: number;
+}
+
+/** Tramos de silencio (tiempo de fuente) que se quitarían de un clip. */
+export function silenceCutsForClip(
+  clip: StudioClip,
+  silences: AudioSilenceRange[],
+  keepMarginSec: number,
+): StudioSilenceCut[] {
+  const trimStart = Math.max(0, clip.trimStartSec);
+  const trimEnd = Math.max(trimStart, clip.trimEndSec);
+  const margin = Math.max(0, keepMarginSec);
+  const sorted = [...silences].sort((left, right) => left.startSec - right.startSec);
+  const cuts: StudioSilenceCut[] = [];
+  for (const silence of sorted) {
+    if (silence.endSec <= trimStart || silence.startSec >= trimEnd) {
+      continue;
+    }
+    const rawStart = Math.max(trimStart, silence.startSec);
+    const rawEnd = Math.min(trimEnd, silence.endSec);
+    const start =
+      silence.startSec <= trimStart
+        ? rawStart
+        : Math.min(rawEnd, rawStart + margin);
+    const end =
+      silence.endSec >= trimEnd
+        ? rawEnd
+        : Math.max(start, rawEnd - margin);
+    if (end - start < MIN_SOURCE_SPAN) {
+      continue;
+    }
+    const last = cuts[cuts.length - 1];
+    if (last && start <= last.endSec + 0.0005) {
+      last.endSec = Math.max(last.endSec, end);
+    } else {
+      cuts.push({ startSec: start, endSec: end });
+    }
+  }
+  return cuts;
+}
+
+export interface StudioSilenceRemovalOptions {
+  keepMarginSec: number;
+  compact: boolean;
+}
+
+export interface StudioSilenceRemovalResult {
+  project: StudioProject;
+  removedSec: number;
+  cutCount: number;
+  affectedClipIds: string[];
+}
+
+/**
+ * Quita los silencios indicados de los clips seleccionados dividiéndolos en
+ * piezas (no destructivo). Con `compact` cierra el hueco desplazando lo que
+ * viene después en la misma pista.
+ */
+export function applySilenceRemoval(
+  project: StudioProject,
+  clipIds: string[],
+  silencesByAssetId: Record<string, AudioSilenceRange[]>,
+  options: StudioSilenceRemovalOptions,
+): StudioSilenceRemovalResult {
+  const targets = new Set(clipIds);
+  const nextClips: StudioClip[] = [];
+  const affected = new Set<string>();
+  let totalRemovedSec = 0;
+  let cutCount = 0;
+  const handledTracks = new Set<string>();
+
+  for (const track of project.tracks) {
+    handledTracks.add(track.id);
+    const trackClips = project.clips
+      .filter((clip) => clip.trackId === track.id)
+      .sort(
+        (left, right) =>
+          left.startSec - right.startSec || left.id.localeCompare(right.id),
+      );
+    let cumulativeShift = 0;
+    for (const clip of trackClips) {
+      const asset = findStudioAsset(project, clip.assetId);
+      const baseStart = Math.max(
+        0,
+        options.compact ? clip.startSec - cumulativeShift : clip.startSec,
+      );
+      const silences = asset ? (silencesByAssetId[asset.id] ?? []) : [];
+      const cuts =
+        targets.has(clip.id) && !clip.muted
+          ? silenceCutsForClip(clip, silences, options.keepMarginSec)
+          : [];
+      if (cuts.length === 0) {
+        nextClips.push(
+          normalizeStudioClip({ ...clip, startSec: baseStart }, asset),
+        );
+        continue;
+      }
+      const speed = clampSpeed(clip.speed);
+      const trimStart = Math.max(0, clip.trimStartSec);
+      const trimEnd = Math.max(trimStart + MIN_SOURCE_SPAN, clip.trimEndSec);
+      const segments: StudioSilenceCut[] = [];
+      let cursor = trimStart;
+      for (const cut of cuts) {
+        const start = Math.max(trimStart, Math.min(trimEnd, cut.startSec));
+        const end = Math.max(trimStart, Math.min(trimEnd, cut.endSec));
+        if (start - cursor >= MIN_SOURCE_SPAN) {
+          segments.push({ startSec: cursor, endSec: start });
+        }
+        cursor = Math.max(cursor, end);
+      }
+      if (trimEnd - cursor >= MIN_SOURCE_SPAN) {
+        segments.push({ startSec: cursor, endSec: trimEnd });
+      }
+      const keptSource = segments.reduce(
+        (total, segment) => total + (segment.endSec - segment.startSec),
+        0,
+      );
+      const removedSource = Math.max(0, trimEnd - trimStart - keptSource);
+      const removedTimeline = removedSource / speed;
+      affected.add(clip.id);
+      cutCount += cuts.length;
+      totalRemovedSec += removedTimeline;
+      if (options.compact) {
+        cumulativeShift += removedTimeline;
+      }
+      if (segments.length === 0) {
+        continue;
+      }
+      let keptBefore = 0;
+      segments.forEach((segment, index) => {
+        const segmentDuration = (segment.endSec - segment.startSec) / speed;
+        const isFirst = index === 0;
+        const isLast = index === segments.length - 1;
+        const edgeStartCut = segment.startSec > trimStart + 0.0001;
+        const edgeEndCut = segment.endSec < trimEnd - 0.0001;
+        const fadeIn = isFirst
+          ? Math.min(clip.fadeInSec, segmentDuration)
+          : edgeStartCut
+            ? Math.min(0.012, segmentDuration)
+            : 0;
+        const fadeOut = isLast
+          ? Math.min(clip.fadeOutSec, segmentDuration)
+          : edgeEndCut
+            ? Math.min(0.012, segmentDuration)
+            : 0;
+        nextClips.push(
+          normalizeStudioClip(
+            {
+              ...clip,
+              id: index === 0 ? clip.id : studioUid("clip"),
+              startSec: baseStart + keptBefore / speed,
+              trimStartSec: segment.startSec,
+              trimEndSec: segment.endSec,
+              fadeInSec: fadeIn,
+              fadeOutSec: fadeOut,
+            },
+            asset,
+          ),
+        );
+        keptBefore += segment.endSec - segment.startSec;
+      });
+    }
+  }
+  for (const clip of project.clips) {
+    if (!handledTracks.has(clip.trackId)) {
+      nextClips.push(clip);
+    }
+  }
+  return {
+    project: { ...project, clips: nextClips },
+    removedSec: totalRemovedSec,
+    cutCount,
+    affectedClipIds: [...affected],
   };
 }

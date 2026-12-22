@@ -3223,31 +3223,11 @@ fn audio_source_chain(source: &AudioSource, label: &str) -> (Vec<String>, String
 }
 
 fn sidechain_compress_filter(ducking: &EditorDucking) -> String {
-    let sensitivity = if ducking.sensitivity.is_finite() {
-        ducking.sensitivity.clamp(0.0, 1.0)
-    } else {
-        default_duck_sensitivity()
-    };
-    let threshold_db = -30.0 + sensitivity * 18.0;
-    let threshold_lin = 10f64.powf(threshold_db / 20.0).clamp(0.000976563, 1.0);
-    let reduction = if ducking.reduction_db.is_finite() {
-        ducking.reduction_db.clamp(0.0, 24.0)
-    } else {
-        default_duck_amount()
-    };
-    let ratio = (2.0 + reduction).clamp(1.0, 20.0);
-    let attack = if ducking.attack_ms.is_finite() {
-        ducking.attack_ms.clamp(0.01, 2000.0)
-    } else {
-        default_duck_attack()
-    };
-    let release = if ducking.release_ms.is_finite() {
-        ducking.release_ms.clamp(0.01, 9000.0)
-    } else {
-        default_duck_release()
-    };
-    format!(
-        "sidechaincompress=threshold={threshold_lin:.6}:ratio={ratio:.2}:attack={attack:.1}:release={release:.1}:makeup=1:level_sc=1:knee=2.82843"
+    crate::audio::sidechain_compress_filter(
+        ducking.reduction_db,
+        ducking.attack_ms,
+        ducking.release_ms,
+        ducking.sensitivity,
     )
 }
 
