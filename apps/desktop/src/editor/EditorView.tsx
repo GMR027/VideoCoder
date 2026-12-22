@@ -18,6 +18,7 @@ import type {
   EncoderPreference,
   MediaInfo,
   Preset,
+  SceneCut,
 } from "../types";
 import type {
   AudioFileInfo,
@@ -33,6 +34,7 @@ import type {
   EditorProject,
   EditorGraphicKind,
   EditorTitleClip,
+  EditorTracker,
   EditorTransform,
   EditorTransition,
   EditorTonemap,
@@ -41,6 +43,8 @@ import type {
   BuiltinSticker,
   PreviewAcceleration,
   ReframeAnalysis,
+  VisionAnalysis,
+  VisionBox,
   WaveformData,
 } from "./types";
 import {
@@ -89,6 +93,7 @@ import {
   scaleTitlesForCanvas,
   sliceProjectRange,
   sourceOffsetForClipElapsed,
+  sourceOffsetToTimelineElapsed,
   splitAudioClip,
   splitVideoClip,
   trackIsLocked,
@@ -109,6 +114,7 @@ import {
 } from "./EditorTimeline";
 import { moveVideoClip } from "./timelineEdit";
 import { EditorCanvasDialog } from "./EditorCanvasDialog";
+import { SceneDetectDialog } from "./SceneDetectDialog";
 import { EditorExportDialog } from "./EditorExportDialog";
 import { EditorExportQueueDialog } from "./EditorExportQueueDialog";
 import { useEditorExportQueue } from "./useEditorExportQueue";
@@ -134,10 +140,12 @@ import {
   encoderKindLabel,
   fileName,
   formatTimecode,
+  newJobId,
 } from "../lib/format";
 import {
   IconChevronDown,
   IconFilm,
+  IconEdit,
   IconLoader,
   IconRedo,
   IconSettings,
@@ -147,6 +155,7 @@ import {
 import "./editor.css";
 
 import { useTracking } from "./useTracking";
+import { makeTracker } from "./tracking";
 
 type Props = {
   active: boolean;
@@ -265,6 +274,8 @@ const PREVIEW_MIN_HEIGHT = 200;
 interface EditorLayout {
   /** Altura máxima de la timeline en px; null = valor por defecto. */
   timelineHeight: number | null;
+  /** Timeline plegada para dejar más espacio a la vista previa. */
+  timelineCollapsed: boolean;
   /** Paneles laterales ocultos para ampliar la vista previa. */
   previewFocus: boolean;
 }
@@ -280,10 +291,15 @@ function loadEditorLayout(): EditorLayout {
         Number.isFinite(parsed.timelineHeight)
           ? Math.max(TIMELINE_MIN_HEIGHT, parsed.timelineHeight)
           : null,
+      timelineCollapsed: parsed.timelineCollapsed === true,
       previewFocus: parsed.previewFocus === true,
     };
   } catch {
-    return { timelineHeight: null, previewFocus: false };
+    return {
+      timelineHeight: null,
+      timelineCollapsed: false,
+      previewFocus: false,
+    };
   }
 }
 
@@ -407,6 +423,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [trimClipId, setTrimClipId] = useState<string | null>(null);
+  const [sceneClipId, setSceneClipId] = useState<string | null>(null);
   const [libraryTrimAssetId, setLibraryTrimAssetId] = useState<string | null>(
     null,
   );
@@ -426,6 +443,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     normalizeOutputFormat(null),
   );
   const [exportNormalizeAudio, setExportNormalizeAudio] = useState(true);
+  const [exportExtraAudioTrackIds, setExportExtraAudioTrackIds] = useState<
+    string[]
+  >([]);
   const [exportTargetLufs, setExportTargetLufs] = useState(-14);
   const [exportTruePeakDbtp, setExportTruePeakDbtp] = useState(-1);
   const [exportTonemap, setExportTonemap] = useState<EditorTonemap>({
@@ -442,6 +462,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [layout] = useState<EditorLayout>(() => loadEditorLayout());
   const [timelineHeight, setTimelineHeight] = useState<number | null>(
     layout.timelineHeight,
+  );
+  const [timelineCollapsed, setTimelineCollapsed] = useState(
+    layout.timelineCollapsed,
   );
   const [previewFocus, setPreviewFocus] = useState(layout.previewFocus);
   const editorViewRef = useRef<HTMLDivElement | null>(null);
@@ -660,12 +683,12 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     try {
       window.localStorage.setItem(
         EDITOR_LAYOUT_KEY,
-        JSON.stringify({ timelineHeight, previewFocus }),
+        JSON.stringify({ timelineHeight, timelineCollapsed, previewFocus }),
       );
     } catch {
       // Sin persistencia local disponible.
     }
-  }, [previewFocus, timelineHeight]);
+  }, [previewFocus, timelineCollapsed, timelineHeight]);
 
   // Divisor entre vista previa y timeline: arrastrar hacia abajo da más
   // altura a la vista previa; doble clic vuelve al reparto por defecto.
@@ -845,6 +868,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     : null;
   const trimClip = trimClipId ? findClip(project, trimClipId) : null;
   const trimAsset = trimClip ? findAsset(project, trimClip.assetId) : null;
+  const sceneClip = sceneClipId ? findClip(project, sceneClipId) : null;
+  const sceneAsset = sceneClip ? findAsset(project, sceneClip.assetId) : null;
   const libraryTrimAsset = libraryTrimAssetId
     ? project.assets.find((asset) => asset.id === libraryTrimAssetId) ?? null
     : null;
@@ -1041,7 +1066,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
 
     const currentProject = projectRef.current;
     const duration = projectDuration(currentProject);
-    if (currentProject.clips.length === 0 || duration <= 0) {
+    if (duration <= 0) {
       return;
     }
 
@@ -1281,6 +1306,20 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const changeColorLooks = useCallback(
     (looks: import("./types").EditorColorLook[]) => {
       update((state) => ({ ...state, colorLooks: looks }));
+    },
+    [update],
+  );
+
+  const changeChapters = useCallback(
+    (chapters: import("./types").EditorChapter[]) => {
+      update((state) => ({ ...state, chapters }));
+    },
+    [update],
+  );
+
+  const changeSubtitles = useCallback(
+    (subtitles: import("./types").EditorSubtitleTrack[]) => {
+      update((state) => ({ ...state, subtitles }));
     },
     [update],
   );
@@ -2240,6 +2279,396 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       onToast("Coloca el cursor sobre un clip para dividirlo.");
     }
   }, [onToast, pausePlayback, projectRef, update]);
+
+  const openSceneDetect = useCallback(() => {
+    const current = projectRef.current;
+    const clipId = selectedClipRef.current;
+    if (!clipId) {
+      onToast("Selecciona un clip de video para detectar escenas.");
+      return;
+    }
+    const clip = findClip(current, clipId);
+    if (!clip) {
+      onToast("Selecciona un clip de video para detectar escenas.");
+      return;
+    }
+    if (trackIsLocked(current, clip.trackId)) {
+      onToast("La capa está bloqueada. Desbloquéala para detectar escenas.");
+      return;
+    }
+    const asset = findAsset(current, clip.assetId);
+    if (!asset || asset.kind !== "video") {
+      onToast("Selecciona un clip de video (no una imagen).");
+      return;
+    }
+    if ((clip.speedKeyframes?.length ?? 0) > 0) {
+      onToast(
+        "La detección de escenas no está disponible con rampas de velocidad en esta fase.",
+      );
+      return;
+    }
+    if (clipSourceSpan(clip) < 1.0) {
+      onToast("El clip es demasiado corto para detectar escenas.");
+      return;
+    }
+    pausePlayback();
+    setSceneClipId(clipId);
+  }, [onToast, pausePlayback]);
+
+  const applySceneCuts = useCallback(
+    (cuts: SceneCut[]) => {
+      const clipId = sceneClipId;
+      setSceneClipId(null);
+      if (!clipId) {
+        return;
+      }
+      const current = projectRef.current;
+      const clip = findClip(current, clipId);
+      if (!clip) {
+        return;
+      }
+      if (trackIsLocked(current, clip.trackId)) {
+        onToast("La capa está bloqueada. Desbloquéala para dividir escenas.");
+        return;
+      }
+      const timelineCuts = cuts
+        .map((cut) => {
+          const offset = cut.timeSec - clip.trimStartSec;
+          return clip.startSec + sourceOffsetToTimelineElapsed(clip, offset);
+        })
+        .sort((left, right) => left - right);
+      let next = current;
+      let rightClipId = clip.id;
+      let applied = 0;
+      for (const time of timelineCuts) {
+        const rightClip = findClip(next, rightClipId);
+        if (!rightClip) {
+          break;
+        }
+        if (
+          time <= rightClip.startSec + 0.05 ||
+          time >= clipEnd(rightClip) - 0.05
+        ) {
+          continue;
+        }
+        const result = splitVideoClip(next, rightClipId, time);
+        if (!result) {
+          continue;
+        }
+        next = result.project;
+        rightClipId = result.newClipId;
+        applied += 1;
+      }
+      if (applied === 0) {
+        onToast("No se pudo dividir el clip en los cortes detectados.");
+        return;
+      }
+      update(() => next);
+      onToast(
+        `${applied} ${applied === 1 ? "corte aplicado" : "cortes aplicados"} · ${
+          applied + 1
+        } escenas`,
+      );
+    },
+    [onToast, sceneClipId, update],
+  );
+
+  const separateAudioStems = useCallback(async () => {
+    const current = projectRef.current;
+    const clipId = selectedAudioClipRef.current;
+    const clip = clipId ? findAudioClip(current, clipId) : null;
+    const asset = clip ? findAsset(current, clip.assetId) : null;
+    if (!clip || !asset || asset.kind !== "audio") {
+      onToast("Selecciona un clip de audio externo para separar voz y música.");
+      return;
+    }
+    const span = Math.max(0.1, clip.trimEndSec - clip.trimStartSec);
+    onToast("Separando voz e instrumental…");
+    try {
+      const jobId = newJobId();
+      const result = await invoke<{
+        vocalsPath: string;
+        instrumentalPath: string;
+        note: string;
+      }>("separate_stems", {
+        jobId,
+        input: asset.path,
+        startSec: clip.trimStartSec,
+        durationSec: span,
+      });
+      const [vocalsInfo, instInfo] = await Promise.all([
+        invoke<AudioFileInfo>("probe_audio", { path: result.vocalsPath }),
+        invoke<AudioFileInfo>("probe_audio", {
+          path: result.instrumentalPath,
+        }),
+      ]);
+      let createdId = "";
+      update((state) => {
+        const targetClip = state.audioClips.find((item) => item.id === clip.id);
+        if (!targetClip) {
+          return state;
+        }
+        const base = `stem-${Date.now().toString(36)}`;
+        const vocalTrack: EditorAudioTrack = {
+          id: `${base}-voz`,
+          name: "Voz separada",
+          volume: 1,
+          muted: false,
+          role: "voz",
+          ducking: defaultDucking(),
+        };
+        const instTrack: EditorAudioTrack = {
+          id: `${base}-inst`,
+          name: "Instrumental",
+          volume: 1,
+          muted: false,
+          role: "musica",
+          ducking: defaultDucking(),
+        };
+        const vocalAsset = {
+          ...audioAssetFromFile(vocalsInfo),
+          name: "Voz separada",
+        };
+        const instAsset = {
+          ...audioAssetFromFile(instInfo),
+          name: "Instrumental",
+        };
+        const vocalClip = makeAudioClip(
+          vocalAsset,
+          vocalTrack.id,
+          targetClip.startSec,
+        );
+        vocalClip.speed = targetClip.speed;
+        vocalClip.volume = targetClip.volume;
+        vocalClip.fadeInSec = targetClip.fadeInSec;
+        vocalClip.fadeOutSec = targetClip.fadeOutSec;
+        const instClip = makeAudioClip(
+          instAsset,
+          instTrack.id,
+          targetClip.startSec,
+        );
+        instClip.speed = targetClip.speed;
+        instClip.volume = targetClip.volume;
+        instClip.fadeInSec = targetClip.fadeInSec;
+        instClip.fadeOutSec = targetClip.fadeOutSec;
+        createdId = vocalClip.id;
+        return {
+          ...state,
+          assets: [...state.assets, vocalAsset, instAsset],
+          audioTracks: [...state.audioTracks, vocalTrack, instTrack],
+          audioClips: [
+            ...state.audioClips.map((item) =>
+              item.id === targetClip.id ? { ...item, muted: true } : item,
+            ),
+            vocalClip,
+            instClip,
+          ],
+        };
+      });
+      if (createdId) {
+        setSelectedAudioClipId(createdId);
+      }
+      onToast(result.note);
+    } catch (error) {
+      onToast(`No se pudo separar el audio: ${String(error)}`);
+    }
+  }, [onToast, projectRef, update]);
+
+  const autoDetectPrivacy = useCallback(async () => {
+    const current = projectRef.current;
+    const clipId = selectedClipRef.current;
+    const clip = clipId ? findClip(current, clipId) : null;
+    const asset = clip ? findAsset(current, clip.assetId) : null;
+    if (!clip || !asset || asset.kind !== "video") {
+      onToast("Selecciona un clip de video para detectar caras y matrículas.");
+      return;
+    }
+    if (trackIsLocked(current, clip.trackId)) {
+      onToast("La capa está bloqueada. Desbloquéala para añadir zonas.");
+      return;
+    }
+    const span = clipSourceSpan(clip);
+    if (span < 0.2) {
+      onToast("El clip es demasiado corto para detectar.");
+      return;
+    }
+    pausePlayback();
+    onToast("Detectando caras y matrículas con la visión local…");
+    try {
+      const analysis = await invoke<VisionAnalysis>("analyze_vision", {
+        path: asset.path,
+        startSec: clip.trimStartSec,
+        durationSec: span,
+        fps: 4,
+        detectPlates: true,
+      });
+      const iou = (a: VisionBox, b: VisionBox) => {
+        const x0 = Math.max(a.x, b.x);
+        const y0 = Math.max(a.y, b.y);
+        const x1 = Math.min(a.x + a.w, b.x + b.w);
+        const y1 = Math.min(a.y + a.h, b.y + b.h);
+        const inter = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
+        const union = a.w * a.h + b.w * b.h - inter;
+        return union > 1e-7 ? inter / union : 0;
+      };
+      const pending: Array<{
+        kind: string;
+        lastTime: number;
+        lastBox: VisionBox;
+        samples: EditorTracker["samples"];
+      }> = [];
+      const frameInterval =
+        analysis.fps > 0 ? 1 / analysis.fps : 0.25;
+      for (const frame of analysis.frames) {
+        const boxes = [...frame.boxes]
+          .filter((box) => box.w * box.h >= 0.0006)
+          .sort((left, right) => right.w * right.h - left.w * left.h);
+        for (const box of boxes) {
+          const quad = [
+            box.x,
+            box.y,
+            box.x + box.w,
+            box.y,
+            box.x + box.w,
+            box.y + box.h,
+            box.x,
+            box.y + box.h,
+          ];
+          const sample = {
+            timeSec: frame.timeSec,
+            quad,
+            confidence: 1,
+            manual: false,
+          };
+          const matched = pending.find(
+            (entry) =>
+              entry.kind === box.kind &&
+              Math.abs(frame.timeSec - entry.lastTime) <= frameInterval * 3.5 &&
+              iou(entry.lastBox, box) >= 0.18,
+          );
+          if (matched) {
+            matched.samples.push(sample);
+            matched.lastBox = box;
+            matched.lastTime = frame.timeSec;
+          } else {
+            pending.push({
+              kind: box.kind,
+              lastTime: frame.timeSec,
+              lastBox: box,
+              samples: [sample],
+            });
+          }
+        }
+      }
+      const created: EditorTracker[] = [];
+      pending.forEach((entry, index) => {
+        const first = entry.samples[0].quad;
+        const corners = [
+          [first[0], first[1]],
+          [first[2], first[3]],
+          [first[4], first[5]],
+          [first[6], first[7]],
+        ];
+        const shape = {
+          kind: "rect" as const,
+          points: corners.map(([x, y]) => ({
+            x,
+            y,
+            inX: 0,
+            inY: 0,
+            outX: 0,
+            outY: 0,
+          })),
+        };
+        const tracker = makeTracker(
+          `privacy-${Date.now().toString(36)}-${index}`,
+          `${entry.kind === "plate" ? "Matrícula" : "Cara"} ${index + 1}`,
+          shape,
+        );
+        tracker.refQuad = first;
+        tracker.startSec = Math.max(
+          clip.trimStartSec,
+          entry.samples[0].timeSec,
+        );
+        tracker.endSec = Math.min(
+          clip.trimEndSec,
+          entry.samples[entry.samples.length - 1].timeSec + frameInterval,
+        );
+        tracker.samples = entry.samples;
+        tracker.content = {
+          ...tracker.content,
+          kind: "blur",
+          strength: 0.85,
+        };
+        tracker.feather = 6;
+        tracker.expand = 0.03;
+        tracker.opacity = 1;
+        created.push(tracker);
+      });
+      if (created.length === 0) {
+        onToast("No se detectaron caras ni matrículas con los ajustes actuales.");
+        return;
+      }
+      update((state) => ({
+        ...state,
+        clips: state.clips.map((item) =>
+          item.id === clip.id
+            ? { ...item, trackers: [...item.trackers, ...created] }
+            : item,
+        ),
+      }));
+      onToast(
+        `${created.length} ${
+          created.length === 1 ? "zona añadida" : "zonas añadidas"
+        } en Seguimiento. Revisa la vista previa antes de exportar.`,
+      );
+    } catch (error) {
+      onToast(
+        `No se pudo detectar: ${String(error)}. Si falta Visión local, instálala en Ajustes → Herramientas.`,
+      );
+    }
+  }, [onToast, pausePlayback, projectRef, update]);
+
+  const restoreFacesSelectedClip = useCallback(async () => {
+    const current = projectRef.current;
+    const clipId = selectedClipRef.current;
+    const clip = clipId ? findClip(current, clipId) : null;
+    const asset = clip ? findAsset(current, clip.assetId) : null;
+    if (!clip || !asset || asset.kind !== "video") {
+      onToast("Selecciona un clip de video para mejorar sus rostros.");
+      return;
+    }
+    if (trackIsLocked(current, clip.trackId)) {
+      onToast("La capa está bloqueada. Desbloquéala para modificar el clip.");
+      return;
+    }
+    onToast("Mejorando rostros con la visión local (puede tardar)…");
+    try {
+      const jobId = newJobId();
+      const outputPath = await invoke<string>("enhance_faces", {
+        jobId,
+        input: asset.path,
+        strength: 0.55,
+      });
+      const info = await invoke<MediaInfo>("probe_media", {
+        path: outputPath,
+      });
+      const nextAsset = assetFromMedia(info);
+      nextAsset.name = `${asset.name} · caras mejoradas`;
+      update((state) => ({
+        ...state,
+        assets: [...state.assets, nextAsset],
+        clips: state.clips.map((item) =>
+          item.id === clip.id ? { ...item, assetId: nextAsset.id } : item,
+        ),
+      }));
+      onToast("Rostros mejorados y clip actualizado. Se aplicó un filtro local suave (experimental).");
+    } catch (error) {
+      onToast(
+        `No se pudieron mejorar las caras: ${String(error)}. Si falta Visión local, instálala en Ajustes → Herramientas.`,
+      );
+    }
+  }, [onToast, projectRef, update]);
 
   const freezeSelectedFrame = useCallback(
     async (durationSec: number) => {
@@ -3298,6 +3727,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       audioBitrateKbps: exportFormat.audioBitrateKbps,
       tenBit: exportFormat.tenBit,
       normalizeAudio: exportNormalizeAudio,
+      extraAudioTrackIds: exportExtraAudioTrackIds.filter((id) =>
+        projectForExport.audioClips.some((clip) => clip.trackId === id),
+      ),
       targetLufs: exportTargetLufs,
       truePeakDbtp: exportTruePeakDbtp,
       tonemap: exportTonemap,
@@ -3307,6 +3739,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   }, [
     exportFill,
     exportFormat,
+    exportExtraAudioTrackIds,
     exportNormalizeAudio,
     exportQuality,
     exportQueue,
@@ -3894,6 +4327,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             }}
             onRemove={removeSelectedAudioClip}
             onPlay={playSelectedAudio}
+            onSeparateStems={separateAudioStems}
             advanced={advanced}
           />
         ) : (
@@ -3936,7 +4370,12 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             }
             onChangeTransformAtCursor={changeTransformAtCursor}
             onAutoReframe={() => autoReframeSelectedClip()}
+            onAutoDetectPrivacy={autoDetectPrivacy}
+            onRestoreFaces={restoreFacesSelectedClip}
             onChangeColorLooks={changeColorLooks}
+            onChangeChapters={changeChapters}
+            onChangeSubtitles={changeSubtitles}
+            onSeek={seekTo}
             onApplyColorToAll={applyColorToAllClips}
             onToast={onToast}
             libraryRoot={libraryRoot}
@@ -3970,7 +4409,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       ref={editorViewRef}
       className={`editor-view ${dragging ? "is-drop-target" : ""} ${
         previewFocus ? "is-preview-focus" : ""
-      }`}
+      } ${timelineCollapsed ? "is-timeline-collapsed" : ""}`}
       style={
         timelineHeight != null
           ? ({ "--timeline-max-h": `${timelineHeight}px` } as CSSProperties)
@@ -3979,7 +4418,6 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     >
       <header className="editor-toolbar">
         <div className="editor-title-block">
-          <span className="editor-eyebrow">Editor multipista</span>
           <input
             className="editor-project-name"
             value={nameDraft}
@@ -4003,6 +4441,27 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         </div>
 
         <div className="editor-toolbar-actions">
+          <button
+            type="button"
+            className="secondary-button compact"
+            onClick={() => {
+              setSelectedClipId(null);
+              setSelectedAudioClipId(null);
+              setSelectedTitleId(null);
+              setSelectedGraphicId(null);
+            }}
+            title="Capítulos y subtítulos del proyecto"
+          >
+            <IconEdit size={14} /> Capítulos
+          </button>
+          <button
+            type="button"
+            className="secondary-button compact"
+            onClick={openSceneDetect}
+            title="Detectar escenas y dividir el clip seleccionado"
+          >
+            <IconFilm size={14} /> Escenas
+          </button>
           <div className="editor-settings-menu" ref={settingsMenuRef}>
             <button
               type="button"
@@ -4383,6 +4842,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       />
       <EditorTimeline
         project={project}
+        collapsed={timelineCollapsed}
+        onToggleCollapsed={() => setTimelineCollapsed((value) => !value)}
         selectedClipId={selectedClipId}
         selectedAudioClipId={selectedAudioClipId}
         selectedTitleId={selectedTitleId}
@@ -4545,6 +5006,20 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         />
       )}
 
+      {sceneClip && sceneAsset?.kind === "video" && (
+        <SceneDetectDialog
+          target={{
+            clipId: sceneClip.id,
+            clipName: sceneAsset.name,
+            inputPath: sceneAsset.path,
+            sourceStartSec: sceneClip.trimStartSec,
+            sourceDurationSec: clipSourceSpan(sceneClip),
+          }}
+          onApply={applySceneCuts}
+          onClose={() => setSceneClipId(null)}
+        />
+      )}
+
       {canvasOpen && (
         <EditorCanvasDialog
           canvas={project.canvas}
@@ -4574,6 +5049,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           onFormatChange={(next) => setExportFormat(normalizeOutputFormat(next))}
           normalizeAudio={exportNormalizeAudio}
           onNormalizeAudioChange={setExportNormalizeAudio}
+          extraAudioTrackIds={exportExtraAudioTrackIds}
+          onExtraAudioTrackIdsChange={setExportExtraAudioTrackIds}
           targetLufs={exportTargetLufs}
           onTargetLufsChange={setExportTargetLufs}
           truePeakDbtp={exportTruePeakDbtp}

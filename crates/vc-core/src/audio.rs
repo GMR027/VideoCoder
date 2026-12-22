@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::probe::probe_audio;
-use crate::util::ffmpeg_bin;
+use crate::util::{ffmpeg_bin, filter_path};
 use crate::voice_leveler::{VoiceLevelPreset, leveling_filter};
 use serde::{Deserialize, Serialize};
 use std::io::{BufReader, Read};
@@ -19,6 +19,10 @@ pub struct AudioFx {
     pub highpass_hz: f64,
     #[serde(default)]
     pub denoise_db: f64,
+    /// Reducción de ruido con red neuronal (RNNoise sobre el filtro `arnndn`).
+    /// Requiere el modelo instalado desde Ajustes → Herramientas.
+    #[serde(default)]
+    pub denoise_neural: bool,
     #[serde(default)]
     pub compressor: bool,
     #[serde(default)]
@@ -37,6 +41,7 @@ impl Default for AudioFx {
         Self {
             highpass_hz: 0.0,
             denoise_db: 0.0,
+            denoise_neural: false,
             compressor: false,
             eq_preset: "flat".to_string(),
             voice_leveling: VoiceLevelPreset::Off,
@@ -54,6 +59,7 @@ impl AudioFx {
     pub fn is_active(&self) -> bool {
         self.highpass_hz > 0.0
             || self.denoise_db > 0.0
+            || self.denoise_neural
             || self.compressor
             || matches!(self.eq_preset.as_str(), "voice" | "warm" | "bright")
             || self.voice_leveling.is_active()
@@ -63,6 +69,17 @@ impl AudioFx {
 
     /// Cadena de filtros FFmpeg con coma inicial, o cadena vacía si está inactivo.
     pub fn filters(&self) -> String {
+        let model = if self.denoise_neural {
+            crate::tools::rnnoise_model_path()
+        } else {
+            None
+        };
+        self.filters_with_model(model.as_deref())
+    }
+
+    /// Como [`Self::filters`], recibiendo la ruta del modelo RNNoise ya
+    /// resuelta (útil para pruebas y para validar que existe).
+    pub fn filters_with_model(&self, rnnoise_model: Option<&Path>) -> String {
         let mut chain = String::new();
         if self.highpass_hz.is_finite() && self.highpass_hz > 0.0 {
             chain.push_str(&format!(
@@ -81,6 +98,12 @@ impl AudioFx {
                 ",afftdn=nr={:.1}:nf=-40",
                 self.denoise_db.clamp(0.1, 40.0)
             ));
+        }
+        if self.denoise_neural
+            && let Some(model) = rnnoise_model
+        {
+            // arnndn convierte a 48 kHz y acepta mono/estéreo por sí mismo.
+            chain.push_str(&format!(",arnndn=m={}:mix=1.0", filter_path(model)));
         }
         if self.deesser {
             chain.push_str(",deesser=i=0.5:m=0.5");
@@ -108,6 +131,12 @@ impl AudioFx {
         }
         chain
     }
+}
+
+/// Cadena autónoma de RNNoise para el Preparador: solo `arnndn` (limpia la
+/// voz y convierte a 48 kHz por su cuenta).
+pub fn rnnoise_only_filter(model: &Path) -> String {
+    format!("arnndn=m={}:mix=1.0", filter_path(model))
 }
 
 /// Filtro `sidechaincompress` compartido por Editor y Estudio para auto-ducking.
@@ -628,6 +657,28 @@ mod tests {
         assert!(fx.is_active());
         assert!(chain.contains("dynaudnorm="));
         assert!(chain.contains("acompressor="));
+    }
+
+    #[test]
+    fn ruido_neuronal_anade_rnnoise_y_ordena_la_cadena() {
+        let fx = AudioFx {
+            highpass_hz: 80.0,
+            denoise_db: 6.0,
+            denoise_neural: true,
+            deesser: true,
+            ..AudioFx::default()
+        };
+        let chain = fx.filters_with_model(Some(Path::new("/tmp/modelos/std.rnnn")));
+        assert!(fx.is_active());
+        let denoise = chain.find("afftdn=").unwrap();
+        let neural = chain.find("arnndn=m='/tmp/modelos/std.rnnn':mix=1.0").unwrap();
+        let deesser = chain.find("deesser=").unwrap();
+        assert!(denoise < neural && neural < deesser);
+        // Sin modelo instalado no se añade un filtro que FFmpeg no podría abrir.
+        let without = fx.filters_with_model(None);
+        assert!(!without.contains("arnndn"));
+        assert!(without.contains("afftdn="));
+        assert!(rnnoise_only_filter(Path::new("/tmp/std.rnnn")).starts_with("arnndn=m="));
     }
 
     #[test]

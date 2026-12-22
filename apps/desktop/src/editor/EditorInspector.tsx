@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import type {
   EditorAsset,
+  EditorChapter,
   EditorClip,
   EditorColorLook,
   EditorCrop,
   EditorFit,
   EditorProject,
+  EditorSubtitleTrack,
   EditorTransform,
 } from "./types";
+import { ProjectMetadataPanel } from "./ProjectMetadataPanel";
 import { VolumeKeyframeEditor } from "./VolumeKeyframeEditor";
 import { AudioFxControls } from "./AudioFxControls";
 import { AudioLevelTools } from "./AudioLevelTools";
@@ -81,7 +84,12 @@ type Props = {
   onFreezeFrame: (durationSec: number) => void;
   onChangeTransformAtCursor: (patch: Partial<EditorTransform>) => void;
   onAutoReframe: () => void | Promise<void>;
+  onAutoDetectPrivacy?: () => Promise<void>;
+  onRestoreFaces?: () => Promise<void>;
   onChangeColorLooks: (looks: EditorColorLook[]) => void;
+  onChangeChapters: (chapters: EditorChapter[]) => void;
+  onChangeSubtitles: (subtitles: EditorSubtitleTrack[]) => void;
+  onSeek: (time: number) => void;
   onApplyColorToAll: () => void;
   onToast?: (message: string) => void;
   libraryRoot?: string | null;
@@ -136,7 +144,12 @@ export function EditorInspector({
   onFreezeFrame,
   onChangeTransformAtCursor,
   onAutoReframe,
+  onAutoDetectPrivacy,
+  onRestoreFaces,
   onChangeColorLooks,
+  onChangeChapters,
+  onChangeSubtitles,
+  onSeek,
   onApplyColorToAll,
   onToast,
   libraryRoot,
@@ -149,6 +162,7 @@ export function EditorInspector({
   const [freezeDurationSec, setFreezeDurationSec] = useState(2);
   const [adjustDurationSec, setAdjustDurationSec] = useState(30);
   const [reframeBusy, setReframeBusy] = useState(false);
+  const [faceBusy, setFaceBusy] = useState(false);
   const clipSectionsVisible = [
     "track",
     ...(clip && advanced && asset?.kind !== "image" ? ["speed", "freeze"] : []),
@@ -269,6 +283,15 @@ export function EditorInspector({
               >
                 Cambiar resolución y fps
               </button>
+
+              <ProjectMetadataPanel
+                project={project}
+                currentTime={currentTime}
+                onChangeChapters={onChangeChapters}
+                onChangeSubtitles={onChangeSubtitles}
+                onSeek={onSeek}
+                onToast={onToast}
+              />
 
               <div className="inspector-section">
                 <div className="inspector-section-title">
@@ -1374,9 +1397,26 @@ export function EditorInspector({
                         })
                       }
                     />
-                    <span>Quitar fondo por color (chroma key)</span>
+                    <span>Quitar fondo</span>
                   </label>
                   {chromaKey.enabled && (
+                    <label className="field-check">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(chromaKey.auto)}
+                        onChange={(event) =>
+                          onChangeClip({
+                            chromaKey: {
+                              ...chromaKey,
+                              auto: event.target.checked,
+                            },
+                          })
+                        }
+                      />
+                      <span>Automático sin croma (fondo estático)</span>
+                    </label>
+                  )}
+                  {chromaKey.enabled && !chromaKey.auto && (
                     <>
                       <div className="speed-preset-row">
                         <button
@@ -1492,9 +1532,9 @@ export function EditorInspector({
                     </>
                   )}
                   <div className="field-note">
-                    El chroma key se procesa en la vista previa y con
-                    chromakey/despill al exportar. La eliminación de fondo sin
-                    croma queda pendiente como fase con modelo de segmentación.
+                    {chromaKey.auto
+                      ? "El modo automático usa backgroundkey de FFmpeg para quitar un fondo estático; la vista previa no lo aplica. Para fondos con movimiento o cámara en mano usa croma o una máscara de seguimiento."
+                      : "El chroma key se procesa en la vista previa y con chromakey/despill al exportar."}
                   </div>
                 </InspectorSection>
               )}
@@ -1553,6 +1593,40 @@ export function EditorInspector({
                 </InspectorSection>
               )}
 
+              {asset?.kind === "video" && onRestoreFaces && (
+                <InspectorSection
+                  id="facerestore"
+                  title="Restaurar caras (experimental)"
+                  layout={clipLayout}
+                >
+                  <div className="inspector-info-box">
+                    <span>
+                      Detecta rostros y aplica una mejora local de detalle y
+                      contraste. Es experimental: no inventa identidades, pero
+                      puede suavizar la piel o cambiar el aspecto de caras
+                      pequeñas. Se procesa el video completo del clip y tarda.
+                    </span>
+                  </div>
+                  <div className="inspector-button-row">
+                    <button
+                      type="button"
+                      className="secondary-button compact"
+                      disabled={faceBusy || locked}
+                      onClick={async () => {
+                        setFaceBusy(true);
+                        try {
+                          await onRestoreFaces();
+                        } finally {
+                          setFaceBusy(false);
+                        }
+                      }}
+                    >
+                      {faceBusy ? "Mejorando…" : "Mejorar caras"}
+                    </button>
+                  </div>
+                </InspectorSection>
+              )}
+
               {asset?.kind === "video" && (
                 <InspectorSection
                   id="stabilization"
@@ -1587,6 +1661,7 @@ export function EditorInspector({
               sourceTime={clipLocalTime(clip, currentTime)}
               playheadInside={isClipActive(clip, currentTime)}
               controls={tracking}
+              onAutoDetect={onAutoDetectPrivacy}
             />
           )}
 

@@ -17,6 +17,7 @@ fn hdr10_info() -> HdrInfo {
         max_cll: Some(1000),
         max_fall: Some(400),
         dovi_profile: None,
+        hdr10plus: false,
     }
 }
 

@@ -56,6 +56,8 @@ type Props = {
   onFormatChange: (format: EditorOutputFormat) => void;
   normalizeAudio: boolean;
   onNormalizeAudioChange: (value: boolean) => void;
+  extraAudioTrackIds: string[];
+  onExtraAudioTrackIdsChange: (ids: string[]) => void;
   targetLufs: number;
   onTargetLufsChange: (value: number) => void;
   truePeakDbtp: number;
@@ -115,6 +117,8 @@ export function EditorExportDialog({
   onFormatChange,
   normalizeAudio,
   onNormalizeAudioChange,
+  extraAudioTrackIds,
+  onExtraAudioTrackIdsChange,
   targetLufs,
   onTargetLufsChange,
   truePeakDbtp,
@@ -132,6 +136,8 @@ export function EditorExportDialog({
   encoderLabel,
   queuedExports,
 }: Props) {
+  const chapters = project.chapters ?? [];
+  const subtitles = project.subtitles ?? [];
   const fullDuration = projectDuration(project);
   const rangeDuration = range
     ? Math.max(0, range.endSec - range.startSec)
@@ -680,6 +686,34 @@ export function EditorExportDialog({
               </em>
             </div>
 
+            {(chapters.length > 0 || subtitles.length > 0) && (
+              <div className="field">
+                <div className="field-label">Capítulos y subtítulos</div>
+                <div className="editor-export-note">
+                  <IconCheckCircle size={14} />
+                  <span>
+                    {chapters.length > 0
+                      ? `${chapters.length} ${
+                          chapters.length === 1 ? "capítulo" : "capítulos"
+                        }`
+                      : "Sin capítulos"}
+                    {" · "}
+                    {subtitles.length > 0
+                      ? `${subtitles.length} ${
+                          subtitles.length === 1
+                            ? "pista de subtítulos"
+                            : "pistas de subtítulos"
+                        }`
+                      : "sin subtítulos"}
+                    . Se incrustan en el archivo final.
+                    {format.container === "mp4" && subtitles.length > 0
+                      ? " En MP4 los subtítulos serán texto plano (mov_text)."
+                      : ""}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div className="field">
               <div className="field-label">Audio</div>
               <label className="field-check">
@@ -742,6 +776,65 @@ export function EditorExportDialog({
                   </div>
                 </>
               )}
+              {project.audioTracks.length > 0 && (
+                <div className="editor-export-extra-audio">
+                  <div className="field-label">
+                    Pistas de audio adicionales
+                  </div>
+                  <div className="field-note">
+                    Se renderizan aparte de la mezcla principal y se incrustan
+                    como pistas de audio con el nombre de la pista. Usa el
+                    mismo códec y bitrate elegidos arriba.
+                  </div>
+                  {project.audioTracks.map((track) => {
+                    const clipCount = project.audioClips.filter(
+                      (clip) => clip.trackId === track.id,
+                    ).length;
+                    const checked = extraAudioTrackIds.includes(track.id);
+                    return (
+                      <label className="field-check" key={track.id}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={clipCount === 0 || !hasAudio}
+                          onChange={(event) => {
+                            if (event.target.checked) {
+                              onExtraAudioTrackIdsChange([
+                                ...extraAudioTrackIds.filter(
+                                  (id) => id !== track.id,
+                                ),
+                                track.id,
+                              ]);
+                            } else {
+                              onExtraAudioTrackIdsChange(
+                                extraAudioTrackIds.filter(
+                                  (id) => id !== track.id,
+                                ),
+                              );
+                            }
+                          }}
+                        />
+                        <span>
+                          {track.name}
+                          {track.role === "voz"
+                            ? " · Voz"
+                            : track.role === "musica"
+                              ? " · Música"
+                              : track.role === "efectos"
+                                ? " · Efectos"
+                                : ""}
+                          {clipCount === 0
+                            ? " · sin clips de audio"
+                            : ` · ${clipCount} ${
+                                clipCount === 1 ? "clip" : "clips"
+                              }`}
+                          {track.muted ? " · silenciada en el proyecto" : ""}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="field">
@@ -795,6 +888,7 @@ export function EditorExportDialog({
                       ["mobius", "Mobius"],
                       ["reinhard", "Reinhard"],
                       ["clip", "Clip"],
+                      ["placebo", "Placebo (libplacebo)"],
                     ] as Array<[EditorTonemapAlgorithm, string]>
                   ).map(([value, label]) => (
                     <button

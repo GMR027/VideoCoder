@@ -54,6 +54,53 @@ use vc_core::{
 };
 use vc_core::telegram::StickerFileKind;
 
+/// Comprueba que el modelo RNNoise y el filtro `arnndn` estén disponibles.
+fn ensure_rnnoise_available() -> Result<PathBuf, String> {
+    let model = vc_core::rnnoise_model_path().ok_or_else(|| {
+        "Falta el modelo de voz RNNoise. Instálalo en Ajustes → Herramientas.".to_string()
+    })?;
+    if !vc_core::tools::ffmpeg_filter_available("arnndn") {
+        return Err(
+            "El FFmpeg configurado no incluye el filtro arnndn para limpiar ruido con IA."
+                .to_string(),
+        );
+    }
+    Ok(model)
+}
+
+/// Antepone un filtro de audio (limpieza de ruido) a la cadena final del plan.
+fn prepend_audio_filter(plan: &mut EncodePlan, filter: &str) {
+    if plan.audio.is_none() || filter.trim().is_empty() {
+        return;
+    }
+    plan.audio_filter = Some(match plan.audio_filter.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{filter},{existing}"),
+        _ => filter.to_string(),
+    });
+}
+
+fn validate_editor_audio_tools(project: &EditorProject) -> Result<(), String> {
+    let needs = project
+        .clips
+        .iter()
+        .any(|clip| clip.audio_fx.denoise_neural)
+        || project
+            .audio_clips
+            .iter()
+            .any(|clip| clip.audio_fx.denoise_neural);
+    if needs {
+        ensure_rnnoise_available()?;
+    }
+    Ok(())
+}
+
+fn validate_studio_audio_tools(project: &StudioProject) -> Result<(), String> {
+    if project.clips.iter().any(|clip| clip.fx.denoise_neural) {
+        ensure_rnnoise_available()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
@@ -63,6 +110,9 @@ struct Settings {
     watermark: WatermarkSettings,
     #[serde(default)]
     voice_leveling: VoiceLevelPreset,
+    /// Limpia el ruido del micrófono con RNNoise en el Preparador.
+    #[serde(default)]
+    voice_denoise: bool,
     #[serde(default)]
     stabilization: StabilizationSettings,
     /// Velocidad frente a calidad del motor (por defecto, calidad).
@@ -99,6 +149,7 @@ impl Default for Settings {
             encoder_preference: EncoderPreference::Auto,
             watermark: WatermarkSettings::default(),
             voice_leveling: VoiceLevelPreset::Off,
+            voice_denoise: false,
             stabilization: StabilizationSettings::default(),
             speed: SpeedMode::default(),
             quality_search: true,
@@ -1460,6 +1511,9 @@ struct AudioExportOptionsPayload {
     normalize_loudness: bool,
     target_lufs: Option<f64>,
     true_peak_dbtp: Option<f64>,
+    /// Pistas de audio del proyecto que se incrustan como streams extra.
+    #[serde(default)]
+    extra_track_ids: Vec<String>,
 }
 
 impl AudioExportOptionsPayload {
@@ -2303,7 +2357,10 @@ fn prepare_editor_tracking_layers(
         layers.clips.insert(clip.id.clone(), rendered);
     }
     for (index, graphic) in project.graphics.iter().enumerate() {
-        if graphic.anchor_path.is_empty() || graphic.kind == EditorGraphicKind::Progress {
+        let needs_layer = !graphic.anchor_path.is_empty()
+            || vc_core::has_enabled_animation(graphic)
+            || graphic.rotation.abs() > 0.0005;
+        if graphic.kind == EditorGraphicKind::Progress || !needs_layer {
             continue;
         }
         let stem = format!(
@@ -2431,6 +2488,48 @@ fn ai_tools_status() -> Vec<vc_core::quality::ai::AiToolStatus> {
     vc_core::quality::ai::ai_status()
 }
 
+/// Estado de las herramientas ligeras descargables (modelos y binarios).
+#[tauri::command]
+fn tools_status() -> Vec<vc_core::tools::ToolStatus> {
+    vc_core::tools::status()
+}
+
+/// Descarga e instala una herramienta verificada con SHA-256. Emite
+/// `tools-install-note` con el avance.
+#[tauri::command]
+async fn tools_install(
+    app: AppHandle,
+    tool: vc_core::tools::Tool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut run = |step: &vc_core::tools::InstallStep| -> vc_core::Result<()> {
+            let _ = app.emit(
+                "tools-install-note",
+                serde_json::json!({ "tool": tool, "message": step.message }),
+            );
+            let output = Command::new(step.program)
+                .args(&step.args)
+                .output()
+                .map_err(|error| {
+                    vc_core::Error::Other(format!("{}: {error}", step.program))
+                })?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(vc_core::Error::Other(truncate_error(
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                    240,
+                )))
+            }
+        };
+        vc_core::tools::install_package(tool, &mut run)
+            .map(|path| path.to_string_lossy().to_string())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Descarga e instala una herramienta de IA (verificada con SHA-256). Emite
 /// `ai-install-note` con el avance.
 #[tauri::command]
@@ -2514,6 +2613,279 @@ async fn analyze_reframe(
     .map_err(|error| error.to_string())?
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VisionAnalysisPayload {
+    fps: f64,
+    frames: Vec<vc_core::VisionFrame>,
+}
+
+/// Ejecuta FFmpeg (fotogramas RGB pequeños) + worker de OpenCV para detectar
+/// caras y matrículas. Devuelve tiempos absolutos del archivo fuente.
+fn run_vision_frames(
+    path: &str,
+    start_sec: f64,
+    duration_sec: f64,
+    requested_fps: f64,
+    width: u32,
+    height: u32,
+    detect_plates: bool,
+) -> Result<VisionAnalysisPayload, String> {
+    let worker = vc_core::tools::vision_worker_path().ok_or_else(|| {
+        "Falta Visión local (OpenCV). Instálala en Ajustes → Herramientas.".to_string()
+    })?;
+    let lib_dir = vc_core::tools::vision_lib_dir()
+        .ok_or_else(|| "Falta el runtime de Visión local.".to_string())?;
+    let ffmpeg = vc_core::util::ffmpeg_bin()
+        .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
+    if !duration_sec.is_finite() || duration_sec <= 0.05 {
+        return Err("El tramo a analizar no es válido.".to_string());
+    }
+    let max_frames = 420.0;
+    let requested = if requested_fps.is_finite() && requested_fps > 0.0 {
+        requested_fps.clamp(1.0, 8.0)
+    } else {
+        3.0
+    };
+    let fps = (requested.min(max_frames / duration_sec).max(0.25) * 100.0).round() / 100.0;
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    if start_sec.is_finite() && start_sec > 0.0 {
+        args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+    }
+    args.extend([
+        "-i".into(),
+        path.to_string(),
+        "-t".into(),
+        format!("{duration_sec:.3}"),
+        "-an".into(),
+        "-vf".into(),
+        format!("fps={fps},scale={width}:{height}:flags=fast_bilinear"),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]);
+    let extracted = Command::new(&ffmpeg)
+        .args(&args)
+        .output()
+        .map_err(|error| format!("No se pudieron extraer fotogramas: {error}"))?;
+    if !extracted.status.success() {
+        return Err(format!(
+            "FFmpeg falló al extraer fotogramas: {}",
+            truncate_error(String::from_utf8_lossy(&extracted.stderr).trim(), 240)
+        ));
+    }
+    let bytes = &extracted.stdout;
+    let frame_len = (width * height * 3) as usize;
+    let frame_count = bytes.len() / frame_len;
+    if frame_count == 0 {
+        return Ok(VisionAnalysisPayload {
+            fps,
+            frames: Vec::new(),
+        });
+    }
+    let mut command = Command::new("python3");
+    command
+        .arg(&worker)
+        .args(["--width", &width.to_string(), "--height", &height.to_string()])
+        .args(["--frames", &frame_count.to_string()])
+        .env("PYTHONPATH", &lib_dir);
+    if detect_plates && let Some(plate) = vc_core::tools::vision_plate_cascade() {
+        command.args(["--plates", &plate.to_string_lossy()]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("No se pudo lanzar el detector local: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&bytes[..frame_count * frame_len])
+            .map_err(|error| error.to_string())?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "El detector local falló: {}",
+            truncate_error(String::from_utf8_lossy(&output.stderr).trim(), 300)
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let frames = vc_core::vision::parse_worker_frames(&raw, start_sec, fps)
+        .map_err(|error| error.to_string())?;
+    Ok(VisionAnalysisPayload { fps, frames })
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StemsPayload {
+    vocals_path: String,
+    instrumental_path: String,
+    note: String,
+}
+
+/// Separa voz e instrumental por matriz estéreo (mid/side) a WAV 48 kHz.
+#[tauri::command]
+async fn separate_stems(
+    app: AppHandle,
+    job_id: String,
+    input: String,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<StemsPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !Path::new(&input).is_file() {
+            return Err("El archivo de audio ya no existe.".to_string());
+        }
+        let base = app
+            .path()
+            .app_data_dir()
+            .or_else(|_| app.path().app_cache_dir())
+            .map_err(|error| error.to_string())?
+            .join("stems");
+        fs::create_dir_all(&base).map_err(|error| error.to_string())?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_millis())
+            .unwrap_or(0);
+        let stem = format!("{}-{}", sanitize_file_stem(&job_id), stamp);
+        let vocals = base.join(format!("{stem}-voz.wav"));
+        let instrumental = base.join(format!("{stem}-instrumental.wav"));
+        vc_core::separate_stems(
+            &input,
+            start_sec,
+            duration_sec,
+            &vocals,
+            &instrumental,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(StemsPayload {
+            vocals_path: vocals.to_string_lossy().to_string(),
+            instrumental_path: instrumental.to_string_lossy().to_string(),
+            note: "Separación estéreo (voz central e instrumental). Funciona mejor con voz centrada y audio estéreo.".to_string(),
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Detecta caras y (opcionalmente) matrículas en un tramo del video.
+#[tauri::command]
+async fn analyze_vision(
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+    fps: Option<f64>,
+    detect_plates: Option<bool>,
+) -> Result<VisionAnalysisPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_vision_frames(
+            &path,
+            start_sec,
+            duration_sec,
+            fps.unwrap_or(3.0),
+            480,
+            270,
+            detect_plates.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Procesa un video mejorando las zonas de rostro detectadas (experimental).
+#[tauri::command]
+async fn enhance_faces(
+    app: AppHandle,
+    job_id: String,
+    input: String,
+    strength: Option<f64>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let source = probe_media_core(&input).map_err(|error| error.to_string())?;
+        let worker = vc_core::tools::vision_worker_path()
+            .ok_or_else(|| "Falta Visión local. Instálala en Ajustes → Herramientas.".to_string())?;
+        let lib_dir = vc_core::tools::vision_lib_dir()
+            .ok_or_else(|| "Falta el runtime de Visión local.".to_string())?;
+        let ffmpeg = vc_core::util::ffmpeg_bin()
+            .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
+        let width = (source.display_width.max(2) / 2) * 2;
+        let height = (source.display_height.max(2) / 2) * 2;
+        let fps = if source.video.fps > 0.0 {
+            source.video.fps
+        } else {
+            30.0
+        };
+        let base = app
+            .path()
+            .app_data_dir()
+            .or_else(|_| app.path().app_cache_dir())
+            .map_err(|error| error.to_string())?
+            .join("rostros");
+        fs::create_dir_all(&base).map_err(|error| error.to_string())?;
+        let output = base.join(format!("{}-caras.mp4", sanitize_file_stem(&job_id)));
+        let strength = strength.unwrap_or(0.55).clamp(0.1, 1.0);
+        let decode_args = [
+            "-hide_banner", "-loglevel", "error", "-i", &input, "-an",
+            "-vf", &format!("scale={width}:{height}"),
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ];
+        let mut decode = Command::new(&ffmpeg)
+            .args(decode_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("No se pudo decodificar el video: {error}"))?;
+        let decode_stdout = decode.stdout.take().ok_or("FFmpeg no expuso el video.")?;
+        let mut worker_child = Command::new("python3")
+            .arg(&worker)
+            .args(["--mode", "enhance", "--width", &width.to_string(), "--height", &height.to_string(), "--strength", &strength.to_string()])
+            .env("PYTHONPATH", &lib_dir)
+            .stdin(Stdio::from(decode_stdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("No se pudo lanzar el mejorador de rostros: {error}"))?;
+        let worker_stdout = worker_child.stdout.take().ok_or("El mejorador no expuso el video.")?;
+        let fps_arg = format!("{fps:.6}");
+        let encode_args = [
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", &format!("{width}x{height}"), "-r", &fps_arg, "-i", "pipe:0",
+            "-i", &input,
+            "-map", "0:v:0", "-map", "1:a?",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "copy", "-shortest",
+            &output.to_string_lossy(),
+        ];
+        let mut encode = Command::new(&ffmpeg)
+            .args(encode_args)
+            .stdin(Stdio::from(worker_stdout))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("No se pudo codificar el resultado: {error}"))?;
+        let encode_status = encode.wait().map_err(|error| error.to_string())?;
+        let worker_output = worker_child.wait_with_output().map_err(|error| error.to_string())?;
+        let decode_status = decode.wait().map_err(|error| error.to_string())?;
+        if !decode_status.success() || !worker_output.status.success() || !encode_status.success() {
+            let _ = fs::remove_file(&output);
+            return Err(format!(
+                "No se pudo mejorar las caras: {}",
+                truncate_error(String::from_utf8_lossy(&worker_output.stderr).trim(), 240)
+            ));
+        }
+        Ok(output.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn analyze_reframe_blocking(
     app: &AppHandle,
     path: &str,
@@ -2521,16 +2893,59 @@ fn analyze_reframe_blocking(
     duration_sec: f64,
 ) -> Result<ReframeAnalysis, String> {
     let directory = cache_dir(app, "reframe")?;
+    let ai_ready = vc_core::tools::vision_worker_path().is_some();
     let key = artifact_key(
         path,
-        &format!("reframe-v1:{start_sec:.3}:{duration_sec:.3}"),
+        &format!(
+            "reframe-v2:{start_sec:.3}:{duration_sec:.3}:{}",
+            if ai_ready { "ai" } else { "heur" }
+        ),
     )?;
     let cache_path = directory.join(format!("{key}.json"));
     if let Some(cached) = read_json_cache::<ReframeAnalysis>(&cache_path) {
         return Ok(cached);
     }
-    let analysis =
-        analyze_reframe_core(path, start_sec, duration_sec).map_err(|error| error.to_string())?;
+    let analysis = if ai_ready {
+        match run_vision_frames(path, start_sec, duration_sec, 2.0, 480, 270, false) {
+            Ok(detected) => {
+                let mut samples: Vec<vc_core::ReframeSample> = Vec::new();
+                for frame in &detected.frames {
+                    let Some(best) = frame
+                        .boxes
+                        .iter()
+                        .filter(|item| item.kind == "face")
+                        .max_by(|left, right| left.area().total_cmp(&right.area()))
+                    else {
+                        continue;
+                    };
+                    let (cx, cy) = best.center();
+                    samples.push(vc_core::ReframeSample {
+                        time_sec: (frame.time_sec - start_sec).max(0.0),
+                        center_x: cx.clamp(0.0, 1.0),
+                        center_y: cy.clamp(0.0, 1.0),
+                        confidence: 0.9,
+                    });
+                }
+                if samples.is_empty() {
+                    analyze_reframe_core(path, start_sec, duration_sec)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    ReframeAnalysis {
+                        duration_sec: if duration_sec.is_finite() && duration_sec > 0.0 {
+                            duration_sec
+                        } else {
+                            detected.frames.last().map(|frame| frame.time_sec - start_sec).unwrap_or(0.0)
+                        },
+                        samples,
+                    }
+                }
+            }
+            Err(_) => analyze_reframe_core(path, start_sec, duration_sec)
+                .map_err(|error| error.to_string())?,
+        }
+    } else {
+        analyze_reframe_core(path, start_sec, duration_sec).map_err(|error| error.to_string())?
+    };
     let _ = write_json_cache(&cache_path, &analysis);
     Ok(analysis)
 }
@@ -3079,12 +3494,45 @@ fn read_lut(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Lee un archivo de subtítulos SRT/VTT en UTF-8 (máximo 10 MB).
+#[tauri::command]
+async fn read_subtitle_file(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = Path::new(&path);
+        let extension = file
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        if extension != "srt" && extension != "vtt" {
+            return Err("Solo se admiten subtítulos .srt o .vtt.".to_string());
+        }
+        let metadata = fs::metadata(file).map_err(|error| {
+            format!("No se encuentra el archivo de subtítulos: {error}")
+        })?;
+        if metadata.len() > 10 * 1024 * 1024 {
+            return Err("El archivo de subtítulos es demasiado grande (máximo 10 MB).".to_string());
+        }
+        let bytes = fs::read(file).map_err(|error| error.to_string())?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| "El archivo de subtítulos no está en UTF-8 válido.".to_string())?;
+        Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Error admitido al descartar muestras: unos 0,4 px en 1080p.
 const TRACKING_TOLERANCE: f64 = 0.0002;
 
 fn cleanup_editor_title_files(titles_path: &Path) {
     let _ = fs::remove_file(titles_path);
     let _ = fs::remove_dir_all(editor_titles_fonts_dir(titles_path));
+}
+
+fn cleanup_editor_export_files(partial: &Path, titles_path: &Path) {
+    cleanup_editor_title_files(titles_path);
+    vc_core::cleanup_editor_mux_files(partial);
 }
 
 #[tauri::command]
@@ -3991,6 +4439,7 @@ async fn start_encode(
     crop_focus: Option<CropFocus>,
     encoder_override: Option<String>,
     voice_leveling: Option<VoiceLevelPreset>,
+    voice_denoise: Option<bool>,
     stabilization: Option<StabilizationSettings>,
     speed: Option<SpeedMode>,
     quality_search: Option<bool>,
@@ -4008,6 +4457,7 @@ async fn start_encode(
             crop_focus,
             encoder_override,
             voice_leveling,
+            voice_denoise,
             stabilization,
             speed,
             quality_search,
@@ -4030,6 +4480,7 @@ fn start_encode_blocking(
     crop_focus: Option<CropFocus>,
     encoder_override: Option<String>,
     voice_leveling: Option<VoiceLevelPreset>,
+    voice_denoise: Option<bool>,
     stabilization: Option<StabilizationSettings>,
     speed: Option<SpeedMode>,
     quality_search: Option<bool>,
@@ -4071,6 +4522,12 @@ fn start_encode_blocking(
     apply_plan_watermark(&mut plan, &settings);
 
     let requested_voice_leveling = voice_leveling.unwrap_or(settings.voice_leveling);
+    let requested_voice_denoise = voice_denoise.unwrap_or(settings.voice_denoise);
+    let rnnoise_filter = if requested_voice_denoise {
+        Some(vc_core::rnnoise_only_filter(&ensure_rnnoise_available()?))
+    } else {
+        None
+    };
     let audio_target_lufs = preset.audio.target_lufs;
     let audio_start = plan.trim_start_sec.unwrap_or(0.0);
     let audio_duration = plan.duration_sec;
@@ -4254,6 +4711,12 @@ fn start_encode_blocking(
                     if let Some(fallback) = fallback.as_mut() {
                         prep.apply(fallback);
                     }
+                    if let Some(filter) = rnnoise_filter.as_deref() {
+                        prepend_audio_filter(&mut plan, filter);
+                        if let Some(fallback) = fallback.as_mut() {
+                            prepend_audio_filter(fallback, filter);
+                        }
+                    }
                     let result = run_job(
                         app,
                         job_id,
@@ -4273,10 +4736,16 @@ fn start_encode_blocking(
                         serde_json::json!({
                             "jobId": job_id,
                             "message": format!(
-                                "No se pudo nivelar la voz ({message}); se exporta sin nivelación."
+                                "No se pudo preparar el audio ({message}); se exporta sin nivelación."
                             )
                         }),
                     );
+                    if let Some(filter) = rnnoise_filter.as_deref() {
+                        prepend_audio_filter(&mut plan, filter);
+                        if let Some(fallback) = fallback.as_mut() {
+                            prepend_audio_filter(fallback, filter);
+                        }
+                    }
                     run_job(
                         app,
                         job_id,
@@ -5963,6 +6432,9 @@ fn render_studio_handoff_into(
     mode: &str,
 ) -> Result<Vec<StudioHandoffFile>, String> {
     let mode = StudioHandoffMode::parse(mode)?;
+    validate_studio_project(project).map_err(|error| error.to_string())?;
+    validate_studio_files(project).map_err(|error| error.to_string())?;
+    validate_studio_audio_tools(project)?;
     let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado".to_string())?;
     let timestamp = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -6122,6 +6594,7 @@ fn start_studio_export(
 ) -> Result<String, String> {
     validate_studio_project(&project).map_err(|error| error.to_string())?;
     validate_studio_files(&project).map_err(|error| error.to_string())?;
+    validate_studio_audio_tools(&project)?;
     let settings = state.settings.lock().unwrap().clone();
     fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
     let output = unique_studio_output_path(&project.name, &settings.output_dir, format.extension());
@@ -6527,6 +7000,7 @@ fn run_editor_ai_prepass(
             intermediate: true,
             ..Default::default()
         },
+        &[],
         cancelled,
     )?;
     run_ffmpeg_job(
@@ -6623,6 +7097,7 @@ fn start_editor_export(
 ) -> Result<String, String> {
     validate_editor_project(&project).map_err(|error| error.to_string())?;
     validate_editor_files(&project).map_err(|error| error.to_string())?;
+    validate_editor_audio_tools(&project)?;
     let output_format = EditorOutputFormat {
         container: container.unwrap_or_default(),
         video_codec: video_codec.unwrap_or_default(),
@@ -6659,7 +7134,9 @@ fn start_editor_export(
         None => None,
     };
 
-    let audio_options = audio_options.unwrap_or_default().resolve();
+    let audio_payload = audio_options.unwrap_or_default();
+    let extra_track_ids = audio_payload.extra_track_ids.clone();
+    let audio_options = audio_payload.resolve();
     let tonemap = tonemap.unwrap_or_default().resolve();
     let settings = state.settings.lock().unwrap().clone();
     fs::create_dir_all(&settings.output_dir).map_err(|error| error.to_string())?;
@@ -6767,7 +7244,7 @@ fn start_editor_export(
                 pid_slot,
             )
             .map_err(|error| {
-                cleanup_editor_title_files(&titles_path);
+                cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                 error
             })?;
             let mut temporary = TempFiles::default();
@@ -6780,7 +7257,7 @@ fn start_editor_export(
                 cancelled,
             )
             .map_err(|error| {
-                cleanup_editor_title_files(&titles_path);
+                cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                 error
             })?;
             let note = |message: &str| {
@@ -6789,6 +7266,24 @@ fn start_editor_export(
                     serde_json::json!({ "jobId": job_id, "message": message }),
                 );
             };
+            let extra_audio_dir = cache_dir(app, "editor-extra-audio")
+                .map_err(|message| {
+                    cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
+                    JobError::Failed(message)
+                })?
+                .join(format!("{}-{}-{}", sanitize_file_stem(job_id), std::process::id(), job_id.len()));
+            let _extra_audio_guard = TempDirGuard(Some(extra_audio_dir.clone()));
+            let extra_audio_tracks = prepare_editor_extra_audio_tracks(
+                &project_for_worker,
+                &extra_track_ids,
+                &extra_audio_dir,
+                &ffmpeg_path,
+                cancelled,
+                pid_slot,
+            )
+            .inspect_err(|_| {
+                cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path)
+            })?;
             let _ai_guard = TempDirGuard(Some(editor_ai_dir.clone()));
             let ai_work = if enhance_options.upscale_ai || enhance_options.fps_target.is_some() {
                 run_editor_ai_prepass(
@@ -6810,7 +7305,7 @@ fn start_editor_export(
                     cancelled,
                     pid_slot,
                 )
-                .inspect_err(|_| cleanup_editor_title_files(&titles_path))?
+                .inspect_err(|_| cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path))?
             } else {
                 None
             };
@@ -6853,7 +7348,7 @@ fn start_editor_export(
                 .acquire(lane, cancelled, || {
                     note(&format!("En espera: {} está codificando otro video…", lane.label()))
                 })
-                .inspect_err(|_| cleanup_editor_title_files(&titles_path))?;
+                .inspect_err(|_| cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path))?;
             let mut engine = EditorEngine {
                 speed,
                 enhance: editor_enhance_filter(
@@ -6890,7 +7385,7 @@ fn start_editor_export(
                     cancelled,
                     pid_slot,
                 )
-                .inspect_err(|_| cleanup_editor_title_files(&titles_path))?;
+                .inspect_err(|_| cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path))?;
             }
             let primary_args = prepare_editor_export_args(
                 render_project,
@@ -6907,10 +7402,11 @@ fn start_editor_export(
                 render_stabilization,
                 render_tracking,
                 &engine,
+                &extra_audio_tracks,
                 cancelled,
             )
             .map_err(|error| {
-                cleanup_editor_title_files(&titles_path);
+                cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                 error
             })?;
             let primary_result = run_ffmpeg_job(
@@ -6927,22 +7423,22 @@ fn start_editor_export(
             );
             let primary_error = match primary_result {
                 Ok(done) => {
-                    cleanup_editor_title_files(&titles_path);
+                    cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                     return Ok(done);
                 }
                 Err(JobError::Cancelled) => {
-                    cleanup_editor_title_files(&titles_path);
+                    cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                     return Err(JobError::Cancelled);
                 }
                 Err(JobError::Failed(message)) => message,
             };
 
             let Some(fallback_encoder) = fallback_encoder else {
-                cleanup_editor_title_files(&titles_path);
+                cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                 return Err(JobError::Failed(primary_error));
             };
             if cancelled.load(Ordering::SeqCst) {
-                cleanup_editor_title_files(&titles_path);
+                cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                 return Err(JobError::Cancelled);
             }
             let _ = app.emit(
@@ -6970,15 +7466,16 @@ fn start_editor_export(
                     crf: None,
                     ..engine.clone()
                 },
+                &extra_audio_tracks,
                 cancelled,
             ) {
                 Ok(args) => args,
                 Err(JobError::Cancelled) => {
-                    cleanup_editor_title_files(&titles_path);
+                    cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                     return Err(JobError::Cancelled);
                 }
                 Err(JobError::Failed(message)) => {
-                    cleanup_editor_title_files(&titles_path);
+                    cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
                     return Err(JobError::Failed(format!(
                         "{primary_error}\n\nFallback software:\n{message}"
                     )));
@@ -6996,7 +7493,7 @@ fn start_editor_export(
                 &ffmpeg_path,
                 &[],
             );
-            cleanup_editor_title_files(&titles_path);
+            cleanup_editor_export_files(Path::new(&partial_for_worker), &titles_path);
             match fallback_result {
                 Ok(done) => Ok(done),
                 Err(JobError::Cancelled) => Err(JobError::Cancelled),
@@ -7008,6 +7505,89 @@ fn start_editor_export(
     );
 
     Ok(output_string)
+}
+
+/// Renderiza cada pista de audio elegida a un WAV temporal, por separado de
+/// la mezcla principal, para incrustarla como stream adicional en la salida.
+fn prepare_editor_extra_audio_tracks(
+    project: &EditorProject,
+    track_ids: &[String],
+    directory: &Path,
+    ffmpeg: &str,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<Vec<vc_core::EditorAdditionalAudioTrack>, JobError> {
+    if track_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(directory).map_err(|error| {
+        JobError::Failed(format!(
+            "no se pudo crear la carpeta temporal de pistas de audio: {error}"
+        ))
+    })?;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut output: Vec<vc_core::EditorAdditionalAudioTrack> = Vec::new();
+    for (index, track_id) in track_ids.iter().enumerate() {
+        if seen.contains(&track_id.as_str()) {
+            continue;
+        }
+        seen.push(track_id.as_str());
+        let Some(track) = project
+            .audio_tracks
+            .iter()
+            .find(|track| &track.id == track_id)
+        else {
+            continue;
+        };
+        let has_clips = project
+            .audio_clips
+            .iter()
+            .any(|clip| clip.track_id == track.id && clip.volume > 0.001);
+        if !has_clips {
+            continue;
+        }
+        let mut mix_project = project.clone();
+        for clip in &mut mix_project.clips {
+            clip.muted = true;
+        }
+        mix_project.audio_clips = project
+            .audio_clips
+            .iter()
+            .filter(|clip| clip.track_id == track.id)
+            .cloned()
+            .collect();
+        for item in &mut mix_project.audio_tracks {
+            item.muted = item.id != track.id;
+        }
+        let path = directory.join(format!("extra-{index}.wav"));
+        let _ = fs::remove_file(&path);
+        let Some(args) = vc_core::build_editor_audio_premix_args(&mix_project, &path)
+            .map_err(|error| JobError::Failed(error.to_string()))?
+        else {
+            continue;
+        };
+        run_process_streaming(Path::new(ffmpeg), &args, cancelled, pid_slot, |_| {})
+            .map_err(|error| match error {
+                JobError::Cancelled => JobError::Cancelled,
+                JobError::Failed(message) => JobError::Failed(format!(
+                    "No se pudo preparar la pista de audio «{}»: {message}",
+                    track.name
+                )),
+            })?;
+        if !path.is_file() {
+            return Err(JobError::Failed(format!(
+                "No se pudo generar la pista de audio «{}».",
+                track.name
+            )));
+        }
+        output.push(vc_core::EditorAdditionalAudioTrack {
+            path: path.to_string_lossy().to_string(),
+            title: track.name.clone(),
+            language: "und".to_string(),
+            is_default: false,
+        });
+    }
+    Ok(output)
 }
 
 /// Si la normalización está activa, mide la mezcla sin masterizar y aplica
@@ -7028,6 +7608,7 @@ fn prepare_editor_export_args(
     stabilization_filters: &HashMap<String, ClipStabilization>,
     tracking_layers: &TrackingLayers,
     engine: &EditorEngine,
+    extra_audio_tracks: &[vc_core::EditorAdditionalAudioTrack],
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Vec<String>, JobError> {
     if audio_options.normalize_loudness {
@@ -7072,7 +7653,7 @@ fn prepare_editor_export_args(
             audio_options.normalize_loudness = false;
         }
     }
-    vc_core::build_editor_args_with_engine(
+    vc_core::build_editor_args_with_engine_and_audio_tracks(
         project,
         quality,
         target,
@@ -7084,6 +7665,7 @@ fn prepare_editor_export_args(
         stabilization_filters,
         tracking_layers,
         engine,
+        extra_audio_tracks,
         partial,
     )
     .map_err(|error| JobError::Failed(error.to_string()))
@@ -7374,6 +7956,470 @@ fn configure_media_acceleration() {
     }
 }
 
+/// Ejecuta un proceso leyendo stdout línea a línea (para progreso) mientras
+/// drena stderr en otro hilo. Se puede cancelar con `cancel_encode`.
+fn run_process_streaming(
+    program: &Path,
+    args: &[String],
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+    mut on_stdout: impl FnMut(&str),
+) -> Result<(String, String), JobError> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            JobError::Failed(format!(
+                "no se pudo lanzar {}: {error}",
+                program.file_name().and_then(|name| name.to_str()).unwrap_or("proceso")
+            ))
+        })?;
+    *pid_slot.lock().unwrap() = Some(child.id());
+
+    let stderr = child.stderr.take();
+    let stderr_thread = thread::spawn(move || {
+        let mut output = String::new();
+        if let Some(stderr) = stderr {
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut output);
+        }
+        output
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| JobError::Failed("el proceso no expuso stdout".to_string()))?;
+    let mut captured = String::new();
+    let mut was_cancelled = false;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if cancelled.load(Ordering::SeqCst) {
+            was_cancelled = true;
+            let _ = child.kill();
+            break;
+        }
+        captured.push_str(&line);
+        captured.push('\n');
+        on_stdout(&line);
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        was_cancelled = true;
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|error| JobError::Failed(error.to_string()))?;
+    *pid_slot.lock().unwrap() = None;
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if was_cancelled {
+        return Err(JobError::Cancelled);
+    }
+    if !status.success() {
+        let stderr = stderr.trim();
+        let detail = if stderr.is_empty() {
+            truncate_error(captured.trim(), 400)
+        } else {
+            truncate_error(stderr, 400)
+        };
+        return Err(JobError::Failed(detail));
+    }
+    Ok((captured, stderr))
+}
+
+fn analyze_scenes_error_message(error: JobError) -> String {
+    match error {
+        JobError::Cancelled => "Análisis de escenas cancelado.".to_string(),
+        JobError::Failed(message) => message,
+    }
+}
+
+/// Detecta cortes de escena en un tramo del video. Emite `scenes-progress`;
+/// cancelable con `cancel_encode`.
+#[tauri::command]
+async fn analyze_scenes(
+    app: AppHandle,
+    job_id: String,
+    input: String,
+    start_sec: f64,
+    duration_sec: f64,
+    threshold: Option<f64>,
+    min_shot_sec: Option<f64>,
+) -> Result<vc_core::SceneAnalysis, String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    app.state::<AppState>().jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: pid_slot.clone(),
+            cancelled: cancelled.clone(),
+        },
+    );
+
+    let worker_app = app.clone();
+    let worker_job = job_id.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || -> Result<vc_core::SceneAnalysis, String> {
+        if !Path::new(&input).is_file() {
+            return Err("El video ya no existe.".to_string());
+        }
+        if !duration_sec.is_finite() || duration_sec <= 0.05 {
+            return Err("El clip es demasiado corto para analizar escenas.".to_string());
+        }
+        let threshold = vc_core::normalize_threshold(
+            threshold.unwrap_or(vc_core::DEFAULT_SCENE_THRESHOLD),
+        );
+        let min_shot = vc_core::normalize_min_shot(
+            min_shot_sec.unwrap_or(vc_core::DEFAULT_MIN_SHOT_SEC),
+        );
+        let ffmpeg = vc_core::util::ffmpeg_bin()
+            .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
+        let args = vc_core::build_scdet_args(&input, start_sec, duration_sec, threshold);
+        let mut parser = vc_core::ProgressParser::new(duration_sec);
+        let mut last_emit = Instant::now();
+        let (_, stderr) = run_process_streaming(
+            &ffmpeg,
+            &args,
+            &cancelled,
+            &pid_slot,
+            |line| {
+                let progress = parser.feed(line).clone();
+                if line.starts_with("progress=")
+                    && last_emit.elapsed() >= Duration::from_millis(200)
+                {
+                    last_emit = Instant::now();
+                    let _ = worker_app.emit(
+                        "scenes-progress",
+                        serde_json::json!({
+                            "jobId": worker_job,
+                            "progress": progress,
+                        }),
+                    );
+                }
+            },
+        )
+        .map_err(analyze_scenes_error_message)?;
+        Ok(vc_core::finalize_scene_analysis(
+            &stderr,
+            start_sec,
+            duration_sec,
+            threshold,
+            min_shot,
+        ))
+    })
+    .await;
+    app.state::<AppState>().jobs.lock().unwrap().remove(&job_id);
+    joined.map_err(|error| error.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadValidationPayload {
+    score: f64,
+    min_score: f64,
+    max_score: f64,
+    frames: u64,
+    elapsed_sec: f64,
+    analyzed_duration_sec: f64,
+    reference_width: u32,
+    reference_height: u32,
+    reference_fps: f64,
+    reference_duration_sec: f64,
+    platform: vc_core::PlatformVideoInfo,
+    downloaded_bytes: u64,
+    note: Option<String>,
+}
+
+fn emit_upload_stage(
+    app: &AppHandle,
+    job_id: &str,
+    stage: &str,
+    percent: Option<f64>,
+    message: &str,
+) {
+    let _ = app.emit(
+        "upload-validation-progress",
+        serde_json::json!({
+            "jobId": job_id,
+            "stage": stage,
+            "percent": percent,
+            "message": message,
+        }),
+    );
+}
+
+fn parse_download_percent(line: &str) -> Option<u8> {
+    if !line.contains("[download]") {
+        return None;
+    }
+    let index = line.find('%')?;
+    let before = &line[..index];
+    let token = before.split_whitespace().last()?;
+    token
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 100.0).round() as u8)
+}
+
+fn find_downloaded_file(directory: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<(u64, PathBuf)> = fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_string_lossy().to_string();
+            if !path.is_file()
+                || !name.starts_with("source.")
+                || name.ends_with(".part")
+                || name.ends_with(".ytdl")
+            {
+                return None;
+            }
+            let size = entry.metadata().ok().map(|metadata| metadata.len()).unwrap_or(0);
+            (size > 0).then_some((size, path))
+        })
+        .collect();
+    candidates.sort_by_key(|(size, _)| *size);
+    candidates.pop().map(|(_, path)| path)
+}
+
+fn upload_validation_error(error: JobError) -> String {
+    match error {
+        JobError::Cancelled => "Validación cancelada.".to_string(),
+        JobError::Failed(message) => message,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_upload_blocking(
+    app: &AppHandle,
+    job_id: &str,
+    master_path: &str,
+    url: &str,
+    cancelled: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> Result<UploadValidationPayload, String> {
+    let started = Instant::now();
+    let url = vc_core::validate_publish_url(url).map_err(|error| error.to_string())?;
+    let master = PathBuf::from(master_path);
+    if !master.is_file() {
+        return Err("El máster exportado ya no existe.".to_string());
+    }
+    let master_info = probe_media_core(master_path).map_err(|error| error.to_string())?;
+    if master_info.duration_sec <= 0.0 {
+        return Err("El máster no tiene una duración válida.".to_string());
+    }
+    if master_info.is_hdr {
+        return Err(
+            "La validación tras publicar no está disponible para másters HDR en esta fase."
+                .to_string(),
+        );
+    }
+    let reference_width = master_info.display_width.max(1);
+    let reference_height = master_info.display_height.max(1);
+    let ytdlp = vc_core::ytdlp_path().ok_or_else(|| {
+        "Falta yt-dlp. Instálalo en Ajustes → Herramientas para validar el video publicado."
+            .to_string()
+    })?;
+    let ffmpeg = ffmpeg_with_filter("libvmaf").ok_or_else(|| {
+        "Este FFmpeg no incluye libvmaf; instala una versión con --enable-libvmaf.".to_string()
+    })?;
+
+    let directory = cache_dir(app, "upload-check")?.join(sanitize_file_stem(job_id));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let _guard = TempDirGuard(Some(directory.clone()));
+
+    emit_upload_stage(app, job_id, "metadata", None, "Consultando el video publicado…");
+    let metadata_args = vc_core::build_ytdlp_metadata_args(&url);
+    let (metadata_raw, _) = run_process_streaming(
+        &ytdlp,
+        &metadata_args,
+        cancelled,
+        pid_slot,
+        |_| {},
+    )
+    .map_err(upload_validation_error)?;
+    let selection = vc_core::parse_ytdlp_metadata_for_height(
+        &metadata_raw,
+        Some(reference_height),
+    )
+    .map_err(|error| error.to_string())?;
+
+    emit_upload_stage(
+        app,
+        job_id,
+        "download",
+        Some(0.0),
+        &format!("Descargando la versión publicada (formato {})…", selection.format_id),
+    );
+    let template = directory.join("source.%(ext)s");
+    let download_args = vc_core::build_ytdlp_download_args(
+        &url,
+        &selection.format_id,
+        &template.to_string_lossy(),
+    );
+    let mut last_percent: Option<u8> = None;
+    let mut last_emit = Instant::now();
+    let (download_out, _) = run_process_streaming(
+        &ytdlp,
+        &download_args,
+        cancelled,
+        pid_slot,
+        |line| {
+            if let Some(percent) = parse_download_percent(line)
+                && last_percent != Some(percent)
+                && (percent == 100 || last_emit.elapsed() >= Duration::from_millis(250))
+            {
+                last_percent = Some(percent);
+                last_emit = Instant::now();
+                emit_upload_stage(
+                    app,
+                    job_id,
+                    "download",
+                    Some(percent as f64),
+                    &format!("Descargando la versión publicada… {percent}%"),
+                );
+            }
+        },
+    )
+    .map_err(|error| match error {
+        JobError::Failed(message) if message.trim().is_empty() => {
+            JobError::Failed("yt-dlp no pudo descargar el video publicado.".to_string())
+        }
+        other => other,
+    })
+    .map_err(upload_validation_error)?;
+    let _ = download_out;
+
+    let downloaded = find_downloaded_file(&directory)
+        .ok_or_else(|| "yt-dlp no descargó ningún archivo de video.".to_string())?;
+    let downloaded_name = downloaded.to_string_lossy().to_string();
+    let downloaded_info = probe_media_core(&downloaded_name).map_err(|error| error.to_string())?;
+    let downloaded_bytes = fs::metadata(&downloaded).map(|value| value.len()).unwrap_or(0);
+    let analyzed_duration = master_info
+        .duration_sec
+        .min(downloaded_info.duration_sec)
+        .max(0.0);
+    if analyzed_duration < 0.5 {
+        return Err("El video descargado es demasiado corto para compararlo.".to_string());
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if (master_info.duration_sec - downloaded_info.duration_sec).abs() > 1.0 {
+        notes.push(format!(
+            "La duración difiere: máster {:.1} s y plataforma {:.1} s; se comparó el tramo común.",
+            master_info.duration_sec, downloaded_info.duration_sec
+        ));
+    }
+    if !selection.info.video_only {
+        notes.push(
+            "La plataforma solo ofreció un archivo combinado con audio; se analizó solo el video."
+                .to_string(),
+        );
+    }
+    let fps_arg = if master_info.video.fps_rational.trim().is_empty() {
+        format!("{:.6}", master_info.video.fps.max(1.0))
+    } else {
+        master_info.video.fps_rational.clone()
+    };
+    let log_path = directory.join("vmaf.json");
+    let args = vc_core::build_upload_compare_args(
+        &downloaded,
+        &master,
+        analyzed_duration,
+        reference_width,
+        reference_height,
+        &fps_arg,
+        &log_path,
+    )
+    .map_err(|error| error.to_string())?;
+
+    emit_upload_stage(app, job_id, "analyze", Some(0.0), "Comparando calidad con VMAF…");
+    let mut parser = vc_core::ProgressParser::new(analyzed_duration);
+    let mut last_emit = Instant::now();
+    run_process_streaming(
+        &ffmpeg,
+        &args,
+        cancelled,
+        pid_slot,
+        |line| {
+            let progress = parser.feed(line).clone();
+            if line.starts_with("progress=")
+                && last_emit.elapsed() >= Duration::from_millis(250)
+            {
+                last_emit = Instant::now();
+                let percent = progress.percent;
+                let message = match percent {
+                    Some(value) => format!("Comparando calidad con VMAF… {:.0}%", value),
+                    None => "Comparando calidad con VMAF…".to_string(),
+                };
+                emit_upload_stage(app, job_id, "analyze", percent, &message);
+            }
+        },
+    )
+    .map_err(upload_validation_error)?;
+    let raw = fs::read_to_string(&log_path)
+        .map_err(|error| format!("no se pudo leer el resultado de VMAF: {error}"))?;
+    let metrics = vc_core::parse_vmaf_log(&raw).map_err(|error| error.to_string())?;
+
+    Ok(UploadValidationPayload {
+        score: metrics.score,
+        min_score: metrics.min_score,
+        max_score: metrics.max_score,
+        frames: metrics.frames,
+        elapsed_sec: started.elapsed().as_secs_f64(),
+        analyzed_duration_sec: analyzed_duration,
+        reference_width,
+        reference_height,
+        reference_fps: master_info.video.fps,
+        reference_duration_sec: master_info.duration_sec,
+        platform: selection.info,
+        downloaded_bytes,
+        note: if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join(" "))
+        },
+    })
+}
+
+/// Descarga el video publicado y lo compara contra el máster exportado.
+/// Emite `upload-validation-progress`; cancelable con `cancel_encode`.
+#[tauri::command]
+async fn validate_upload(
+    app: AppHandle,
+    job_id: String,
+    master_path: String,
+    url: String,
+) -> Result<UploadValidationPayload, String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    app.state::<AppState>().jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: pid_slot.clone(),
+            cancelled: cancelled.clone(),
+        },
+    );
+    let worker_app = app.clone();
+    let worker_job = job_id.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        validate_upload_blocking(
+            &worker_app,
+            &worker_job,
+            &master_path,
+            &url,
+            &cancelled,
+            &pid_slot,
+        )
+    })
+    .await;
+    app.state::<AppState>().jobs.lock().unwrap().remove(&job_id);
+    joined.map_err(|error| error.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     configure_media_acceleration();
@@ -7400,6 +8446,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ai_tools_status,
             ai_install,
+            tools_status,
+            tools_install,
             media_base_url,
             probe_media,
             probe_audio,
@@ -7407,6 +8455,7 @@ pub fn run() {
             generate_image_thumbnail,
             load_custom_font,
             load_lut,
+            read_subtitle_file,
             generate_storyboard,
             generate_filmstrip,
             generate_preview_proxy,
@@ -7455,6 +8504,9 @@ pub fn run() {
             render_audio_preview,
             capture_frame,
             analyze_reframe,
+            analyze_vision,
+            separate_stems,
+            enhance_faces,
             track_zone,
             suggest_auto_color,
             list_builtin_stickers,
@@ -7473,6 +8525,8 @@ pub fn run() {
             sticker_group_add_content,
             sticker_convert_file,
             analyze_vmaf,
+            analyze_scenes,
+            validate_upload,
             start_editor_export
         ])
         .build(tauri::generate_context!())
@@ -7809,7 +8863,9 @@ mod tests {
 
     #[test]
     fn envio_estudio_genera_combinada_y_separadas_con_ffmpeg() {
-        use vc_core::{StudioAsset, StudioClip, StudioMaster, StudioTrack};
+        use vc_core::{
+            StudioAsset, StudioClip, StudioDucking, StudioMaster, StudioTrack, StudioTrackRole,
+        };
 
         let Some(ffmpeg) = vc_core::util::ffmpeg_bin() else {
             return;
@@ -8060,5 +9116,83 @@ mod tests {
         assert_eq!(loaded.title.as_deref(), Some("Mis favoritos"));
         assert_eq!(loaded.cover.as_deref(), Some(".vc-sticker-cover.png"));
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn progreso_de_descarga_y_filtro_de_audio() {
+        assert_eq!(
+            parse_download_percent("[download]  42.7% of 10.00MiB at 1.00MiB/s"),
+            Some(43)
+        );
+        assert_eq!(parse_download_percent("[download] 100% of 3MiB"), Some(100));
+        assert_eq!(parse_download_percent("sin porcentaje"), None);
+        assert_eq!(parse_download_percent("texto 12% %"), None);
+
+        let mut plan = EncodePlan {
+            input: "/tmp/v.mp4".into(),
+            output: "/tmp/o.mp4".into(),
+            preset_id: "tiktok".into(),
+            preset_label: "TikTok".into(),
+            platform: "tiktok".into(),
+            duration_sec: 2.0,
+            trim_sec: None,
+            trim_start_sec: None,
+            trim_end_sec: None,
+            trim_warning: None,
+            width: 1080,
+            height: 1920,
+            fps: 30.0,
+            fps_arg: "30".into(),
+            codec: "h264".into(),
+            profile: "high".into(),
+            level: "4.0".into(),
+            encoder: "libx264".into(),
+            encoder_kind: EncoderKind::Software,
+            crf: 18,
+            maxrate_kbps: None,
+            bufsize_kbps: None,
+            gop: 60,
+            scene_cut: false,
+            speed: SpeedMode::Quality,
+            pix_fmt: "yuv420p".into(),
+            filters: vec![],
+            filter_complex: None,
+            vaapi: None,
+            source_filter: None,
+            source_full_range: false,
+            pre_filter: None,
+            blur: false,
+            tonemap: false,
+            source_hdr: false,
+            hdr: false,
+            hdr_format: None,
+            color_primaries: "bt709".into(),
+            color_transfer: "bt709".into(),
+            colorspace: "bt709".into(),
+            color_range: "tv".into(),
+            color_tags: true,
+            x265_params: None,
+            audio: Some(vc_core::AudioPlan {
+                bitrate_kbps: 128,
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+            audio_input: None,
+            audio_filter: Some("volume=1.000dB,alimiter=limit=0.89:level=false".into()),
+            container: "mp4".into(),
+            faststart: true,
+            estimated_size_bytes: 0,
+            warnings: vec![],
+            watermark: None,
+            quality_search: None,
+            quality_rate: false,
+        };
+        prepend_audio_filter(&mut plan, "arnndn=m='/tmp/std.rnnn':mix=1.0");
+        let filter = plan.audio_filter.clone().unwrap();
+        assert!(filter.starts_with("arnndn="));
+        assert!(filter.contains(",volume=1.000dB"));
+        plan.audio = None;
+        prepend_audio_filter(&mut plan, "otro");
+        assert!(plan.audio_filter.unwrap().starts_with("arnndn="));
     }
 }

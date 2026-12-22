@@ -47,6 +47,8 @@ pub struct HdrInfo {
     pub max_cll: Option<u32>,
     pub max_fall: Option<u32>,
     pub dovi_profile: Option<u8>,
+    #[serde(default)]
+    pub hdr10plus: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +349,7 @@ struct FrameHdrData {
     max_cll: Option<u32>,
     max_fall: Option<u32>,
     dovi_profile: Option<u8>,
+    hdr10plus: bool,
 }
 
 fn probe_hdr_info(
@@ -377,6 +380,7 @@ fn probe_hdr_info(
         max_cll: frame_data.max_cll,
         max_fall: frame_data.max_fall,
         dovi_profile,
+        hdr10plus: frame_data.hdr10plus,
     })
 }
 
@@ -430,6 +434,8 @@ fn probe_frame_hdr_data(path: &Path) -> Option<FrameHdrData> {
                 data.dovi_profile = number_u64(item.get("dv_profile"))
                     .or_else(|| number_u64(item.get("profile")))
                     .map(|value| value as u8);
+            } else if kind.contains("2094") || kind.contains("HDR10+") || kind.contains("HDR10Plus") {
+                data.hdr10plus = true;
             }
         }
     }

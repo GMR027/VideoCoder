@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { EditorGraphic, EditorGraphicShape, EditorProject } from "./types";
 import { audioClipEnd, graphicDisplayName } from "./project";
 import { AnchorControls } from "./AnchorControls";
+import { GraphicAnimationPanel } from "./GraphicAnimationPanel";
 import { InspectorTabs } from "./InspectorTabs";
 import { formatTimecode } from "../lib/format";
 import { IconPlay, IconTrash } from "../components/Icons";
@@ -15,7 +16,7 @@ type Props = {
   onPlay: () => void;
 };
 
-type GraphicTab = "content" | "style";
+type GraphicTab = "content" | "style" | "animation";
 
 const KIND_LABELS: Record<EditorGraphic["kind"], string> = {
   sticker: "Sticker",
@@ -61,6 +62,7 @@ export function EditorGraphicInspector({
         tabs={[
           { id: "content", label: "Contenido" },
           { id: "style", label: "Estilo" },
+          { id: "animation", label: "Animación" },
         ]}
         active={activeTab}
         onChange={(tabId) => setActiveTab(tabId as GraphicTab)}
@@ -326,7 +328,7 @@ export function EditorGraphicInspector({
               </div>
             )}
           </>
-        ) : (
+        ) : activeTab === "style" ? (
           <>
             <div className="inspector-section">
               <div className="inspector-section-title">Colores</div>
@@ -438,6 +440,13 @@ export function EditorGraphicInspector({
               </div>
             </div>
           </>
+        ) : (
+          <GraphicAnimationPanel
+            graphic={graphic}
+            currentTime={currentTime}
+            onChange={onChange}
+            onPlay={onPlay}
+          />
         )}
       </div>
 

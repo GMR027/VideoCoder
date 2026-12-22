@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { BatchJob } from "../types";
 import { formatBytes, formatDuration, platformColor } from "../lib/format";
 import { isStabilizationActive } from "../lib/stabilization";
@@ -7,9 +8,11 @@ import {
   IconLoader,
   IconScissors,
   IconSpark,
+  IconUpload,
   IconWarning,
   IconX,
 } from "./Icons";
+import { UploadValidationDialog } from "./UploadValidationDialog";
 import { VmafPanel } from "./VmafPanel";
 
 type Props = {
@@ -29,6 +32,10 @@ export function BatchCard({
   onEdit,
   onAnother,
 }: Props) {
+  const [uploadTarget, setUploadTarget] = useState<{
+    path: string;
+    label: string;
+  } | null>(null);
   const done = jobs.filter((job) => job.status === "done").length;
   const errors = jobs.filter((job) => job.status === "error").length;
   const cancelled = jobs.filter((job) => job.status === "cancelled").length;
@@ -110,9 +117,11 @@ export function BatchCard({
                       disabledReason={
                         running
                           ? "Espera a que termine el lote."
-                          : isStabilizationActive(job.stabilization)
-                            ? "VMAF compara con el original sin estabilizar; no se muestra con estabilización en esta fase."
-                            : null
+                          : job.isHdr
+                            ? "VMAF no está disponible para exportaciones HDR en esta fase."
+                            : isStabilizationActive(job.stabilization)
+                              ? "VMAF compara con el original sin estabilizar; no se muestra con estabilización en esta fase."
+                              : null
                       }
                       request={{
                         input: job.inputPath,
@@ -121,9 +130,29 @@ export function BatchCard({
                         fill: job.fill ?? "blur",
                         orientation: job.orientation,
                         trim: job.trim ?? null,
+                        cropFocus: job.cropFocus ?? null,
                       }}
                     />
                   )}
+                  {job.outputPath &&
+                    !job.isHdr &&
+                    ["youtube", "instagram", "tiktok", "facebook"].includes(
+                      job.platform,
+                    ) && (
+                      <button
+                        type="button"
+                        className="secondary-button compact batch-validate"
+                        onClick={() =>
+                          setUploadTarget({
+                            path: job.outputPath!,
+                            label: job.label,
+                          })
+                        }
+                        title="Descargar la versión publicada y compararla con este máster"
+                      >
+                        <IconUpload size={12} /> Validar
+                      </button>
+                    )}
                 </div>
               )}
 
@@ -169,6 +198,14 @@ export function BatchCard({
             <IconSpark size={15} /> Preparar de nuevo
           </button>
         </div>
+      )}
+
+      {uploadTarget && (
+        <UploadValidationDialog
+          masterPath={uploadTarget.path}
+          presetLabel={uploadTarget.label}
+          onClose={() => setUploadTarget(null)}
+        />
       )}
     </section>
   );

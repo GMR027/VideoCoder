@@ -18,6 +18,7 @@ import type {
   EncodeNotePayload,
   EncodeProgress,
   EncoderCatalog,
+  FillMode,
   MediaInfo,
   Orientation,
   Preset,
@@ -44,6 +45,7 @@ import {
 import {
   IconCheck,
   IconCheckCircle,
+  IconEdit,
   IconFilm,
   IconFolder,
   IconLoader,
@@ -59,6 +61,13 @@ import {
 import { TrimModal } from "./TrimModal";
 import { ArchiveCodecPicker } from "./QualityPicker";
 import { VmafPanel } from "./VmafPanel";
+import { UploadValidationDialog } from "./UploadValidationDialog";
+import { VideoPreview } from "./VideoPreview";
+import { QueueItemDialog } from "./QueueItemDialog";
+import { useToolsStatus } from "../lib/tools";
+import { DEFAULT_CROP_FOCUS } from "../lib/crop";
+import { resolveItemOrientation, queueQualityLabel } from "../lib/queue";
+import { orientedSize } from "../lib/format";
 import { StabilizationControls } from "./StabilizationControls";
 import {
   defaultStabilization,
@@ -106,6 +115,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
   },
   ref,
 ) {
+  const { rnnoiseInstalled } = useToolsStatus();
   const [items, setItems] = useState<QueueItem[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [paused, setPaused] = useState(true);
@@ -129,13 +139,26 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
   const [voiceLeveling, setVoiceLeveling] = useState<VoiceLevelPreset>(
     settings?.voiceLeveling ?? "off",
   );
+  const [voiceDenoise, setVoiceDenoise] = useState(
+    settings?.voiceDenoise ?? false,
+  );
   const [stabilization, setStabilization] = useState<StabilizationSettings>(
     normalizeStabilization(settings?.stabilization ?? defaultStabilization()),
   );
   const [orientationMode, setOrientationMode] = useState<"auto" | Orientation>(
     "auto",
   );
+  const [fill, setFill] = useState<FillMode>("blur");
   const [trimTarget, setTrimTarget] = useState<QueueItem | null>(null);
+  const [adjustTarget, setAdjustTarget] = useState<QueueItem | null>(null);
+  const [preview, setPreview] = useState<{
+    path: string;
+    title: string;
+  } | null>(null);
+  const [uploadTarget, setUploadTarget] = useState<{
+    path: string;
+    label: string;
+  } | null>(null);
   const [adding, setAdding] = useState(false);
 
   const itemsRef = useRef<QueueItem[]>([]);
@@ -144,6 +167,11 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
   /** Trabajos en marcha: jobId → itemId. */
   const activeJobsRef = useRef<Map<string, string>>(new Map());
   const startItemRef = useRef<(item: QueueItem) => void>(() => {});
+  const settingsDefaultsRef = useRef<{
+    voiceLeveling: VoiceLevelPreset;
+    voiceDenoise: boolean;
+    stabilizationKey: string;
+  } | null>(null);
 
   const socialPresets = useMemo(
     () => presets.filter((preset) => preset.kind === "social"),
@@ -226,11 +254,13 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
           input: item.inputPath,
           presetId: item.presetId,
           quality: item.quality,
-          fill: item.fill,
+          fill: item.fill ?? "blur",
           orientation: resolveItemOrientation(item),
           trim: item.trim ?? null,
+          cropFocus: item.cropFocus ?? null,
           encoderOverride: null,
           voiceLeveling: item.voiceLeveling ?? "off",
+          voiceDenoise: item.voiceDenoise ?? settings?.voiceDenoise ?? false,
           stabilization: normalizeStabilization(
             item.stabilization ?? stabilization,
           ),
@@ -251,7 +281,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
         processNext();
       }
     },
-    [updateItem, persist, processNext, stabilization],
+    [updateItem, persist, processNext, settings?.voiceDenoise, stabilization],
   );
 
   useEffect(() => {
@@ -277,11 +307,15 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               ...item,
               progress: null,
               voiceLeveling: item.voiceLeveling ?? "off",
+              voiceDenoise:
+                item.voiceDenoise ?? settings?.voiceDenoise ?? false,
               stabilization: normalizeStabilization(
                 item.stabilization ??
                   settings?.stabilization ??
                   defaultStabilization(),
               ),
+              fill: item.fill ?? "blur",
+              cropFocus: item.cropFocus ?? null,
               status:
                 item.status === "encoding"
                   ? ("interrupted" as const)
@@ -525,9 +559,14 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
             presetLabel: preset.label,
             platform: preset.platform,
             quality: quality === "archive" ? "max" : quality,
-            fill: "blur",
+            fill: quality === "archive" ? "blur" : fill,
+            cropFocus:
+              quality === "archive" || fill !== "fill"
+                ? null
+                : DEFAULT_CROP_FOCUS,
             orientation,
             voiceLeveling,
+            voiceDenoise,
             stabilization,
             status: "pending",
             progress: null,
@@ -570,11 +609,25 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
       persist,
       presets,
       quality,
+      fill,
       setToast,
       stabilization,
       voiceLeveling,
+      voiceDenoise,
     ],
   );
+
+  useEffect(() => {
+    if (settings?.voiceLeveling) {
+      setVoiceLeveling(settings.voiceLeveling);
+    }
+  }, [settings?.voiceLeveling]);
+
+  useEffect(() => {
+    if (typeof settings?.voiceDenoise === "boolean") {
+      setVoiceDenoise(settings.voiceDenoise);
+    }
+  }, [settings?.voiceDenoise]);
 
   useEffect(() => {
     if (settings?.stabilization) {
@@ -585,6 +638,67 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
       );
     }
   }, [settings?.stabilization]);
+
+  useEffect(() => {
+    if (!settings) {
+      return;
+    }
+    const nextVoiceLeveling = settings.voiceLeveling ?? "off";
+    const nextVoiceDenoise = settings.voiceDenoise ?? false;
+    const nextStabilization = normalizeStabilization(
+      settings.stabilization ?? defaultStabilization(),
+    );
+    const nextKey = JSON.stringify(nextStabilization);
+    const previous = settingsDefaultsRef.current;
+    settingsDefaultsRef.current = {
+      voiceLeveling: nextVoiceLeveling,
+      voiceDenoise: nextVoiceDenoise,
+      stabilizationKey: nextKey,
+    };
+    if (!previous) {
+      return;
+    }
+    const voiceChanged = previous.voiceLeveling !== nextVoiceLeveling;
+    const denoiseChanged = previous.voiceDenoise !== nextVoiceDenoise;
+    const stabilizationChanged = previous.stabilizationKey !== nextKey;
+    if (!voiceChanged && !denoiseChanged && !stabilizationChanged) {
+      return;
+    }
+    if (stabilizationChanged) {
+      setStabilization(nextStabilization);
+    }
+    const next = itemsRef.current.map((item) => {
+      if (item.status !== "pending" && item.status !== "interrupted") {
+        return item;
+      }
+      const patch: Partial<QueueItem> = {};
+      if (
+        voiceChanged &&
+        (item.voiceLeveling ?? "off") !== nextVoiceLeveling
+      ) {
+        patch.voiceLeveling = nextVoiceLeveling;
+      }
+      if (
+        denoiseChanged &&
+        (item.voiceDenoise ?? false) !== nextVoiceDenoise
+      ) {
+        patch.voiceDenoise = nextVoiceDenoise;
+      }
+      if (stabilizationChanged) {
+        patch.stabilization = nextStabilization;
+      }
+      if (Object.keys(patch).length === 0) {
+        return item;
+      }
+      return { ...item, ...patch, updatedAt: Date.now() };
+    });
+    const changed = next.some((item, index) => item !== itemsRef.current[index]);
+    if (changed) {
+      itemsRef.current = next;
+      setItems(next);
+      void persist(next, pausedRef.current);
+    }
+  }, [settings, persist]);
 
   const applyStabilization = useCallback(
     (value: StabilizationSettings) => {
@@ -608,6 +722,21 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
       const next = itemsRef.current.map((item) =>
         item.status === "pending" || item.status === "interrupted"
           ? { ...item, voiceLeveling: value, updatedAt: Date.now() }
+          : item,
+      );
+      itemsRef.current = next;
+      setItems(next);
+      void persist(next, pausedRef.current);
+    },
+    [persist],
+  );
+
+  const applyVoiceDenoise = useCallback(
+    (value: boolean) => {
+      setVoiceDenoise(value);
+      const next = itemsRef.current.map((item) =>
+        item.status === "pending" || item.status === "interrupted"
+          ? { ...item, voiceDenoise: value, updatedAt: Date.now() }
           : item,
       );
       itemsRef.current = next;
@@ -997,6 +1126,43 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
 
           <div className="queue-section">
             <div className="queue-section-head">
+              <span>Encuadre</span>
+              <span className="panel-hint">Si cambia la proporción</span>
+            </div>
+            <div className="segmented">
+              <button
+                type="button"
+                className={fill === "blur" ? "is-active" : ""}
+                onClick={() => setFill("blur")}
+                disabled={archiving}
+              >
+                Difuminar
+              </button>
+              <button
+                type="button"
+                className={fill === "fill" ? "is-active" : ""}
+                onClick={() => setFill("fill")}
+                disabled={archiving}
+              >
+                Recortar
+              </button>
+              <button
+                type="button"
+                className={fill === "fit" ? "is-active" : ""}
+                onClick={() => setFill("fit")}
+                disabled={archiving}
+              >
+                Barras
+              </button>
+            </div>
+            <p className="queue-hint">
+              Se aplica al añadir videos. En Recortar puedes ajustar la sección
+              de cada fila con el botón de editar.
+            </p>
+          </div>
+
+          <div className="queue-section">
+            <div className="queue-section-head">
               <span>Calidad</span>
             </div>
             <div className="segmented">
@@ -1044,6 +1210,12 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
             )}
           </div>
 
+          <p className="queue-hint">
+            Destino, formato, calidad y encuadre se aplican a los videos que
+            añadas a partir de ahora. Usa el botón de editar de cada fila para
+            cambiar un trabajo pendiente.
+          </p>
+
           <div className="queue-section">
             <div className="queue-section-head">
               <span>Nivelación de voz</span>
@@ -1084,6 +1256,25 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               Reduce las diferencias entre voces y también nivela la música.
               Desactivado por defecto. Con Automático se elige por archivo.
             </p>
+            <label className="field-check queue-denoise-check">
+              <input
+                type="checkbox"
+                checked={voiceDenoise}
+                onChange={(event) => applyVoiceDenoise(event.target.checked)}
+                disabled={
+                  running || adding || (!rnnoiseInstalled && !voiceDenoise)
+                }
+              />
+              <span>
+                Limpiar ruido del micrófono (RNNoise)
+                {!rnnoiseInstalled && (
+                  <em className="field-inline-hint">
+                    {" "}
+                    · instala el modelo en Ajustes → Herramientas
+                  </em>
+                )}
+              </span>
+            </label>
           </div>
 
           <div className="queue-section queue-stab-section">
@@ -1261,8 +1452,8 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
               <IconFilm size={28} />
               <div>El lote está vacío.</div>
               <div>
-                Añade videos y elige los destinos. Cada combinación será un
-                trabajo independiente.
+                Añade videos y elige el destino. Cada video será un trabajo
+                independiente; puedes ajustar cada fila antes de iniciar.
               </div>
             </div>
           ) : (
@@ -1275,6 +1466,7 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
                   <QueueRow
                     key={item.id}
                     item={item}
+                    preset={preset ?? null}
                     trimSec={
                       preset?.limits.trimToLimit
                         ? preset.limits.maxDurationSec
@@ -1283,6 +1475,21 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
                     onTrim={() => setTrimTarget(item)}
                     onRetry={() => retryItem(item.id)}
                     onRemove={() => removeItem(item.id)}
+                    onAdjust={
+                      item.status !== "encoding" && item.status !== "done"
+                        ? () => setAdjustTarget(item)
+                        : undefined
+                    }
+                    adjustDisabled={running || adding}
+                    onPreview={
+                      item.status === "done" && item.outputPath
+                        ? () =>
+                            setPreview({
+                              path: item.outputPath!,
+                              title: `${item.inputName} · ${item.presetLabel}`,
+                            })
+                        : undefined
+                    }
                     onOpen={
                       item.outputPath
                         ? () => onOpenFolder(dirName(item.outputPath!))
@@ -1291,6 +1498,19 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
                     onEdit={
                       item.outputPath
                         ? () => onEdit(item.outputPath!)
+                        : undefined
+                    }
+                    onValidateUpload={
+                      item.outputPath &&
+                      !item.isHdr &&
+                      ["youtube", "instagram", "tiktok", "facebook"].includes(
+                        item.platform,
+                      )
+                        ? () =>
+                            setUploadTarget({
+                              path: item.outputPath!,
+                              label: item.presetLabel,
+                            })
                         : undefined
                     }
                     vmafDisabledReason={
@@ -1332,6 +1552,38 @@ export const QueueView = forwardRef<QueueViewHandle, Props>(function QueueView(
           onOpenExternal={() => onOpenFile(trimTarget.inputPath)}
         />
       )}
+
+      {uploadTarget && (
+        <UploadValidationDialog
+          masterPath={uploadTarget.path}
+          presetLabel={uploadTarget.label}
+          onClose={() => setUploadTarget(null)}
+        />
+      )}
+
+      {adjustTarget && (
+        <QueueItemDialog
+          key={adjustTarget.id}
+          item={adjustTarget}
+          presets={presets}
+          av1Available={av1Available}
+          onClose={() => setAdjustTarget(null)}
+          onSave={(patch) => {
+            updateItem(adjustTarget.id, patch);
+            void persist(itemsRef.current, pausedRef.current);
+            setAdjustTarget(null);
+          }}
+        />
+      )}
+
+      {preview && (
+        <VideoPreview
+          path={preview.path}
+          title={preview.title}
+          onClose={() => setPreview(null)}
+          onOpenExternal={() => onOpenFile(preview.path)}
+        />
+      )}
     </main>
   );
 });
@@ -1355,36 +1607,33 @@ function voiceLevelLabel(preset: VoiceLevelPreset): string {
   }
 }
 
-function resolveItemOrientation(item: QueueItem): Orientation {
-  if (item.orientation) {
-    return item.orientation;
-  }
-  if (item.presetId === "whatsapp-status") {
-    return "vertical";
-  }
-  if (item.width && item.height) {
-    return item.height > item.width ? "vertical" : "horizontal";
-  }
-  return "horizontal";
-}
-
 function QueueRow({
   item,
+  preset,
   trimSec,
   onTrim,
   onRetry,
   onRemove,
+  onAdjust,
+  adjustDisabled = false,
+  onPreview,
   onOpen,
   onEdit,
+  onValidateUpload,
   vmafDisabledReason = null,
 }: {
   item: QueueItem;
+  preset: Preset | null;
   trimSec?: number | null;
   onTrim: () => void;
   onRetry: () => void;
   onRemove: () => void;
+  onAdjust?: () => void;
+  adjustDisabled?: boolean;
+  onPreview?: () => void;
   onOpen?: () => void;
   onEdit?: () => void;
+  onValidateUpload?: () => void;
   vmafDisabledReason?: string | null;
 }) {
   const percent = Math.min(
@@ -1398,13 +1647,26 @@ function QueueRow({
       item.durationSec != null &&
       item.durationSec > trimSec);
   const itemOrientation = resolveItemOrientation(item);
-  const sourceVertical =
-    item.width && item.height ? item.height > item.width : null;
-  const willBlur =
-    !item.presetId.startsWith("archive-") &&
-    item.fill === "blur" &&
-    sourceVertical !== null &&
-    sourceVertical !== (itemOrientation === "vertical");
+  const archiving = item.presetId.startsWith("archive-");
+  const targetSize =
+    !archiving && preset ? orientedSize(preset, itemOrientation) : null;
+  const aspectMismatch =
+    !archiving &&
+    item.width != null &&
+    item.height != null &&
+    targetSize != null &&
+    Math.abs(
+      item.width / item.height - targetSize.width / targetSize.height,
+    ) > 0.02;
+  const fillMode: FillMode = item.fill ?? "blur";
+  const fillChip =
+    aspectMismatch && fillMode === "blur"
+      ? "Difumina"
+      : aspectMismatch && fillMode === "fill"
+        ? "Recorta"
+        : aspectMismatch && fillMode === "fit"
+          ? "Barras"
+          : null;
   const statusText =
     item.status === "done"
       ? `Listo · ${formatBytes(item.sizeBytes ?? 0)}`
@@ -1421,7 +1683,10 @@ function QueueRow({
             {item.inputName}
           </span>
           <span className="queue-dest-chip">{item.presetLabel}</span>
-          {!item.presetId.startsWith("archive-") && (
+          <span className="queue-quality" title="Calidad del máster">
+            {queueQualityLabel(item)}
+          </span>
+          {!archiving && (
             <span className="queue-orientation">
               {orientationShort(itemOrientation)}
             </span>
@@ -1447,7 +1712,7 @@ function QueueRow({
                 : formatDuration(trimSec ?? 0)}
             </span>
           )}
-          {willBlur && <span className="queue-blur">Difumina</span>}
+          {fillChip && <span className="queue-fill">{fillChip}</span>}
           {item.voiceAnalysis && (
             <span
               className={`queue-voice ${
@@ -1512,6 +1777,29 @@ function QueueRow({
       </span>
 
       <div className="queue-item-actions">
+        {item.status === "done" && onPreview && (
+          <button
+            type="button"
+            className="icon-button mini"
+            onClick={onPreview}
+            title="Ver resultado"
+            aria-label="Ver resultado"
+          >
+            <IconPlay size={13} />
+          </button>
+        )}
+        {onAdjust && (
+          <button
+            type="button"
+            className="icon-button mini"
+            onClick={onAdjust}
+            disabled={adjustDisabled}
+            title="Ajustar trabajo"
+            aria-label="Ajustar trabajo"
+          >
+            <IconEdit size={13} />
+          </button>
+        )}
         {item.status !== "encoding" &&
           item.status !== "done" &&
           item.durationSec != null && (
@@ -1544,13 +1832,26 @@ function QueueRow({
             <IconScissors size={13} />
           </button>
         )}
+        {item.status === "done" && item.outputPath && onValidateUpload && (
+          <button
+            type="button"
+            className="icon-button mini"
+            onClick={onValidateUpload}
+            title="Validar tras publicar"
+            aria-label="Validar tras publicar"
+          >
+            <IconUpload size={13} />
+          </button>
+        )}
         {item.status === "done" && item.outputPath && (
           <VmafPanel
             compact
             disabledReason={
-              isStabilizationActive(item.stabilization)
-                ? "VMAF compara con el original sin estabilizar; no se muestra con estabilización en esta fase."
-                : vmafDisabledReason
+              item.isHdr
+                ? "VMAF no está disponible para exportaciones HDR en esta fase."
+                : isStabilizationActive(item.stabilization)
+                  ? "VMAF compara con el original sin estabilizar; no se muestra con estabilización en esta fase."
+                  : vmafDisabledReason
             }
             request={{
               input: item.inputPath,
@@ -1559,6 +1860,7 @@ function QueueRow({
               fill: item.fill ?? "blur",
               orientation: itemOrientation,
               trim: item.trim ?? null,
+              cropFocus: item.cropFocus ?? null,
             }}
           />
         )}

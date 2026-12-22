@@ -41,8 +41,7 @@
   flex: none;
 }
 
-.app-frame.is-studio .topbar-inner,
-.app-frame.is-studio .tabbar-inner {
+.app-frame.is-studio .topbar-inner {
   padding-right: clamp(12px, 1.2vw, 20px);
   padding-left: clamp(12px, 1.2vw, 20px);
 }

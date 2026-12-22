@@ -39,6 +39,7 @@ type Props = {
   onChangeTrack: (patch: Partial<EditorAudioTrack>) => void;
   onRemove: () => void;
   onPlay: () => void;
+  onSeparateStems?: () => Promise<void>;
   advanced: boolean;
 };
 
@@ -57,9 +58,11 @@ export function EditorAudioInspector({
   onChangeTrack,
   onRemove,
   onPlay,
+  onSeparateStems,
   advanced,
 }: Props) {
   const [activeTab, setActiveTab] = useState<AudioInspectorTab>("clip");
+  const [stemsBusy, setStemsBusy] = useState(false);
   const speed = clampSpeed(clip.speed);
   const sourceDuration = Math.max(0, clip.trimEndSec - clip.trimStartSec);
   const duration = audioClipDuration(clip);
@@ -140,6 +143,33 @@ export function EditorAudioInspector({
 
         {activeTab === "clip" && (
           <>
+            {onSeparateStems && (
+              <div className="inspector-section">
+                <div className="inspector-section-title">Separar voz y música</div>
+                <button
+                  type="button"
+                  className="secondary-button compact"
+                  disabled={stemsBusy}
+                  onClick={async () => {
+                    setStemsBusy(true);
+                    try {
+                      await onSeparateStems();
+                    } finally {
+                      setStemsBusy(false);
+                    }
+                  }}
+                >
+                  {stemsBusy
+                    ? "Separando…"
+                    : "Separar en pistas de voz e instrumental"}
+                </button>
+                <div className="field-note">
+                  Crea dos pistas nuevas (voz e instrumental) y silencia este
+                  clip. Separación estéreo por mid/side: funciona mejor con voz
+                  centrada en audio estéreo.
+                </div>
+              </div>
+            )}
             <div className="inspector-section">
               <div className="inspector-section-title">Pista y tiempo</div>
               <label className="field-row">

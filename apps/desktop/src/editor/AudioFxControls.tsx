@@ -1,5 +1,6 @@
 import type { EditorAudioEqPreset, EditorAudioFx } from "./types";
 import { audioFxPreset, defaultAudioFx } from "./project";
+import { useToolsStatus } from "../lib/tools";
 
 type Props = {
   fx: EditorAudioFx;
@@ -11,6 +12,7 @@ function sameFx(left: EditorAudioFx, right: EditorAudioFx): boolean {
   return (
     Math.abs(left.highpassHz - right.highpassHz) < 0.01 &&
     Math.abs(left.denoiseDb - right.denoiseDb) < 0.01 &&
+    Boolean(left.denoiseNeural) === Boolean(right.denoiseNeural) &&
     left.compressor === right.compressor &&
     left.eqPreset === right.eqPreset &&
     left.deesser === right.deesser &&
@@ -19,6 +21,7 @@ function sameFx(left: EditorAudioFx, right: EditorAudioFx): boolean {
 }
 
 export function AudioFxControls({ fx, onChange, hideNote }: Props) {
+  const { rnnoiseInstalled } = useToolsStatus();
   const voicePreset = {
     ...audioFxPreset("voice"),
     voiceLeveling: fx.voiceLeveling ?? "off",
@@ -106,6 +109,32 @@ export function AudioFxControls({ fx, onChange, hideNote }: Props) {
             }
           />
           <em>dB</em>
+        </span>
+      </label>
+      <label
+        className="field-check"
+        title={
+          rnnoiseInstalled
+            ? "Limpieza de ruido con red neuronal (RNNoise)"
+            : "Instala el modelo de voz en Ajustes → Herramientas"
+        }
+      >
+        <input
+          type="checkbox"
+          checked={Boolean(fx.denoiseNeural)}
+          disabled={!rnnoiseInstalled && !fx.denoiseNeural}
+          onChange={(event) =>
+            onChange({ ...fx, denoiseNeural: event.target.checked })
+          }
+        />
+        <span>
+          Reducción de ruido con IA (RNNoise)
+          {!rnnoiseInstalled && (
+            <em className="field-inline-hint">
+              {" "}
+              · requiere modelo en Ajustes → Herramientas
+            </em>
+          )}
         </span>
       </label>
       <label className="field-check">

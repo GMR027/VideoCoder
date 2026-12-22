@@ -234,6 +234,8 @@ impl Default for EditorDucking {
 #[serde(rename_all = "camelCase")]
 pub struct EditorAudioTrack {
     pub id: String,
+    #[serde(default)]
+    pub name: String,
     #[serde(default = "default_volume")]
     pub volume: f64,
     #[serde(default)]
@@ -318,6 +320,9 @@ pub struct EditorAsset {
 pub struct EditorChromaKey {
     #[serde(default)]
     pub enabled: bool,
+    /// Quita un fondo estático sin croma (filtro backgroundkey).
+    #[serde(default)]
+    pub auto: bool,
     #[serde(default = "default_chroma_color")]
     pub color: String,
     #[serde(default = "default_chroma_similarity")]
@@ -332,6 +337,7 @@ impl Default for EditorChromaKey {
     fn default() -> Self {
         Self {
             enabled: false,
+            auto: false,
             color: default_chroma_color(),
             similarity: default_chroma_similarity(),
             blend: default_chroma_blend(),
@@ -345,6 +351,7 @@ impl EditorChromaKey {
         let color = crate::graphics::sanitize_color(&self.color, "#00ff00");
         Self {
             enabled: self.enabled,
+            auto: self.auto,
             color,
             similarity: if self.similarity.is_finite() {
                 self.similarity.clamp(0.01, 1.0)
@@ -572,6 +579,8 @@ pub enum EditorTonemapAlgorithm {
     Mobius,
     Reinhard,
     Clip,
+    /// Tonemapping con libplacebo (mejor en HDR/HDR10+ cuando FFmpeg lo incluye).
+    Placebo,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -597,11 +606,27 @@ impl Default for EditorTonemap {
 
 impl EditorTonemap {
     pub fn filter_string(self) -> String {
+        if self.algorithm == EditorTonemapAlgorithm::Placebo {
+            let strength = if self.desat.is_finite() {
+                self.desat.clamp(0.0, 2.0)
+            } else {
+                0.0
+            };
+            let mut filter = String::from(
+                "libplacebo=tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
+            );
+            if strength > 0.001 {
+                filter.push_str(&format!(":contrast_recovery={strength:.2}"));
+            }
+            filter.push_str(",format=yuv420p");
+            return filter;
+        }
         let algorithm = match self.algorithm {
             EditorTonemapAlgorithm::Hable => "hable",
             EditorTonemapAlgorithm::Mobius => "mobius",
             EditorTonemapAlgorithm::Reinhard => "reinhard",
             EditorTonemapAlgorithm::Clip => "clip",
+            EditorTonemapAlgorithm::Placebo => unreachable!(),
         };
         let desat = if self.desat.is_finite() {
             self.desat.clamp(0.0, 2.0)
@@ -686,6 +711,41 @@ pub struct EditorClip {
     pub trackers: Vec<EditorTracker>,
 }
 
+/// Capítulo de la timeline (marcador con nombre que se exporta como capítulo).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorChapter {
+    pub id: String,
+    pub start_sec: f64,
+    pub title: String,
+}
+
+/// Subtítulo individual dentro de una pista suave.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSubtitleCue {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
+
+/// Pista de subtítulos suaves (incrustada como pista, no quemada).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSubtitleTrack {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default, rename = "default")]
+    pub is_default: bool,
+    #[serde(default)]
+    pub forced: bool,
+    #[serde(default)]
+    pub cues: Vec<EditorSubtitleCue>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorProject {
@@ -708,6 +768,19 @@ pub struct EditorProject {
     pub graphics: Vec<EditorGraphic>,
     #[serde(default)]
     pub assets: Vec<EditorAsset>,
+    #[serde(default)]
+    pub chapters: Vec<EditorChapter>,
+    #[serde(default)]
+    pub subtitles: Vec<EditorSubtitleTrack>,
+}
+
+/// Pista de audio ya renderizada a WAV que se incrusta como stream adicional.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorAdditionalAudioTrack {
+    pub path: String,
+    pub title: String,
+    pub language: String,
+    pub is_default: bool,
 }
 
 pub fn editor_duration(project: &EditorProject) -> f64 {
@@ -811,6 +884,8 @@ pub fn editor_project_for_rendered_video(
         audio_clips: Vec::new(),
         titles: Vec::new(),
         graphics: Vec::new(),
+        chapters: Vec::new(),
+        subtitles: Vec::new(),
         assets: vec![EditorAsset {
             id: asset_id,
             path: path.to_string(),
@@ -910,6 +985,26 @@ pub fn validate_editor_project(project: &EditorProject) -> Result<()> {
     }
     for graphic in &project.graphics {
         validate_graphic(graphic)?;
+    }
+    for chapter in &project.chapters {
+        if !chapter.start_sec.is_finite() || chapter.start_sec < 0.0 {
+            return Err(Error::Other(
+                "Hay un capítulo con un tiempo inválido.".to_string(),
+            ));
+        }
+    }
+    for track in &project.subtitles {
+        for cue in &track.cues {
+            if !cue.start_sec.is_finite()
+                || !cue.end_sec.is_finite()
+                || cue.start_sec < 0.0
+                || cue.end_sec - cue.start_sec <= 0.01
+            {
+                return Err(Error::Other(
+                    "Hay un subtítulo con un tiempo inválido.".to_string(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1394,6 +1489,8 @@ pub fn build_editor_args_with_tracking(
 
 /// Como [`build_editor_args_with_tracking`], con el motor de calidad.
 #[allow(clippy::too_many_arguments)]
+/// Como [`build_editor_args_with_engine`], sin pistas de audio adicionales.
+#[allow(clippy::too_many_arguments)]
 pub fn build_editor_args_with_engine(
     project: &EditorProject,
     quality: EditorExportQuality,
@@ -1406,6 +1503,41 @@ pub fn build_editor_args_with_engine(
     stabilization_filters: &HashMap<String, ClipStabilization>,
     tracking: &TrackingLayers,
     engine: &EditorEngine,
+    output: &Path,
+) -> Result<Vec<String>> {
+    build_editor_args_with_engine_and_audio_tracks(
+        project,
+        quality,
+        target,
+        audio_options,
+        tonemap,
+        watermark,
+        encoder_name,
+        output_format,
+        stabilization_filters,
+        tracking,
+        engine,
+        &[],
+        output,
+    )
+}
+
+/// Como [`build_editor_args_with_engine`], incrustando pistas de audio ya
+/// renderizadas (WAV) como streams adicionales del archivo final.
+#[allow(clippy::too_many_arguments)]
+pub fn build_editor_args_with_engine_and_audio_tracks(
+    project: &EditorProject,
+    quality: EditorExportQuality,
+    target: Option<EditorExportTarget>,
+    audio_options: EditorAudioExportOptions,
+    tonemap: EditorTonemap,
+    watermark: Option<WatermarkOverlay>,
+    encoder_name: &str,
+    output_format: EditorOutputFormat,
+    stabilization_filters: &HashMap<String, ClipStabilization>,
+    tracking: &TrackingLayers,
+    engine: &EditorEngine,
+    extra_audio_tracks: &[EditorAdditionalAudioTrack],
     output: &Path,
 ) -> Result<Vec<String>> {
     validate_editor_project(project)?;
@@ -1427,6 +1559,7 @@ pub fn build_editor_args_with_engine(
     }
     let sampling = engine.sample_windows.as_deref().filter(|windows| !windows.is_empty());
     let lossless = sampling.is_some() || engine.intermediate;
+    let include_extras = sampling.is_none() && !engine.intermediate;
     let encoder_name: &str = if lossless { "ffv1" } else { encoder_name };
 
     let width = even(project.canvas.width);
@@ -1615,10 +1748,60 @@ pub fn build_editor_args_with_engine(
     }
 
     debug_assert_eq!(audible_clips, extra_audio_inputs);
+    let mut next_input_index = audio_input_base + extra_audio_inputs;
     for entry in &render_clips {
         for layer in tracking.clips.get(&entry.clip.id).into_iter().flatten() {
             args.push("-i".into());
             args.push(layer.path.to_string_lossy().to_string());
+            next_input_index += 1;
+        }
+    }
+
+    let mut extra_audio_streams: Vec<(usize, &EditorAdditionalAudioTrack)> = Vec::new();
+    if include_extras {
+        for track in extra_audio_tracks {
+            if track.path.trim().is_empty() {
+                continue;
+            }
+            args.push("-i".into());
+            args.push(track.path.clone());
+            extra_audio_streams.push((next_input_index, track));
+            next_input_index += 1;
+        }
+    }
+
+    let mut chapter_metadata_input: Option<usize> = None;
+    let mut subtitle_streams: Vec<(usize, &EditorSubtitleTrack)> = Vec::new();
+    if include_extras
+        && (!project.chapters.is_empty()
+            || project.subtitles.iter().any(|track| !track.cues.is_empty()))
+    {
+        let mux_dir = editor_mux_dir(output);
+        let _ = fs::remove_dir_all(&mux_dir);
+        fs::create_dir_all(&mux_dir)?;
+        if let Some(path) = write_editor_chapters_file(project, duration, &mux_dir)? {
+            args.extend([
+                "-f".into(),
+                "ffmetadata".into(),
+                "-i".into(),
+                path.to_string_lossy().to_string(),
+            ]);
+            chapter_metadata_input = Some(next_input_index);
+            next_input_index += 1;
+        }
+        for (index, track) in project.subtitles.iter().enumerate() {
+            if track.cues.is_empty() {
+                continue;
+            }
+            let path = mux_dir.join(format!("sub-{index}.srt"));
+            fs::write(&path, build_srt_text(&track.cues)).map_err(|error| {
+                Error::Other(format!(
+                    "No se pudo escribir el subtítulo temporal: {error}"
+                ))
+            })?;
+            args.extend(["-i".into(), path.to_string_lossy().to_string()]);
+            subtitle_streams.push((next_input_index, track));
+            next_input_index += 1;
         }
     }
 
@@ -1632,8 +1815,15 @@ pub fn build_editor_args_with_engine(
     args.extend(["-map".into(), "[vout]".into()]);
     if let Some(label) = audio_label {
         args.extend(["-map".into(), format!("[{label}]")]);
-    } else {
+    }
+    for (index, _) in &extra_audio_streams {
+        args.extend(["-map".into(), format!("{index}:a:0")]);
+    }
+    if audio_label.is_none() && extra_audio_streams.is_empty() {
         args.push("-an".into());
+    }
+    for (index, _) in &subtitle_streams {
+        args.extend(["-map".into(), format!("{index}:s:0")]);
     }
 
     let gop = (fps * 2.0).round().max(1.0) as u32;
@@ -1682,7 +1872,7 @@ pub fn build_editor_args_with_engine(
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
 
-    if audio_label.is_some() {
+    if audio_label.is_some() || !extra_audio_streams.is_empty() {
         let audio_bitrate = output_format.audio_bitrate_kbps.unwrap_or_else(|| {
             target
                 .map(|target| target.audio_bitrate_kbps)
@@ -1729,11 +1919,98 @@ pub fn build_editor_args_with_engine(
                 ]);
             }
         }
+
+        if !extra_audio_streams.is_empty() {
+            let default_extra = extra_audio_streams
+                .iter()
+                .position(|(_, track)| track.is_default);
+            let mut stream_index = 0usize;
+            if audio_label.is_some() {
+                let disposition = if default_extra.is_none() { "default" } else { "0" };
+                args.extend([
+                    format!("-disposition:a:{stream_index}"),
+                    disposition.into(),
+                ]);
+                stream_index += 1;
+            }
+            for (position, (_, track)) in extra_audio_streams.iter().enumerate() {
+                let title = sanitize_metadata_value(&track.title);
+                if !title.is_empty() {
+                    args.extend([
+                        format!("-metadata:s:a:{stream_index}"),
+                        format!("title={title}"),
+                    ]);
+                }
+                let language = sanitize_metadata_value(&track.language);
+                if !language.is_empty() {
+                    args.extend([
+                        format!("-metadata:s:a:{stream_index}"),
+                        format!("language={language}"),
+                    ]);
+                }
+                let disposition = if default_extra == Some(position) {
+                    "default"
+                } else {
+                    "0"
+                };
+                args.extend([
+                    format!("-disposition:a:{stream_index}"),
+                    disposition.into(),
+                ]);
+                stream_index += 1;
+            }
+        }
     }
 
+    if !subtitle_streams.is_empty() {
+        let codec = match output_format.container {
+            EditorExportContainer::Mp4 => "mov_text",
+            EditorExportContainer::Mkv => "srt",
+            EditorExportContainer::Webm => "webvtt",
+        };
+        args.extend(["-c:s".into(), codec.into()]);
+        for (index, (_, track)) in subtitle_streams.iter().enumerate() {
+            let language = sanitize_metadata_value(&track.language);
+            if !language.is_empty() {
+                args.extend([
+                    format!("-metadata:s:s:{index}"),
+                    format!("language={language}"),
+                ]);
+            }
+            let name = sanitize_metadata_value(&track.name);
+            if !name.is_empty() {
+                args.extend([
+                    format!("-metadata:s:s:{index}"),
+                    format!("title={name}"),
+                ]);
+            }
+            let mut disposition: Vec<&str> = Vec::new();
+            if track.is_default {
+                disposition.push("default");
+            }
+            if track.forced {
+                disposition.push("forced");
+            }
+            let value = if disposition.is_empty() {
+                "0".to_string()
+            } else {
+                disposition.join("+")
+            };
+            args.extend([format!("-disposition:s:{index}"), value]);
+        }
+    }
+
+    if let Some(index) = chapter_metadata_input {
+        args.extend([
+            "-map_metadata".into(),
+            index.to_string(),
+            "-map_chapters".into(),
+            index.to_string(),
+        ]);
+    } else {
+        args.extend(["-map_metadata".into(), "-1".into()]);
+    }
     args.extend([
-        "-map_metadata".into(),
-        "-1".into(),
         "-color_primaries".into(),
         "bt709".into(),
         "-color_trc".into(),
@@ -2234,6 +2511,12 @@ fn clip_chroma_filters(chroma: &EditorChromaKey) -> String {
     let chroma = chroma.normalized();
     if !chroma.enabled {
         return String::new();
+    }
+    if chroma.auto {
+        return format!(
+            ",backgroundkey=threshold=0.08:similarity={:.3}:blend={:.3}",
+            chroma.similarity, chroma.blend
+        );
     }
     let hex = color_to_ffmpeg(&chroma.color, "#00ff00");
     let mut filters = format!(
@@ -3549,6 +3832,145 @@ fn format_fps(fps: f64) -> String {
     }
 }
 
+/// Carpeta temporal para capítulos/subtítulos muxeados por exportación.
+pub fn editor_mux_dir(output: &Path) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    output.hash(&mut hasher);
+    let hash = hasher.finish();
+    std::env::temp_dir().join(format!("vc-mux-{hash:016x}"))
+}
+
+/// Borra los archivos temporales de capítulos y subtítulos de una exportación.
+pub fn cleanup_editor_mux_files(output: &Path) {
+    let _ = fs::remove_dir_all(editor_mux_dir(output));
+}
+
+fn sanitize_metadata_value(value: &str) -> String {
+    value
+        .trim()
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+fn escape_ffmetadata(value: &str) -> String {
+    let mut escaped = String::new();
+    for character in value.trim().chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '=' => escaped.push_str("\\="),
+            ';' => escaped.push_str("\\;"),
+            '#' => escaped.push_str("\\#"),
+            '\r' | '\n' => escaped.push(' '),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn write_editor_chapters_file(
+    project: &EditorProject,
+    duration: f64,
+    directory: &Path,
+) -> Result<Option<PathBuf>> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return Ok(None);
+    }
+    let mut chapters: Vec<&EditorChapter> = project
+        .chapters
+        .iter()
+        .filter(|chapter| {
+            chapter.start_sec.is_finite()
+                && chapter.start_sec >= 0.0
+                && chapter.start_sec < duration
+                && !chapter.title.trim().is_empty()
+        })
+        .collect();
+    if chapters.is_empty() {
+        return Ok(None);
+    }
+    chapters.sort_by(|left, right| left.start_sec.total_cmp(&right.start_sec));
+    let mut content = String::from(";FFMETADATA1\n");
+    if !project.name.trim().is_empty() {
+        content.push_str(&format!(
+            "title={}\n",
+            escape_ffmetadata(&project.name)
+        ));
+    }
+    for (index, chapter) in chapters.iter().enumerate() {
+        let start_sec = chapter.start_sec.max(0.0);
+        let end_sec = chapters
+            .get(index + 1)
+            .map(|next| next.start_sec)
+            .unwrap_or(duration)
+            .min(duration);
+        if end_sec - start_sec < 0.05 {
+            continue;
+        }
+        content.push_str("[CHAPTER]\nTIMEBASE=1/1000\n");
+        content.push_str(&format!("START={}\n", (start_sec * 1000.0).round() as i64));
+        content.push_str(&format!("END={}\n", (end_sec * 1000.0).round() as i64));
+        content.push_str(&format!(
+            "title={}\n",
+            escape_ffmetadata(&chapter.title)
+        ));
+    }
+    if !content.contains("[CHAPTER]") {
+        return Ok(None);
+    }
+    let path = directory.join("chapters.txt");
+    fs::write(&path, content).map_err(|error| {
+        Error::Other(format!(
+            "No se pudo escribir el archivo temporal de capítulos: {error}"
+        ))
+    })?;
+    Ok(Some(path))
+}
+
+fn format_srt_time(seconds: f64) -> String {
+    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let hours = total_ms / 3_600_000;
+    let minutes = (total_ms / 60_000) % 60;
+    let secs = (total_ms / 1000) % 60;
+    let millis = total_ms % 1000;
+    format!("{hours:02}:{minutes:02}:{secs:02},{millis:03}")
+}
+
+/// Genera un SRT a partir de las entradas de una pista de subtítulos.
+pub fn build_srt_text(cues: &[EditorSubtitleCue]) -> String {
+    let mut sorted: Vec<&EditorSubtitleCue> = cues
+        .iter()
+        .filter(|cue| {
+            cue.start_sec.is_finite()
+                && cue.end_sec.is_finite()
+                && cue.start_sec >= 0.0
+                && cue.end_sec - cue.start_sec > 0.01
+                && !cue.text.trim().is_empty()
+        })
+        .collect();
+    sorted.sort_by(|left, right| left.start_sec.total_cmp(&right.start_sec));
+    let mut output = String::new();
+    for (index, cue) in sorted.iter().enumerate() {
+        let text = cue
+            .text
+            .trim()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\0', "");
+        output.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            index + 1,
+            format_srt_time(cue.start_sec),
+            format_srt_time(cue.end_sec),
+            text
+        ));
+    }
+    output
+}
+
 /// Ruta temporal del archivo ASS que se quema durante la exportación.
 pub fn editor_titles_path(output: &Path) -> PathBuf {
     use std::collections::hash_map::DefaultHasher;
@@ -4052,6 +4474,8 @@ mod tests {
             audio_clips: vec![],
             titles: vec![],
             graphics: vec![],
+            chapters: vec![],
+            subtitles: vec![],
             assets: vec![
                 EditorAsset {
                     id: "a1".into(),
@@ -4323,6 +4747,7 @@ mod tests {
         let mut project = project();
         project.audio_tracks = vec![EditorAudioTrack {
             id: "A1".into(),
+            name: "Voz".into(),
             volume: 0.8,
             muted: false,
             role: EditorAudioTrackRole::Neutral,
@@ -4636,6 +5061,7 @@ mod tests {
         project.clips[1].muted = true;
         project.audio_tracks = vec![EditorAudioTrack {
             id: "A1".into(),
+            name: "Voz".into(),
             volume: 1.0,
             muted: false,
             role: EditorAudioTrackRole::Neutral,
@@ -4687,6 +5113,7 @@ mod tests {
         project.audio_tracks = vec![
             EditorAudioTrack {
                 id: "A1".into(),
+                name: "Voz".into(),
                 volume: 1.0,
                 muted: false,
                 role: EditorAudioTrackRole::Voz,
@@ -4694,6 +5121,7 @@ mod tests {
             },
             EditorAudioTrack {
                 id: "A2".into(),
+                name: "Música".into(),
                 volume: 1.0,
                 muted: false,
                 role: EditorAudioTrackRole::Musica,
@@ -4758,6 +5186,7 @@ mod tests {
         ducking.enabled = true;
         project.audio_tracks = vec![EditorAudioTrack {
             id: "A1".into(),
+            name: "Voz".into(),
             volume: 1.0,
             muted: false,
             role: EditorAudioTrackRole::Musica,
@@ -4872,6 +5301,7 @@ mod tests {
         project.clips[1].muted = true;
         project.audio_tracks = vec![EditorAudioTrack {
             id: "A1".into(),
+            name: "Voz".into(),
             volume: 1.0,
             muted: false,
             role: EditorAudioTrackRole::Neutral,
@@ -5222,6 +5652,7 @@ mod tests {
         let mut project = project();
         project.clips[0].chroma_key = EditorChromaKey {
             enabled: true,
+            auto: false,
             color: "#00ff00".into(),
             similarity: 0.3,
             blend: 0.1,
@@ -5586,6 +6017,7 @@ mod tests {
                 bold: true,
                 fade_in_sec: 0.1,
                 fade_out_sec: 0.1,
+                animations: Vec::new(),
                 anchor_path: Vec::new(),
             },
             EditorGraphic {
@@ -5611,6 +6043,7 @@ mod tests {
                 bold: true,
                 fade_in_sec: 0.0,
                 fade_out_sec: 0.0,
+                animations: Vec::new(),
                 anchor_path: Vec::new(),
             },
         ];
@@ -5712,5 +6145,142 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-c:a", "aac"]));
         assert!(args.windows(2).any(|pair| pair == ["-r", "60"]));
         assert!(args.contains(&"/tmp/ia.mkv".to_string()));
+    }
+
+    #[test]
+    fn capitulos_y_subtitulos_generan_archivos_y_mapas() {
+        let mut p = project();
+        p.chapters = vec![
+            EditorChapter {
+                id: "ch1".into(),
+                start_sec: 0.0,
+                title: "Inicio = 1; #prueba".into(),
+            },
+            EditorChapter {
+                id: "ch2".into(),
+                start_sec: 2.0,
+                title: "Final".into(),
+            },
+        ];
+        p.subtitles = vec![EditorSubtitleTrack {
+            id: "s1".into(),
+            name: "Español".into(),
+            language: "spa".into(),
+            is_default: true,
+            forced: false,
+            cues: vec![
+                EditorSubtitleCue {
+                    start_sec: 0.5,
+                    end_sec: 1.5,
+                    text: "Hola".into(),
+                },
+                EditorSubtitleCue {
+                    start_sec: 2.0,
+                    end_sec: 3.0,
+                    text: "Mundo\nen dos líneas".into(),
+                },
+            ],
+        }];
+        let output = PathBuf::from("/tmp/vc-prueba-mux.mp4");
+        let args = build_editor_args_with_engine(
+            &p,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx264",
+            EditorOutputFormat::default(),
+            &HashMap::new(),
+            &TrackingLayers::default(),
+            &EditorEngine::default(),
+            &output,
+        )
+        .unwrap();
+        let joined = args.join(" ");
+        assert!(args.windows(2).any(|pair| pair == ["-f", "ffmetadata"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c:s", "mov_text"]));
+        assert!(joined.contains("-map_metadata"));
+        assert!(joined.contains("-map_chapters"));
+        assert!(joined.contains("language=spa"));
+        assert!(joined.contains("title=Español"));
+        assert!(joined.contains("-metadata:s:s:0"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:s:0", "default"]));
+        let mux_dir = editor_mux_dir(&output);
+        let chapters = std::fs::read_to_string(mux_dir.join("chapters.txt")).unwrap();
+        assert!(chapters.contains("title=Inicio \\= 1\\; \\#prueba"));
+        assert!(chapters.contains("END=2000"));
+        let srt = std::fs::read_to_string(mux_dir.join("sub-0.srt")).unwrap();
+        assert!(srt.contains("00:00:00,500 --> 00:00:01,500"));
+        assert!(srt.contains("Mundo\nen dos líneas"));
+        cleanup_editor_mux_files(&output);
+        assert!(!mux_dir.exists());
+        let _ = std::fs::remove_file(editor_titles_path(&output));
+    }
+
+    #[test]
+    fn audio_extra_se_mapea_con_titulo_e_idioma() {
+        let p = project();
+        let output = PathBuf::from("/tmp/vc-prueba-extra.mp4");
+        let extra = EditorAdditionalAudioTrack {
+            path: "/tmp/voz.wav".into(),
+            title: "Voz limpia".into(),
+            language: "spa".into(),
+            is_default: false,
+        };
+        let args = build_editor_args_with_engine_and_audio_tracks(
+            &p,
+            EditorExportQuality::High,
+            None,
+            EditorAudioExportOptions::default(),
+            EditorTonemap::default(),
+            None,
+            "libx264",
+            EditorOutputFormat::default(),
+            &HashMap::new(),
+            &TrackingLayers::default(),
+            &EditorEngine::default(),
+            &[extra],
+            &output,
+        )
+        .unwrap();
+        let joined = args.join(" ");
+        assert!(args.windows(2).any(|pair| pair == ["-i", "/tmp/voz.wav"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-map" && pair[1].ends_with(":a:0")),
+            "{args:?}"
+        );
+        assert!(joined.contains("title=Voz limpia"));
+        assert!(joined.contains("language=spa"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:a:0", "default"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-disposition:a:1", "0"]));
+        assert!(!args.iter().any(|arg| arg == "-an"));
+        cleanup_editor_mux_files(&output);
+        let _ = std::fs::remove_file(editor_titles_path(&output));
+    }
+
+    #[test]
+    fn valida_tiempos_de_subtitulos() {
+        let mut p = project();
+        p.subtitles = vec![EditorSubtitleTrack {
+            id: "s".into(),
+            name: "Mal".into(),
+            language: "spa".into(),
+            is_default: false,
+            forced: false,
+            cues: vec![EditorSubtitleCue {
+                start_sec: 2.0,
+                end_sec: 1.0,
+                text: "x".into(),
+            }],
+        }];
+        assert!(validate_editor_project(&p).is_err());
     }
 }

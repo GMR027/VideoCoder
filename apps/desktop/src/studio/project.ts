@@ -156,6 +156,7 @@ export function normalizeStudioFx(raw: unknown): StudioAudioFx {
   return {
     highpassHz: clampNumber(numberOr(source.highpassHz, 0), 0, 1000),
     denoiseDb: clampNumber(numberOr(source.denoiseDb, 0), 0, 40),
+    denoiseNeural: Boolean(source.denoiseNeural),
     compressor: Boolean(source.compressor),
     eqPreset,
     voiceLeveling,

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { DonePayload, EncodePlan } from "../types";
 import { fileName, formatBytes, formatDuration } from "../lib/format";
 import {
@@ -7,7 +8,9 @@ import {
   IconPlay,
   IconScissors,
   IconSpark,
+  IconUpload,
 } from "./Icons";
+import { UploadValidationDialog } from "./UploadValidationDialog";
 import { VmafPanel, type VmafRequest } from "./VmafPanel";
 
 type Props = {
@@ -31,7 +34,11 @@ export function ResultCard({
   vmafRequest = null,
   vmafDisabledReason = null,
 }: Props) {
+  const [uploadOpen, setUploadOpen] = useState(false);
   const tips = checklistFor(plan);
+  const canValidateUpload =
+    !plan.hdr &&
+    ["youtube", "instagram", "tiktok", "facebook"].includes(plan.platform);
 
   return (
     <section className="panel result-card">
@@ -92,7 +99,25 @@ export function ResultCard({
         <button type="button" className="secondary-button" onClick={onAnother}>
           <IconSpark size={15} /> Preparar otro
         </button>
+        {canValidateUpload && (
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setUploadOpen(true)}
+            title="Descargar la versión publicada y compararla con este máster"
+          >
+            <IconUpload size={15} /> Validar tras publicar
+          </button>
+        )}
       </div>
+
+      {uploadOpen && (
+        <UploadValidationDialog
+          masterPath={done.outputPath}
+          presetLabel={plan.presetLabel}
+          onClose={() => setUploadOpen(false)}
+        />
+      )}
     </section>
   );
 }

@@ -51,6 +51,7 @@ import {
   type GraphicLaneLayout,
 } from "./graphicLanes";
 import {
+  IconChevronDown,
   IconEye,
   IconEyeOff,
   IconLock,
@@ -66,6 +67,8 @@ import {
 
 type Props = {
   project: EditorProject;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
   selectedClipId: string | null;
   selectedAudioClipId: string | null;
   selectedTitleId: string | null;
@@ -205,6 +208,8 @@ const VIDEO_TRACK_HEIGHT = 62;
 
 export function EditorTimeline({
   project,
+  collapsed,
+  onToggleCollapsed,
   selectedClipId,
   selectedAudioClipId,
   selectedTitleId,
@@ -537,9 +542,11 @@ export function EditorTimeline({
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   };
 
   const beginClipDrag = (
@@ -1153,7 +1160,7 @@ export function EditorTimeline({
     <section
       className={`editor-panel editor-timeline ${
         panning ? "is-panning" : ""
-      }`}
+      } ${collapsed ? "is-collapsed" : ""}`}
       ref={sectionRef}
       style={
         mediaFilter
@@ -1265,6 +1272,23 @@ export function EditorTimeline({
               +
             </button>
           </div>
+          <button
+            type="button"
+            className={`timeline-collapse-toggle ${
+              collapsed ? "is-expanded" : ""
+            }`}
+            onClick={onToggleCollapsed}
+            title={
+              collapsed
+                ? "Mostrar la timeline"
+                : "Ocultar la timeline para ampliar la vista previa"
+            }
+            aria-label={collapsed ? "Mostrar timeline" : "Ocultar timeline"}
+            aria-expanded={!collapsed}
+          >
+            <IconChevronDown size={14} />
+            {collapsed && <span>Mostrar timeline</span>}
+          </button>
         </div>
       </div>
 
@@ -2094,6 +2118,8 @@ export function EditorTimeline({
                 ref={playheadRef}
                 className="timeline-playhead"
                 style={{ left: playheadLeft }}
+                onPointerDown={beginSeek}
+                title="Arrastra para mover el cursor de tiempo"
               >
                 <span className="timeline-playhead-handle" />
               </div>

@@ -36,6 +36,7 @@ export interface EditorExportQueueItem {
   audioBitrateKbps: number | null;
   tenBit: boolean;
   normalizeAudio: boolean;
+  extraAudioTrackIds: string[];
   targetLufs: number;
   truePeakDbtp: number;
   tonemap: EditorTonemap;
@@ -185,6 +186,7 @@ export function useEditorExportQueue({
             normalizeLoudness: item.normalizeAudio,
             targetLufs: item.targetLufs,
             truePeakDbtp: item.truePeakDbtp,
+            extraTrackIds: item.extraAudioTrackIds ?? [],
           },
           tonemap: item.tonemap,
           container: item.container,
@@ -240,6 +242,18 @@ export function useEditorExportQueue({
               return {
                 ...item,
                 ...format,
+                project: {
+                  ...item.project,
+                  chapters: Array.isArray(item.project.chapters)
+                    ? item.project.chapters
+                    : [],
+                  subtitles: Array.isArray(item.project.subtitles)
+                    ? item.project.subtitles
+                    : [],
+                },
+                extraAudioTrackIds: Array.isArray(item.extraAudioTrackIds)
+                  ? item.extraAudioTrackIds
+                  : [],
                 progress: null,
                 status:
                   item.status === "rendering"

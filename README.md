@@ -43,6 +43,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Editor: auto-reframe con seguimiento local del sujeto, guías y corrección manual
 - [x] Editor: color y acabado (ajustes por clip, looks, LUT .cube, auto color y tonemapping HDR→SDR configurable)
 - [x] Editor: recursos gráficos (stickers, formas, lower thirds, barra de progreso, GIF/APNG/WebP animado y chroma key)
+- [x] Editor: animación de stickers y gráficos con presets y keyframes (rebotes, latidos, giros, deslizamientos, curvas)
 - [x] Biblioteca permanente de recursos (video, imagen, audio, LUT y fuentes) reutilizable entre proyectos
 - [x] Marca de agua / logo global en el preparador y en el Editor
 - [x] Editor: dividir clips, navegación por frames, marcas I/O y ripple delete
@@ -63,6 +64,17 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Lote: dos trabajos a la vez con reparto GPU/CPU; en modo Rápido, si la GPU está ocupada el siguiente video va por CPU
 - [x] Codificación por software con el FFmpeg más nuevo disponible (SVT-AV1 4.x en `~/.local/bin`: 2.2× más rápido que el del sistema)
 - [x] IA en NVIDIA con TensorRT/CUDA (ONNX Runtime en un entorno Python aislado, sin pasar fotogramas por disco)
+- [x] Ajustes → Herramientas: RNNoise, yt-dlp, Visión local (OpenCV) y detector de matrículas descargables bajo demanda
+- [x] Limpieza de ruido de voz con RNNoise en Preparador, Editor y Estudio
+- [x] Editor: detectar escenas y dividir el clip seleccionado
+- [x] Editor: capítulos, subtítulos suaves SRT/VTT y pistas de audio adicionales incrustadas
+- [x] Validación tras publicar: descarga la versión servida y la compara con VMAF frente al máster
+- [x] Auto-reframe con detección local de rostros (OpenCV) y respaldo heurístico
+- [x] Privacidad: detectar caras y matrículas y crear zonas de desenfoque editables
+- [x] Fondo automático sin croma para fondos estáticos (backgroundkey) y modo chroma clásico
+- [x] Separar voz e instrumental por matriz estéreo (mid/side) en pistas nuevas del Editor
+- [x] Restaurar caras (experimental): detección y mejora local de detalle con OpenCV
+- [x] HDR: tonemapping con libplacebo y detección de metadata HDR10+
 - [ ] Presets remotos firmados
 - [ ] App móvil nativa
 
@@ -165,6 +177,40 @@ no el audio. En las filas del lote y de la cola aparece un botón compacto
 exportaciones HDR en esta fase. Requiere un FFmpeg compilado con `libvmaf`; la
 app busca uno en el sistema y muestra un error claro si no lo encuentra.
 
+### Validar tras publicar
+
+Después de subir un video a YouTube, Instagram, TikTok o Facebook, los botones
+**Validar tras publicar** (tarjeta de resultado, cola y lote) piden la URL del
+video publicado. La app usa **yt-dlp** para consultar la plataforma, descarga
+solo el video servido en la resolución más cercana a tu máster y lo compara con
+**VMAF** (por muestreo de fotogramas) contra el máster exportado, no contra el
+original.
+
+El informe muestra la nota VMAF, el códec, la resolución, los fps y el bitrate
+que sirve la plataforma, el tamaño descargado y avisos si la duración difiere.
+Se analiza el video, no el audio. La descarga se borra al terminar y la app no
+guarda la URL ni sube nada a ningún servidor. Usa solo videos propios y respeta
+las condiciones de cada plataforma; los videos privados o que pidan inicio de
+sesión pueden no estar disponibles. No está disponible para másters HDR en esta
+fase. Requiere `libvmaf` en FFmpeg y yt-dlp instalado.
+
+### Herramientas descargables
+
+En **Ajustes → Avanzado → Herramientas** se descargan bajo demanda:
+
+- **Modelo de voz RNNoise** (~0,3 MB): necesario para la limpieza de ruido con
+  IA del Preparador, Editor y Estudio. Usa el filtro `arnndn` de FFmpeg.
+- **yt-dlp** (~40 MB): necesario para Validar tras publicar.
+- **Visión local (OpenCV)** (~55 MB, requiere `python3-pip`): detecta caras para
+  auto-reframe, privacidad y mejora experimental de rostros.
+- **Detector de matrículas OpenCV** (~75 KB): clasificador Haar para privacidad.
+
+Los archivos se guardan en `~/.local/share/vc/tools/` (o `$VC_TOOLS_DIR`), se
+verifican con SHA-256 antes de instalarse (el runtime de OpenCV se instala con
+pip fijado a la versión 4.11.0.86) y la app muestra su licencia y tamaño. Si
+faltan, las opciones relacionadas aparecen deshabilitadas o usan el respaldo
+heurístico.
+
 ### Orientación y encuadre
 
 Cada destino social permite **Horizontal 16:9** o **Vertical 9:16**. Por defecto
@@ -184,9 +230,12 @@ todo el encuadre con bordes negros).
 El botón **Ajustar** de la fila Recorte, o la leyenda “Se recortará…”, abre un
 modal con reproductor, filmstrip, línea de tiempo y campos de inicio/fin. Para
 WhatsApp el rango se limita a 90 segundos. En el lote, cada video tiene su
-propio botón de recorte. Si WebKit no puede reproducir HEVC/HDR, el modal sigue
-mostrando el filmstrip y permite generar un proxy H.264 720p o abrir el video
-en el reproductor del sistema.
+propio botón de recorte temporal; además, el botón de editar de la fila abre
+**Ajustar trabajo** para cambiar destino, calidad, formato y encuadre
+(Difuminar, Recortar o Barras, con la sección del recorte) de los trabajos
+pendientes. Si WebKit no puede reproducir HEVC/HDR, el modal sigue mostrando el
+filmstrip y permite generar un proxy H.264 720p o abrir el video en el
+reproductor del sistema.
 
 Para preparar el mismo video para todas las redes de una vez, pulsa
 **Preparar para todas las redes**. La app encola YouTube (1080p o 4K según la
@@ -207,18 +256,31 @@ La calidad **Archivo** crea AV1 o HEVC de 10 bits en lugar de un máster para
 redes; el códec se guarda con cada video al añadirlo.
 
 La pestaña **Lote** permite añadir varios videos con un solo destino y
-procesarlos uno a uno. El lote se guarda en
+procesarlos uno a uno. La columna izquierda define destino, formato, encuadre,
+calidad, nivelación de voz y estabilización para los videos que añadas; cada
+fila muestra la calidad y el encuadre del trabajo, permite editarlo mientras
+esté pendiente, ajustar su recorte temporal y, al terminar, reproducirlo o
+abrirlo. El botón de editar (lápiz) de cada fila pendiente abre **Ajustar
+trabajo** con destino, calidad, formato y encuadre. El lote se guarda en
 `~/.config/com.vc.desktop/queue.json`; al cerrar la app los trabajos pendientes
 se conservan y se pueden reanudar. Los trabajos que quedaron a medias se marcan
 como interrumpidos. También puedes pausar, cancelar el actual, cancelar todo,
-reintentar fallidos y limpiar completados.
+reintentar fallidos y limpiar completados. Los ajustes de los controles de la
+columna izquierda se aplican a los videos nuevos; para un trabajo ya añadido usa
+su botón de editar o las tijeras.
+
+**Preparar para todas las redes** respeta el formato, el encuadre y la sección
+de recorte elegidos en el Individual, y guarda esos valores en cada trabajo del
+lote.
 
 ### Nivelación de voz
 
 La nivelación de voz reduce las diferencias de volumen entre frases y entre
 videos: las partes bajas suben y las altas bajan antes de la normalización
 final. Está **desactivada por defecto** y se elige por lote en la pestaña
-**Lote**. El Individual usa el preset de **Ajustes**.
+**Lote** o para el video actual en la sección **Audio** del Individual.
+**Ajustes** guarda el valor por defecto para ambos. El botón **Analizar voz**
+está disponible en Individual, Lote y Editor y sugiere un preset por video.
 
 | Preset | Uso | Ventana | Ganancia máx. | Dispersión objetivo |
 | --- | --- | ---: | ---: | ---: |
@@ -245,6 +307,14 @@ voz** en la pestaña **Audio** del Inspector, con los presets Suave,
 Equilibrado, Fuerte y Música/ambiente, además de **Analizar voz**. En los clips
 de audio externos la sección está en la pestaña **Mezcla**. El A/B **Con
 efectos** de la pestaña Efectos incluye la nivelación.
+
+La casilla **Reducción de ruido con IA (RNNoise)** está disponible en los
+efectos de audio del Editor y Estudio cuando el modelo está instalado, en la
+sección **Audio** del Individual, en **Ajustes → Audio** y en la columna
+izquierda del Lote como opción global del lote. Quita ruido constante de fondo
+(ventilador, zumbido, aire) antes de nivelar; si el modelo no está instalado la
+casilla aparece deshabilitada. Está pensada para voz: conviene no aplicarla a
+música sola.
 
 La validación inicial está en [`lab/audio/README.md`](lab/audio/README.md) e
 incluye fragmentos de Blender Open Movies y una voz sintética con 28,8 LU de
@@ -407,7 +477,10 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   **Recortar clip** en el inspector para ajustar el inicio y el fin con el
   modal de recorte, el filmstrip y la vista previa.
 - **Dividir y marcas**: pulsa `S` o el botón **Dividir** para partir el clip
-  bajo el cursor. Las flechas mueven un fotograma (`Mayús` mueve 1 segundo) y
+  bajo el cursor. El botón **Escenas** de la barra superior analiza el clip de
+  video seleccionado con `scdet` y permite dividirlo en las escenas detectadas
+  con sensibilidad y duración mínima ajustables; todo se aplica como una sola
+  acción deshacible. Las flechas mueven un fotograma (`Mayús` mueve 1 segundo) y
   `Inicio`/`Fin` saltan al principio o al final. `Ctrl + rueda del ratón`
   amplía o reduce el zoom de la timeline manteniendo el punto bajo el cursor.
   Pulsar y arrastrar con la rueda central del ratón desplaza horizontalmente
@@ -523,6 +596,27 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   (contenido/estilo, colores, fades, opacidad y tiempos). Al exportar se
   rasterizan como SVG/PNG superpuestos con transparencia; la barra de progreso
   se anima con una capa de recorte temporal.
+- **Animación de stickers y gráficos**: pestaña **Animación** en el Inspector
+  del gráfico, con presets (**Pop**, **Rebote**, **Latido**, **Vibrar**,
+  **Flotar**, **Girar**, **Balanceo**, **Deslizar entrada**, **Deslizar salida**
+  y **Zoom lento**), fuerza, duración, retardo y bucle. Se pueden combinar
+  varias animaciones y crear una personalizada con **keyframes** (tiempo local,
+  desplazamiento X/Y, escala, giro, opacidad y suavizado lineal, acelerar,
+  desacelerar, suave, rebote suave o rebote). Con una animación de keyframes
+  activa, mover, escalar o rotar el elemento con los controles de la vista
+  previa graba o actualiza automáticamente el keyframe en la posición del
+  cursor; también se pueden editar los valores en la lista. La rotación base
+  del gráfico se edita en esta misma pestaña. Todo es relativo a la posición base y se suma al
+  seguimiento anclado. La vista previa y la exportación usan las mismas curvas:
+  al exportar, los gráficos animados se pre-renderizan como capas RGBA por
+  fotograma y se superponen con FFmpeg, también con GIF/APNG/WebP animados. La
+  barra de progreso mantiene su llenado propio y no usa estas animaciones. Al
+  añadir un preset se reproduce solo para comprobarlo, y el botón **Probar**
+  vuelve a reproducir el gráfico desde el inicio. Al seleccionar un sticker o
+  gráfico aparecen controladores sobre la vista previa: cuatro esquinas para
+  **escalar** (Mayús mantiene la proporción), un tirador superior para
+  **rotar** (Mayús ajusta de 15° en 15°) y un tirador central para **mover**;
+  arrastrar cualquier otra parte del elemento también lo mueve.
 - **Imágenes animadas**: se admiten **GIF, APNG y WebP animado** en la
   biblioteca. Se tratan como clips de imagen con su duración real y se repiten
   en bucle si se extienden; el MP4 exportado conserva la animación. En la
@@ -553,11 +647,25 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   comprimido con gzip) se rasterizan con rlottie y los `.webm` VP9 con alfa se
   decodifican con `libvpx-vp9` antes de pasar por FFmpeg. **Sticker propio…**
   también acepta `.tgs` y `.webm` sueltos y hace la misma conversión.
-- **Chroma key**: por clip se puede activar **Quitar fondo por color** con
-  color clave (verde, azul o personalizado), similitud, suavizado y despill.
-  La vista previa procesa el canal alfa por píxel y la exportación usa
-  `chromakey` + `despill`. La eliminación de fondo sin croma (segmentación)
-  queda pendiente como fase con modelo local.
+- **Quitar fondo**: por clip se activa en **Chroma key**. El modo clásico usa
+  color clave (verde, azul o personalizado), similitud, suavizado y despill; la
+  vista previa procesa el canal alfa por píxel y la exportación usa `chromakey`
+  + `despill`. El modo **Automático sin croma (fondo estático)** usa
+  `backgroundkey` de FFmpeg para fondos fijos; la vista previa no lo aplica y
+  conviene revisar el resultado exportado.
+- **Separar voz y música**: en un clip de audio externo del Editor, el botón
+  **Separar en pistas de voz e instrumental** crea dos pistas nuevas a partir
+  del archivo original (mid/side estéreo) y silencia el clip origen. Funciona
+  mejor con voz centrada y audio estéreo; no es separación con modelos
+  neuronales pesados.
+- **Privacidad automática**: en **Seguimiento → Detectar caras y matrículas** se
+  analiza el clip con Visión local y se añaden zonas de seguimiento con
+  desenfoque editable. Requiere los datos de OpenCV; revisa siempre la vista
+  previa antes de exportar. La detección Haar puede fallar en perfiles, mala luz
+  o movimiento rápido.
+- **Restaurar caras (experimental)**: en el Inspector del clip de video,
+  **Mejorar caras** procesa el archivo completo con detección facial y mejora
+  local de detalle; puede tardar y no reconstruye identidad perdida.
 - **Marca de agua / logo global**: en **Ajustes** se elige un logo PNG/SVG/JPG/
   WebP, posición (4 esquinas o centro), tamaño, margen y opacidad. Se aplica
   automáticamente a todas las exportaciones del preparador (Individual y Lote)
@@ -566,6 +674,21 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
 - **Proyectos versionados**: el proyecto del editor usa el esquema v2; los
   proyectos anteriores se migran al abrirlos con valores por defecto para los
   campos nuevos.
+- **Capítulos y subtítulos**: el botón **Capítulos** de la barra superior (o
+  hacer clic en una zona vacía de la timeline para deseleccionar) muestra en el
+  Inspector las secciones **Capítulos** y **Subtítulos suaves**. Los capítulos
+  son marcadores con nombre y tiempo editable que se exportan como capítulos en
+  MP4, MKV y WebM. Los subtítulos se importan desde archivos **SRT o VTT**, con
+  nombre, idioma, pista predeterminada y forzada; se incrustan como pista suave
+  (MP4 `mov_text`, MKV SRT, WebM WebVTT) y se previsualizan en la vista previa.
+  Los títulos de la pista T1 se siguen quemando con libass; no se convierten en
+  subtítulos suaves.
+- **Pistas de audio adicionales**: en el diálogo de exportación, dentro de
+  **Audio**, se pueden marcar pistas del proyecto para incrustarlas como
+  streams de audio separados además de la mezcla principal. Cada pista se
+  renderiza con su volumen, efectos y clips propios, se codifica con el códec y
+  bitrate elegidos y lleva el nombre de la pista como título. En el archivo
+  final la mezcla principal queda como pista predeterminada.
 - **Títulos**: pulsa el botón **+** de la pista T1 o **Título** en la barra de
   herramientas para añadir un texto sobre el video. Puedes editar el contenido,
   la posición (también arrastrándolo en la vista previa), el tamaño, la fuente,
@@ -777,8 +900,14 @@ sirve para validar HDR.
   la metadata dinámica de Dolby Vision/HDR10+ ni el perfil 5 (se convierte a SDR).
 - **Móvil**: la app es de escritorio; iOS/Android quedan para la siguiente fase.
 - **Lote**: no se reanuda automáticamente al abrir la app; hay que pulsar
-  Reanudar. No hay prioridad ni reordenación manual. El lote usa un solo
-  destino para todos los archivos.
+  Reanudar. No hay prioridad ni reordenación manual. El lote añade los videos
+  con un solo destino a la vez, aunque cada trabajo pendiente puede cambiarse de
+  destino desde su fila; destino, formato, calidad y encuadre se fijan al añadir
+  cada video y solo se editan desde el botón de editar de la fila. Esos cuatro
+  controles de la columna izquierda afectan a los videos nuevos; la nivelación
+  de voz, RNNoise y la estabilización actualizan los trabajos pendientes. El
+  lote añade como máximo 2 trabajos en paralelo y guarda el estado tras cada
+  cambio.
 - **Editor**: incluye biblioteca de video y audio, timeline multipista, PiP
   arrastrable, recorte, audio multipista con fades y puntos de volumen,
   transiciones de video con crossfade de audio, fundidos de imagen y audio,
@@ -812,7 +941,11 @@ sirve para validar HDR.
   siguen funcionando.
 - **Gráficos y chroma**: los stickers personalizados y las LUTs se guardan como
   rutas del proyecto; los stickers integrados se escriben en la caché de la
-  app. La rotación de gráficos no se expone en la interfaz (se mantiene en 0).
+  app. Las animaciones de gráficos se pre-renderizan por exportación a los fps
+  del lienzo: un proyecto con muchos stickers animados largos puede tardar más.
+  La barra de progreso no admite animaciones de movimiento propias. Los
+  keyframes mantienen el último valor después del último keyframe y no aplican
+  nada antes del primero. La rotación de gráficos no se expone en la interfaz (se mantiene en 0).
   El chroma key en la vista previa procesa el fotograma a resolución reducida;
   la exportación es la referencia exacta. La eliminación de fondo sin croma no
   está incluida todavía. Las imágenes animadas se muestran en la vista previa
@@ -859,7 +992,33 @@ sirve para validar HDR.
   no conocen la corrección de la estabilización: el inspector lo avisa y no
   permite elegir zonas de clips estabilizados. El video insertado comparte la
   velocidad del clip y no tiene sonido.
-- **Subida**: la app no publica en las redes; exporta el archivo.
+- **IA local de visión y separación**: la visión usa clasificadores Haar de
+  OpenCV (detección de caras/matrículas, no segmentación profunda); la mejora de
+  caras es un realce local experimental, no un modelo generativo GFPGAN. La
+  separación de voz/instrumental es mid/side estéreo (la voz debe estar
+  centrada). El auto-reframe usa detección de caras cuando Visión local está
+  instalada y el heurístico local como respaldo.
+- **HDR**: se detecta HDR10+ y se añade tonemapping con `libplacebo` cuando el
+  FFmpeg instalado incluye el filtro; la inyección de metadata dinámica
+  Dolby Vision/HDR10+ en el bitstream sigue pendiente de las herramientas
+  `dovi_tool`/`hdr10plus_tool` (no se empaquetan todavía).
+- **Capítulos, subtítulos y audios extra**: los subtítulos suaves admiten SRT y
+  VTT en UTF-8 (máx. 10 MB); MP4 incrusta texto plano (`mov_text`) y pierde
+  estilos complejos, MKV usa SRT y WebM usa WebVTT. Las pistas de audio extra se
+  limitan a pistas propias del Editor (no pistas de video ni mezclas de varias)
+  y comparten el códec/bitrate de la pista principal. Los capítulos en WebM
+  pueden no mostrarse en todos los reproductores. La exportación con pistas
+  extra o subtítulos no usa la búsqueda de calidad sobre las muestras para esos
+  streams, pero sí codifica el video igual.
+- **Subida**: la app no publica en las redes; exporta el archivo. **Validar tras
+  publicar** descarga la versión servida para comprobarla, pero no automatiza
+  subidas ni guarda enlaces.
+- **Limpieza de ruido y escenas**: RNNoise requiere el modelo en Ajustes →
+  Herramientas y el filtro `arnndn` de FFmpeg; está pensado para voz. La
+  detección de escenas usa `scdet` de FFmpeg (sin modelos), no está disponible
+  con rampas de velocidad y puede fallar en fundidos suaves; se aplica al clip
+  seleccionado, no a toda la timeline. Validar tras publicar no admite HDR
+  ni videos privados con inicio de sesión.
 - **Licencias**: durante el MVP se usa el FFmpeg del sistema. Antes de distribuir
   la app cerrada hay que decidir entre FFmpeg LGPL + solo hardware, una licencia
   comercial de x264/x265, o abrir el código.

@@ -17,6 +17,8 @@ import {
 } from "../lib/stabilization";
 import { StabilizationControls } from "./StabilizationControls";
 import { AiToolsPanel } from "./AiToolsPanel";
+import { ToolsPanel } from "./ToolsPanel";
+import { useToolsStatus } from "../lib/tools";
 import {
   IconFolder,
   IconImage,
@@ -121,6 +123,7 @@ export function SettingsPanel({
   onOpenFolder,
 }: Props) {
   const [draft, setDraft] = useState<Settings>(settings);
+  const { rnnoiseInstalled } = useToolsStatus();
   const [tab, setTab] = useState<SettingsTab>("basic");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -482,7 +485,7 @@ export function SettingsPanel({
 
               <SettingsSection
                 title="Audio"
-                description="Nivelación de voz para el Preparador individual y el Lote."
+                description="Valor por defecto de nivelación de voz para el Preparador individual y el Lote."
               >
                 <div className="field">
                   <label className="field-row">
@@ -508,8 +511,33 @@ export function SettingsPanel({
                   </label>
                   <div className="field-note">
                     Reduce las diferencias de volumen entre voces y también
-                    nivela la música. En el Lote se elige un preset por lote.
+                    nivela la música. En el Individual se elige en la sección
+                    Audio del video; en el Lote, por lote. Aquí se guarda el
+                    valor inicial de ambos.
                   </div>
+                </div>
+                <div className="field">
+                  <label className="settings-check">
+                    <input
+                      type="checkbox"
+                      checked={draft.voiceDenoise ?? false}
+                      disabled={
+                        !rnnoiseInstalled && !(draft.voiceDenoise ?? false)
+                      }
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          voiceDenoise: event.target.checked,
+                        })
+                      }
+                    />
+                    <span>
+                      Limpiar ruido del micrófono con IA (RNNoise). Quita
+                      zumbidos y ruido de fondo constante antes de nivelar.
+                      {!rnnoiseInstalled &&
+                        " Instala el modelo en la pestaña Avanzado → Herramientas."}
+                    </span>
+                  </label>
                 </div>
               </SettingsSection>
             </>
@@ -605,6 +633,13 @@ export function SettingsPanel({
                   <div>H.264 por hardware: {hardwareLabel}</div>
                   <div>{ffmpegLabel}</div>
                 </div>
+              </SettingsSection>
+
+              <SettingsSection
+                title="Herramientas"
+                description="Modelos y utilidades que se descargan bajo demanda y se verifican con SHA-256."
+              >
+                <ToolsPanel />
               </SettingsSection>
 
               <SettingsSection

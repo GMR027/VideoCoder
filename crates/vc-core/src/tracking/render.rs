@@ -6,6 +6,7 @@ use super::geometry::{Homography, Point, Quad, UNIT_QUAD, quad_from_points, quad
 use super::layers::{ContentEnd, ContentFit, ContentKind, EditorTracker, anchor_at, upright_quad};
 use crate::editor::{EditorAsset, EditorAssetKind, EditorCanvas, EditorClip};
 use crate::error::{Error, Result};
+use crate::graphic_animation::{evaluate_graphic_animations, max_animation_scale};
 use crate::graphics::{EditorGraphic, color_to_ffmpeg, graphic_pixel_box};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -283,6 +284,7 @@ pub fn render_anchored_graphic(
         .iter()
         .map(|frame| frame[3])
         .fold(0.05, f64::max)
+        .max(max_animation_scale(graphic))
         .min(4.0)
         .min(4096.0 / box_w.max(box_h) as f64);
     let size = [box_w, box_h].map(|side| ((side as f64 * largest).ceil() as usize).max(2));
@@ -342,34 +344,60 @@ pub fn render_anchored_graphic(
     let mut frame = vec![0u8; width * height * 4];
     let mut mask = MaskPainter::new(width, height);
     let mut next = vec![0u8; if animated { pixels.len() } else { 0 }];
+    let has_anchor = !graphic.anchor_path.is_empty();
+    let (base_x, base_y, base_w, base_h) = graphic.safe_box();
     for n in 0..frames {
         if cancelled() {
             return Err(Error::Other("Exportación cancelada.".to_string()));
         }
         frame.fill(0);
         let time = (first + n as f64) / fps;
-        if let Some([_, x, y, scale, angle]) = anchor_at(&graphic.anchor_path, time) {
-            let (sin, cos) = angle.to_radians().sin_cos();
-            let (half_w, half_h) = (box_w as f64 * scale / 2.0, box_h as f64 * scale / 2.0);
-            let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(u, v)| {
-                let (dx, dy) = (u * half_w, v * half_h);
-                [
-                    x * width as f64 + dx * cos - dy * sin,
-                    y * height as f64 + dx * sin + dy * cos,
-                ]
-            });
-            mask.fill(&corners, 0.0);
-            warp_into(
-                &mut frame,
-                width,
-                height,
-                &pixels,
-                (size[0], size[1]),
-                &quad_from_points(corners),
-                (1.0, 1.0),
-                &mask,
-                1.0,
-            );
+        let animation = evaluate_graphic_animations(graphic, time);
+        let state = if has_anchor {
+            anchor_at(&graphic.anchor_path, time).map(|[_, x, y, scale, angle]| {
+                (
+                    x + animation.dx,
+                    y + animation.dy,
+                    scale * animation.scale,
+                    angle + graphic.rotation + animation.rotation,
+                )
+            })
+        } else {
+            Some((
+                base_x + base_w / 2.0 + animation.dx,
+                base_y + base_h / 2.0 + animation.dy,
+                animation.scale,
+                graphic.rotation + animation.rotation,
+            ))
+        };
+        if let Some((x, y, scale, angle)) = state {
+            let opacity = animation.opacity.clamp(0.0, 1.0);
+            if opacity > 0.001 {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let (half_w, half_h) =
+                    (box_w as f64 * scale / 2.0, box_h as f64 * scale / 2.0);
+                let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(
+                    |(u, v)| {
+                        let (dx, dy) = (u * half_w, v * half_h);
+                        [
+                            x * width as f64 + dx * cos - dy * sin,
+                            y * height as f64 + dx * sin + dy * cos,
+                        ]
+                    },
+                );
+                mask.fill(&corners, 0.0);
+                warp_into(
+                    &mut frame,
+                    width,
+                    height,
+                    &pixels,
+                    (size[0], size[1]),
+                    &quad_from_points(corners),
+                    (1.0, 1.0),
+                    &mask,
+                    opacity,
+                );
+            }
         }
         sink.write(&frame)?;
         if animated && source.read(&mut next) {

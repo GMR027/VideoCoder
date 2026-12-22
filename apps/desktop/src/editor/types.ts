@@ -70,6 +70,8 @@ export type EditorAudioEqPreset = "flat" | "voice" | "warm" | "bright";
 export interface EditorAudioFx {
   highpassHz: number;
   denoiseDb: number;
+  /** Reducción de ruido con RNNoise (requiere modelo y filtro arnndn). */
+  denoiseNeural?: boolean;
   compressor: boolean;
   eqPreset: EditorAudioEqPreset;
   voiceLeveling: VoiceLevelPreset;
@@ -148,6 +150,8 @@ export interface EditorColor {
 
 export interface EditorChromaKey {
   enabled: boolean;
+  /** Quita un fondo estático sin croma (backgroundkey). */
+  auto?: boolean;
   color: string;
   similarity: number;
   blend: number;
@@ -157,6 +161,58 @@ export interface EditorChromaKey {
 export type EditorGraphicKind = "sticker" | "shape" | "lowerThird" | "progress";
 
 export type EditorGraphicShape = "rect" | "circle" | "line";
+
+export type EditorGraphicAnimationPreset =
+  | "pop"
+  | "bounce"
+  | "pulse"
+  | "wiggle"
+  | "float"
+  | "spin"
+  | "swing"
+  | "slideIn"
+  | "slideOut"
+  | "zoom";
+
+export type EditorGraphicEasing =
+  | "linear"
+  | "easeIn"
+  | "easeOut"
+  | "easeInOut"
+  | "backOut"
+  | "bounceOut";
+
+export interface EditorGraphicTransform {
+  /** Desplazamiento horizontal en fracción del ancho del lienzo. */
+  dx: number;
+  /** Desplazamiento vertical en fracción del alto del lienzo. */
+  dy: number;
+  scale: number;
+  rotation: number;
+  opacity: number;
+}
+
+export interface EditorGraphicKeyframe extends EditorGraphicTransform {
+  /** Segundos relativos al inicio del gráfico. */
+  timeSec: number;
+  easing: EditorGraphicEasing;
+}
+
+export interface EditorGraphicAnimation {
+  id: string;
+  name?: string;
+  kind: "preset" | "keyframes";
+  enabled: boolean;
+  preset?: EditorGraphicAnimationPreset;
+  /** Retardo relativo al inicio del gráfico (solo presets). */
+  startSec: number;
+  /** Duración total o de un ciclo (solo presets). */
+  durationSec: number;
+  loop: boolean;
+  strength: number;
+  /** Tiempos relativos al inicio del gráfico (solo keyframes). */
+  keyframes: EditorGraphicKeyframe[];
+}
 
 export interface EditorGraphic {
   id: string;
@@ -182,6 +238,7 @@ export interface EditorGraphic {
   fadeInSec: number;
   fadeOutSec: number;
   anchor?: EditorAnchor | null;
+  animations?: EditorGraphicAnimation[];
   /** Solo en la copia que se exporta. */
   anchorPath?: number[][];
 }
@@ -216,7 +273,12 @@ export interface EditorColorLook {
   lutIntensity: number;
 }
 
-export type EditorTonemapAlgorithm = "hable" | "mobius" | "reinhard" | "clip";
+export type EditorTonemapAlgorithm =
+  | "hable"
+  | "mobius"
+  | "reinhard"
+  | "clip"
+  | "placebo";
 
 export interface EditorTonemap {
   algorithm: EditorTonemapAlgorithm;
@@ -418,6 +480,48 @@ export interface EditorTitleClip {
   anchorPath?: number[][];
 }
 
+export interface VisionBox {
+  kind: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface VisionFrame {
+  timeSec: number;
+  boxes: VisionBox[];
+}
+
+export interface VisionAnalysis {
+  fps: number;
+  frames: VisionFrame[];
+}
+
+export interface EditorChapter {
+  id: string;
+  startSec: number;
+  title: string;
+}
+
+export interface EditorSubtitleCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface EditorSubtitleTrack {
+  id: string;
+  name: string;
+  /** Código de idioma para la pista (spa, eng, und…). */
+  language: string;
+  /** Pista predeterminada del reproductor. */
+  default: boolean;
+  /** Pista forzada (solo diálogos puntuales). */
+  forced: boolean;
+  cues: EditorSubtitleCue[];
+}
+
 export interface EditorProject {
   version: 2;
   name: string;
@@ -430,6 +534,8 @@ export interface EditorProject {
   titles: EditorTitleClip[];
   graphics: EditorGraphic[];
   colorLooks: EditorColorLook[];
+  chapters: EditorChapter[];
+  subtitles: EditorSubtitleTrack[];
   updatedAt: number;
 }
 

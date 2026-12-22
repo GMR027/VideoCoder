@@ -68,6 +68,12 @@ import {
   type TrackerScratch,
 } from "./trackingPreview";
 import { graphicPose, titlePose, unanchorDelta } from "./anchor";
+import {
+  activeKeyframesAnimation,
+  evaluateGraphicAnimation,
+  evaluateGraphicAnimations,
+  upsertGraphicKeyframe,
+} from "./graphicAnimation";
 import { isTrackerActive } from "./tracking";
 import { playheadClock } from "./playheadClock";
 import { TrackingOverlay } from "./TrackingOverlay";
@@ -134,7 +140,7 @@ type Props = {
   onGraphicSnapshot: () => void;
   onGraphicChange: (
     graphicId: string,
-    patch: { x?: number; y?: number },
+    patch: Partial<EditorGraphic>,
   ) => void;
   tracking: TrackingStage;
   trackingAvailable: boolean;
@@ -334,6 +340,15 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     const enginePlayingRef = useRef(false);
     const currentTime =
       playing && enginePlayingRef.current ? liveTime : propTime;
+    const previewSubtitleTrack =
+      (project.subtitles ?? []).find((track) => track.default) ??
+      (project.subtitles ?? [])[0];
+    const previewSubtitleText = (previewSubtitleTrack?.cues ?? [])
+      .filter(
+        (cue) => currentTime >= cue.startSec && currentTime <= cue.endSec,
+      )
+      .map((cue) => cue.text)
+      .join("\n");
     const [guidesVisible, setGuidesVisible] = useState(false);
 
     const projectRef = useRef(project);
@@ -360,6 +375,85 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     const [proxyReadyName, setProxyReadyName] = useState<string | null>(null);
     const [resolutionMenuOpen, setResolutionMenuOpen] = useState(false);
     const resolutionMenuRef = useRef<HTMLDivElement | null>(null);
+    const [controlsVisible, setControlsVisible] = useState(true);
+    const controlsVisibleRef = useRef(true);
+    controlsVisibleRef.current = controlsVisible;
+    const controlsTimerRef = useRef<number | null>(null);
+    const controlsHoverRef = useRef(false);
+    const playingRef = useRef(playing);
+    playingRef.current = playing;
+    const resolutionMenuOpenRef = useRef(resolutionMenuOpen);
+    resolutionMenuOpenRef.current = resolutionMenuOpen;
+    const lastRevealRef = useRef(0);
+
+    const clearControlsTimer = useCallback(() => {
+      if (controlsTimerRef.current != null) {
+        window.clearTimeout(controlsTimerRef.current);
+        controlsTimerRef.current = null;
+      }
+    }, []);
+
+    const scheduleControlsHide = useCallback(
+      (delay = 2200) => {
+        clearControlsTimer();
+        if (
+          !playingRef.current ||
+          controlsHoverRef.current ||
+          resolutionMenuOpenRef.current
+        ) {
+          return;
+        }
+        controlsTimerRef.current = window.setTimeout(() => {
+          controlsTimerRef.current = null;
+          if (
+            playingRef.current &&
+            !controlsHoverRef.current &&
+            !resolutionMenuOpenRef.current
+          ) {
+            setControlsVisible(false);
+          }
+        }, delay);
+      },
+      [clearControlsTimer],
+    );
+
+    useEffect(() => {
+      if (playing) {
+        scheduleControlsHide(2200);
+      } else {
+        clearControlsTimer();
+        setControlsVisible(true);
+      }
+      return clearControlsTimer;
+    }, [playing, scheduleControlsHide, clearControlsTimer]);
+
+    useEffect(() => {
+      if (resolutionMenuOpen) {
+        clearControlsTimer();
+        setControlsVisible(true);
+      } else if (playingRef.current) {
+        scheduleControlsHide(2200);
+      }
+    }, [resolutionMenuOpen, scheduleControlsHide, clearControlsTimer]);
+
+    const handleStagePointerMove = useCallback(() => {
+      if (!controlsVisibleRef.current) {
+        setControlsVisible(true);
+      }
+      const now = performance.now();
+      if (playingRef.current && now - lastRevealRef.current > 400) {
+        lastRevealRef.current = now;
+        scheduleControlsHide(2200);
+      }
+    }, [scheduleControlsHide]);
+
+    const handleStagePointerLeave = useCallback(() => {
+      controlsHoverRef.current = false;
+      if (playingRef.current) {
+        scheduleControlsHide(900);
+      }
+    }, [scheduleControlsHide]);
+
     const [acceleration, setAcceleration] =
       useState<PreviewAcceleration | null>(null);
     const [, setFontRevision] = useState(0);
@@ -516,6 +610,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
 
     const duration = projectDuration(project);
     const hasClips = project.clips.length > 0;
+    const canPlay = duration > 0.001;
     const selectedBase = selectedClip
       ? isBaseTrack(project, selectedClip.trackId)
       : false;
@@ -535,8 +630,9 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
 
       const update = () => {
         const bounds = element.getBoundingClientRect();
-        const availableWidth = Math.max(120, bounds.width - 12);
-        const availableHeight = Math.max(90, bounds.height - 12);
+        const inset = 8;
+        const availableWidth = Math.max(120, bounds.width - inset);
+        const availableHeight = Math.max(90, bounds.height - inset);
         const scale = Math.min(
           availableWidth / project.canvas.width,
           availableHeight / project.canvas.height,
@@ -2043,21 +2139,64 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     const selectedGraphicActive = selectedGraphic
       ? isGraphicActive(selectedGraphic, currentTime)
       : false;
-    const selectedGraphicPose =
+    const graphicRenderState = (graphic: EditorGraphic) => {
+      const animation = evaluateGraphicAnimations(graphic, currentTime);
+      const pose = graphicPose(project, graphic, currentTime);
+      const centerX =
+        (pose ? pose.x : graphic.x + graphic.width / 2) + animation.dx;
+      const centerY =
+        (pose ? pose.y : graphic.y + graphic.height / 2) + animation.dy;
+      const scale = Math.max(
+        0.001,
+        (pose ? pose.scale : 1) * animation.scale,
+      );
+      const rotation =
+        (pose ? pose.angle : 0) +
+        (graphic.kind === "progress" ? 0 : graphic.rotation) +
+        animation.rotation;
+      return {
+        left: centerX - graphic.width / 2,
+        top: centerY - graphic.height / 2,
+        centerX,
+        centerY,
+        scale,
+        rotation,
+        opacity: animation.opacity,
+      };
+    };
+    const graphicKeyframeRecording = (graphic: EditorGraphic) => {
+      const animation = activeKeyframesAnimation(graphic);
+      if (!animation) {
+        return null;
+      }
+      const duration = Math.max(0.05, graphic.endSec - graphic.startSec);
+      const rawLocal = currentTime - graphic.startSec;
+      if (rawLocal < -0.001 || rawLocal > duration + 0.001) {
+        return null;
+      }
+      const localTime = Math.max(0, Math.min(duration, rawLocal));
+      return {
+        animation,
+        localTime,
+        transform: evaluateGraphicAnimation(animation, localTime),
+        animations: graphic.animations ?? [],
+      };
+    };
+    const selectedGraphicRender =
       selectedGraphic && selectedGraphicActive
-        ? graphicPose(project, selectedGraphic, currentTime)
+        ? graphicRenderState(selectedGraphic)
         : null;
     let selectedGraphicOverlapCount = 0;
     if (selectedGraphic && selectedGraphicActive) {
       const boxOf = (graphic: EditorGraphic) => {
-        const pose = graphicPose(project, graphic, currentTime);
-        const left = pose ? pose.x - graphic.width / 2 : graphic.x;
-        const top = pose ? pose.y - graphic.height / 2 : graphic.y;
+        const state = graphicRenderState(graphic);
+        const halfWidth = (graphic.width * state.scale) / 2;
+        const halfHeight = (graphic.height * state.scale) / 2;
         return {
-          left,
-          top,
-          right: left + graphic.width,
-          bottom: top + graphic.height,
+          left: state.centerX - halfWidth,
+          top: state.centerY - halfHeight,
+          right: state.centerX + halfWidth,
+          bottom: state.centerY + halfHeight,
         };
       };
       const selectedBox = boxOf(selectedGraphic);
@@ -2207,6 +2346,219 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       window.addEventListener("pointerup", up);
     };
 
+    const beginGraphicResize = (
+      event: ReactPointerEvent<HTMLElement>,
+      graphic: EditorGraphic,
+      corner: "tl" | "tr" | "bl" | "br",
+    ) => {
+      if (event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      onSelectGraphicRef.current(graphic.id);
+      const base = {
+        x: graphic.x,
+        y: graphic.y,
+        width: graphic.width,
+        height: graphic.height,
+      };
+      const keyframe = graphicKeyframeRecording(graphic);
+      const visual = graphicRenderState(graphic);
+      const canvasWidth = Math.max(1, projectRef.current.canvas.width);
+      const canvasHeight = Math.max(1, projectRef.current.canvas.height);
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const radians = (visual.rotation * Math.PI) / 180;
+      const cos = Math.cos(radians);
+      const sin = Math.sin(radians);
+      const visualScale = Math.max(0.001, visual.scale);
+      const signX = corner.endsWith("r") ? 1 : -1;
+      const signY = corner.startsWith("b") ? 1 : -1;
+      let snapshotDone = false;
+      let moved = false;
+      const move = (moveEvent: PointerEvent) => {
+        if (!moved) {
+          if (
+            Math.abs(moveEvent.clientX - startX) < 2 &&
+            Math.abs(moveEvent.clientY - startY) < 2
+          ) {
+            return;
+          }
+          moved = true;
+          if (!snapshotDone) {
+            snapshotDone = true;
+            onGraphicSnapshotRef.current();
+          }
+        }
+        const screenDx = moveEvent.clientX - startX;
+        const screenDy = moveEvent.clientY - startY;
+        const canvasDx = (screenDx / Math.max(1, stage.width)) * canvasWidth;
+        const canvasDy = (screenDy / Math.max(1, stage.height)) * canvasHeight;
+        const localPxX = (cos * canvasDx + sin * canvasDy) / visualScale;
+        const localPxY = (-sin * canvasDx + cos * canvasDy) / visualScale;
+        const deltaWidth = (signX * localPxX) / canvasWidth;
+        const deltaHeight = (signY * localPxY) / canvasHeight;
+        if (keyframe) {
+          const deltaScale =
+            ((signX * deltaWidth) / Math.max(0.001, base.width) +
+              (signY * deltaHeight) / Math.max(0.001, base.height)) /
+            2;
+          const nextScale = Math.max(
+            0.01,
+            Math.min(5, keyframe.transform.scale + deltaScale),
+          );
+          const scaleChange = nextScale - keyframe.transform.scale;
+          const nextTransform = {
+            dx:
+              keyframe.transform.dx +
+              (signX * base.width * scaleChange) / 2,
+            dy:
+              keyframe.transform.dy +
+              (signY * base.height * scaleChange) / 2,
+            scale: nextScale,
+            rotation: keyframe.transform.rotation,
+            opacity: keyframe.transform.opacity,
+          };
+          const nextAnimations = keyframe.animations.map((animation) =>
+            animation.id === keyframe.animation.id
+              ? upsertGraphicKeyframe(
+                  animation,
+                  keyframe.localTime,
+                  nextTransform,
+                )
+              : animation,
+          );
+          onGraphicChangeRef.current(graphic.id, {
+            animations: nextAnimations,
+          });
+          return;
+        }
+        let nextWidth = Math.max(
+          0.005,
+          Math.min(2, base.width + deltaWidth),
+        );
+        let nextHeight = Math.max(
+          0.005,
+          Math.min(2, base.height + deltaHeight),
+        );
+        if (moveEvent.shiftKey) {
+          const factor = Math.max(
+            0.001,
+            ((base.width > 0.001 ? nextWidth / base.width : 1) +
+              (base.height > 0.001 ? nextHeight / base.height : 1)) /
+              2,
+          );
+          nextWidth = Math.max(0.005, Math.min(2, base.width * factor));
+          nextHeight = Math.max(0.005, Math.min(2, base.height * factor));
+        }
+        const dW = nextWidth - base.width;
+        const dH = nextHeight - base.height;
+        const x = base.x + ((signX - 1) / 2) * dW;
+        const y = base.y + ((signY - 1) / 2) * dH;
+        onGraphicChangeRef.current(graphic.id, {
+          x: Math.max(-1, Math.min(2, x)),
+          y: Math.max(-1, Math.min(2, y)),
+          width: nextWidth,
+          height: nextHeight,
+        });
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    };
+
+    const beginGraphicRotate = (
+      event: ReactPointerEvent<HTMLElement>,
+      graphic: EditorGraphic,
+    ) => {
+      if (event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      onSelectGraphicRef.current(graphic.id);
+      const keyframe = graphicKeyframeRecording(graphic);
+      const visual = graphicRenderState(graphic);
+      const stageElement = event.currentTarget.closest(
+        ".editor-stage",
+      ) as HTMLElement | null;
+      const rect = stageElement?.getBoundingClientRect();
+      if (!rect) {
+        return;
+      }
+      const centerX = rect.left + visual.centerX * rect.width;
+      const centerY = rect.top + visual.centerY * rect.height;
+      const startPointer = {
+        x: event.clientX,
+        y: event.clientY,
+      };
+      const startAngle = Math.atan2(
+        startPointer.y - centerY,
+        startPointer.x - centerX,
+      );
+      const startRotation = graphic.rotation;
+      let snapshotDone = false;
+      let moved = false;
+      const move = (moveEvent: PointerEvent) => {
+        if (!moved) {
+          if (
+            Math.abs(moveEvent.clientX - startPointer.x) < 2 &&
+            Math.abs(moveEvent.clientY - startPointer.y) < 2
+          ) {
+            return;
+          }
+          moved = true;
+          if (!snapshotDone) {
+            snapshotDone = true;
+            onGraphicSnapshotRef.current();
+          }
+        }
+        const angle = Math.atan2(
+          moveEvent.clientY - centerY,
+          moveEvent.clientX - centerX,
+        );
+        let delta = ((angle - startAngle) * 180) / Math.PI;
+        if (moveEvent.shiftKey) {
+          delta = Math.round(delta / 15) * 15;
+        }
+        if (keyframe) {
+          const nextTransform = {
+            dx: keyframe.transform.dx,
+            dy: keyframe.transform.dy,
+            scale: keyframe.transform.scale,
+            rotation: keyframe.transform.rotation + delta,
+            opacity: keyframe.transform.opacity,
+          };
+          const nextAnimations = keyframe.animations.map((animation) =>
+            animation.id === keyframe.animation.id
+              ? upsertGraphicKeyframe(
+                  animation,
+                  keyframe.localTime,
+                  nextTransform,
+                )
+              : animation,
+          );
+          onGraphicChangeRef.current(graphic.id, {
+            animations: nextAnimations,
+          });
+          return;
+        }
+        let next = startRotation + delta;
+        next = ((((next + 180) % 360) + 360) % 360) - 180;
+        onGraphicChangeRef.current(graphic.id, { rotation: next });
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    };
+
     const beginTitleDrag = (
       event: ReactPointerEvent<HTMLDivElement>,
       title: EditorTitleClip,
@@ -2304,7 +2656,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     };
 
     const beginGraphicDrag = (
-      event: ReactPointerEvent<HTMLDivElement>,
+      event: ReactPointerEvent<HTMLElement>,
       graphic: EditorGraphic,
     ) => {
       if (event.button !== 0) {
@@ -2319,6 +2671,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       event.preventDefault();
       event.stopPropagation();
       onSelectGraphicRef.current(graphic.id);
+      const keyframe = graphicKeyframeRecording(graphic);
       const pose = graphicPose(project, graphic, currentTime);
       graphicDragRef.current = {
         id: graphic.id,
@@ -2353,6 +2706,28 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           moveEvent.clientX - drag.startX,
           moveEvent.clientY - drag.startY,
         );
+        if (keyframe) {
+          const nextTransform = {
+            dx: keyframe.transform.dx + dx / stage.width,
+            dy: keyframe.transform.dy + dy / stage.height,
+            scale: keyframe.transform.scale,
+            rotation: keyframe.transform.rotation,
+            opacity: keyframe.transform.opacity,
+          };
+          const nextAnimations = keyframe.animations.map((animation) =>
+            animation.id === keyframe.animation.id
+              ? upsertGraphicKeyframe(
+                  animation,
+                  keyframe.localTime,
+                  nextTransform,
+                )
+              : animation,
+          );
+          onGraphicChangeRef.current(drag.id, {
+            animations: nextAnimations,
+          });
+          return;
+        }
         const x = drag.originalX + dx / stage.width;
         const y = drag.originalY + dy / stage.height;
         onGraphicChangeRef.current(drag.id, {
@@ -2373,87 +2748,12 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
 
     return (
       <section className="editor-panel editor-preview-panel">
-        <div className="editor-panel-head">
-          <div>
-            <h2>Vista previa</h2>
-            <span className="editor-head-hint">
-              Lienzo del proyecto
-            </span>
-          </div>
-          <div className="editor-preview-head-actions">
-            <button
-              type="button"
-              className={`editor-canvas-chip ${
-                tracking.visible ? "is-active" : ""
-              }`}
-              onClick={onOpenTracking}
-              disabled={!trackingAvailable}
-              title="Dibujar una zona que siga a un objeto del video"
-            >
-              Seguimiento
-            </button>
-            <button
-              type="button"
-              className={`editor-canvas-chip ${
-                guidesVisible ? "is-active" : ""
-              }`}
-              onClick={() => setGuidesVisible((value) => !value)}
-              title="Mostrar u ocultar guías de tercios y centro"
-              aria-pressed={guidesVisible}
-            >
-              Guías
-            </button>
-            <button
-              type="button"
-              className={`editor-canvas-chip ${
-                previewFocus ? "is-active" : ""
-              }`}
-              onClick={onTogglePreviewFocus}
-              title={
-                previewFocus
-                  ? "Mostrar de nuevo los paneles laterales"
-                  : "Ocultar los paneles laterales para ampliar la vista previa"
-              }
-              aria-pressed={previewFocus}
-            >
-              {previewFocus ? "Mostrar paneles" : "Ampliar"}
-            </button>
-            <button
-              type="button"
-              className="editor-canvas-chip"
-              onClick={onEditCanvas}
-              title="Cambiar resolución y fps del lienzo"
-            >
-              <IconMonitor size={11} />
-              {project.canvas.width}×{project.canvas.height} ·{" "}
-              {project.canvas.fps} fps
-            </button>
-            <span
-              className={`editor-accel-chip ${
-                acceleration?.preferred.hardware
-                  ? "is-hardware"
-                  : "is-software"
-              }`}
-              title={
-                acceleration
-                  ? `Aceleración de la vista previa: ${acceleration.preferred.label} · decodificación ${acceleration.preferred.decoder} · codificación ${acceleration.preferred.encoder}`
-                  : "Detectando aceleración por hardware para la vista previa"
-              }
-            >
-              <span className="editor-accel-dot" />
-              {acceleration ? acceleration.preferred.label : "Detectando GPU"}
-            </span>
-            {selectedClip && (
-              <span className="editor-preview-track-badge">
-                {project.videoTracks.find(
-                  (track) => track.id === selectedClip.trackId,
-                )?.name ?? "—"}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="editor-stage-wrap" ref={wrapRef}>
+        <div
+          className="editor-stage-wrap"
+          ref={wrapRef}
+          onPointerMove={handleStagePointerMove}
+          onPointerLeave={handleStagePointerLeave}
+        >
           <div
             className={`editor-stage ${
               selectedClip && selectedBase ? "has-base-selection" : ""
@@ -2626,11 +2926,16 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 return null;
               }
               const selected = graphic.id === selectedGraphicId;
+              const state = graphicRenderState(graphic);
               const opacity = Math.max(
                 0,
-                Math.min(1, graphic.opacity * graphicFadeFactor(graphic, currentTime)),
+                Math.min(
+                  1,
+                  graphic.opacity *
+                    state.opacity *
+                    graphicFadeFactor(graphic, currentTime),
+                ),
               );
-              const pose = graphicPose(project, graphic, currentTime);
               const fontPx = Math.max(8, graphic.fontSize * (stage.height / 1080));
               const accentWidth = Math.min(
                 18,
@@ -2644,11 +2949,9 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                     selected ? "is-selected" : ""
                   }`}
                   style={{
-                    left: `${(pose ? pose.x - graphic.width / 2 : graphic.x) * 100}%`,
-                    top: `${(pose ? pose.y - graphic.height / 2 : graphic.y) * 100}%`,
-                    transform: pose
-                      ? `rotate(${pose.angle}deg) scale(${pose.scale})`
-                      : undefined,
+                    left: `${state.left * 100}%`,
+                    top: `${state.top * 100}%`,
+                    transform: `rotate(${state.rotation}deg) scale(${state.scale})`,
                     width: `${graphic.width * 100}%`,
                     height: `${graphic.height * 100}%`,
                     opacity,
@@ -2752,12 +3055,12 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               selectedGraphicActive &&
               !tracking.visible &&
               (() => {
-                const left = selectedGraphicPose
-                  ? selectedGraphicPose.x - selectedGraphic.width / 2
-                  : selectedGraphic.x;
-                const top = selectedGraphicPose
-                  ? selectedGraphicPose.y - selectedGraphic.height / 2
-                  : selectedGraphic.y;
+                const state = selectedGraphicRender;
+                if (!state) {
+                  return null;
+                }
+                const left = state.left;
+                const top = state.top;
                 const rawLeftPct = left * 100;
                 const labelLeft = Math.max(2, Math.min(98, rawLeftPct));
                 const labelTop = Math.max(2, Math.min(92, top * 100));
@@ -2770,9 +3073,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                       style={{
                         left: `${left * 100}%`,
                         top: `${top * 100}%`,
-                        transform: selectedGraphicPose
-                          ? `rotate(${selectedGraphicPose.angle}deg) scale(${selectedGraphicPose.scale})`
-                          : undefined,
+                        transform: `rotate(${state.rotation}deg) scale(${state.scale})`,
                         width: `${selectedGraphic.width * 100}%`,
                         height: `${selectedGraphic.height * 100}%`,
                       }}
@@ -2784,9 +3085,44 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                       {(["tl", "tr", "bl", "br"] as const).map((corner) => (
                         <span
                           key={corner}
+                          role="button"
+                          tabIndex={-1}
+                          aria-label={`Escalar desde ${corner}`}
+                          title="Arrastrar para escalar · Mayús mantiene la proporción"
                           className={`editor-graphic-selection-corner is-${corner}`}
+                          onPointerDown={(event) =>
+                            beginGraphicResize(event, selectedGraphic, corner)
+                          }
                         />
                       ))}
+                      <span
+                        className="editor-graphic-rotate-stem"
+                        aria-hidden="true"
+                      />
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        aria-label="Rotar gráfico"
+                        title="Arrastrar para rotar · Mayús ajusta de 15° en 15°"
+                        className="editor-graphic-rotate-handle"
+                        onPointerDown={(event) =>
+                          beginGraphicRotate(event, selectedGraphic)
+                        }
+                      >
+                        ↻
+                      </span>
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        aria-label="Mover gráfico"
+                        title="Arrastrar para mover"
+                        className="editor-graphic-move-handle"
+                        onPointerDown={(event) =>
+                          beginGraphicDrag(event, selectedGraphic)
+                        }
+                      >
+                        ✥
+                      </span>
                     </div>
                     <span
                       className="editor-graphic-selection-label"
@@ -2808,6 +3144,17 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                   </>
                 );
               })()}
+
+            {previewSubtitleText && (
+              <div
+                className="editor-subtitle-preview"
+                style={{
+                  fontSize: `${Math.max(11, stage.height * 0.038)}px`,
+                }}
+              >
+                {previewSubtitleText}
+              </div>
+            )}
 
             {tracking.visible &&
               !selectedLocked &&
@@ -2839,7 +3186,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                 />
               )}
 
-            {!hasClips && (
+            {!hasClips && !canPlay && (
               <div className="editor-stage-empty">
                 <IconVideo size={30} />
                 <strong>Añade un video para empezar</strong>
@@ -2909,14 +3256,106 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               </div>
             )}
           </div>
-        </div>
 
-        <div className="editor-preview-controls">
+          <div
+            className="editor-stage-tools"
+            role="toolbar"
+            aria-label="Herramientas de vista previa"
+          >
+            <button
+              type="button"
+              className={`editor-canvas-chip ${
+                tracking.visible ? "is-active" : ""
+              }`}
+              onClick={onOpenTracking}
+              disabled={!trackingAvailable}
+              title="Dibujar una zona que siga a un objeto del video"
+            >
+              Seguimiento
+            </button>
+            <button
+              type="button"
+              className={`editor-canvas-chip ${
+                guidesVisible ? "is-active" : ""
+              }`}
+              onClick={() => setGuidesVisible((value) => !value)}
+              title="Mostrar u ocultar guías de tercios y centro"
+              aria-pressed={guidesVisible}
+            >
+              Guías
+            </button>
+            <button
+              type="button"
+              className={`editor-canvas-chip ${
+                previewFocus ? "is-active" : ""
+              }`}
+              onClick={onTogglePreviewFocus}
+              title={
+                previewFocus
+                  ? "Salir del enfoque y recuperar paneles y timeline"
+                  : "Ocultar paneles, timeline y barras para ampliar la vista previa"
+              }
+              aria-pressed={previewFocus}
+            >
+              {previewFocus ? "Salir del enfoque" : "Ampliar"}
+            </button>
+          </div>
+
+          <div className="editor-stage-meta">
+            <button
+              type="button"
+              className="editor-canvas-chip"
+              onClick={onEditCanvas}
+              title="Cambiar resolución y fps del lienzo"
+            >
+              <IconMonitor size={11} />
+              {project.canvas.width}×{project.canvas.height} ·{" "}
+              {project.canvas.fps} fps
+            </button>
+            {selectedClip && (
+              <span className="editor-preview-track-badge">
+                {project.videoTracks.find(
+                  (track) => track.id === selectedClip.trackId,
+                )?.name ?? "—"}
+              </span>
+            )}
+          </div>
+
+          <div
+            className={`editor-preview-controls ${
+              controlsVisible ? "" : "is-hidden"
+            }`}
+            style={{ maxWidth: Math.max(320, stage.width) }}
+            onPointerEnter={() => {
+              controlsHoverRef.current = true;
+              clearControlsTimer();
+              setControlsVisible(true);
+            }}
+            onPointerLeave={() => {
+              controlsHoverRef.current = false;
+              if (playingRef.current) {
+                scheduleControlsHide(1200);
+              }
+            }}
+            onFocusCapture={() => {
+              clearControlsTimer();
+              setControlsVisible(true);
+            }}
+            onBlurCapture={(event) => {
+              if (
+                !event.currentTarget.contains(
+                  event.relatedTarget as Node | null,
+                )
+              ) {
+                scheduleControlsHide(2200);
+              }
+            }}
+          >
           <button
             type="button"
             className="editor-play-button"
             onClick={onTogglePlay}
-            disabled={!hasClips}
+            disabled={!canPlay}
             aria-label={playing ? "Pausar" : "Reproducir"}
           >
             {playing ? <IconPause size={16} /> : <IconPlay size={16} />}
@@ -3089,10 +3528,11 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             max={Math.max(0.1, duration)}
             step={0.01}
             value={Math.min(currentTime, Math.max(0.1, duration))}
-            disabled={!hasClips}
+            disabled={!canPlay}
             onChange={(event) => onSeek(Number(event.target.value))}
             aria-label="Posición del video"
           />
+          </div>
         </div>
 
         <div className="editor-media-pool" aria-hidden="true">
@@ -3506,7 +3946,9 @@ function prepareClipSource(
       ? clip.rotation
       : 0;
   const chroma =
-    clip.chromaKey && clip.chromaKey.enabled ? clip.chromaKey : null;
+    clip.chromaKey && clip.chromaKey.enabled && !clip.chromaKey.auto
+      ? clip.chromaKey
+      : null;
   const lutIntensity = Number.isFinite(clip.lutIntensity)
     ? Math.max(0, Math.min(1, clip.lutIntensity / 100))
     : 1;

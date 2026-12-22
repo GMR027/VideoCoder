@@ -4,6 +4,7 @@ pub mod editor;
 pub mod encoder;
 pub mod error;
 pub mod fonts;
+pub mod graphic_animation;
 pub mod graphics;
 pub mod hardware;
 pub mod planner;
@@ -13,11 +14,16 @@ pub mod probe;
 pub mod progress;
 pub mod quality;
 pub mod reframe;
+pub mod scene;
 pub mod stabilize;
+pub mod stems;
 pub mod studio;
 pub mod telegram;
+pub mod tools;
 pub mod tracking;
+pub mod upload_check;
 pub mod util;
+pub mod vision;
 pub mod vmaf;
 pub mod voice_leveler;
 pub mod watermark;
@@ -25,7 +31,7 @@ pub mod watermark;
 pub use audio::{
     AudioFx, AudioLoudness, AudioSilenceRange, WaveformData, build_audio_preview_args,
     build_silence_detect_args, compute_waveform_peaks, detect_audio_silences, measure_loudness,
-    measure_loudness_range, parse_ebur128_summary, parse_silence_ranges,
+    measure_loudness_range, parse_ebur128_summary, parse_silence_ranges, rnnoise_only_filter,
     sidechain_compress_filter,
 };
 pub use color::{
@@ -33,10 +39,14 @@ pub use color::{
     parse_signalstats, suggest_from_stats,
 };
 pub use editor::{
-    EDITOR_SCHEMA_VERSION, EditorAssetKind, EditorAudioExportOptions, EditorAudioTrackRole,
-    EditorChromaKey, EditorColor, EditorDucking, EditorExportAudioCodec, EditorExportContainer,
-    EditorExportFill, EditorExportQuality, EditorExportTarget, EditorExportVideoCodec,
-    EditorOutputFormat, EditorProject, EditorTonemap, EditorTonemapAlgorithm, build_editor_args,
+    EDITOR_SCHEMA_VERSION, EditorAdditionalAudioTrack, EditorAssetKind, EditorAudioExportOptions,
+    EditorAudioTrackRole, EditorChapter, EditorChromaKey, EditorColor, EditorDucking,
+    EditorExportAudioCodec, EditorExportContainer, EditorExportFill, EditorExportQuality,
+    EditorExportTarget, EditorExportVideoCodec, EditorOutputFormat, EditorProject,
+    EditorSubtitleCue, EditorSubtitleTrack, EditorTonemap, EditorTonemapAlgorithm,
+    build_srt_text, cleanup_editor_mux_files, editor_mux_dir,
+    build_editor_args_with_engine_and_audio_tracks,
+    build_editor_args,
     build_editor_args_with_all_options, build_editor_args_with_audio_options,
     build_editor_args_with_encoder, build_editor_args_with_encoder_and_format,
     ClipStabilization, clip_stabilization_geometry,
@@ -52,6 +62,11 @@ pub use error::{Error, Result};
 pub use graphics::{
     BuiltinSticker, EditorGraphic, EditorGraphicKind, EditorGraphicShape, builtin_stickers,
     graphic_svg, sticker_svg,
+};
+pub use graphic_animation::{
+    EditorGraphicAnimation, EditorGraphicAnimationKind, EditorGraphicAnimationPreset,
+    EditorGraphicEasing, EditorGraphicKeyframe, GraphicTransform, evaluate_graphic_animations,
+    has_enabled_animation, max_animation_scale,
 };
 pub use hardware::{EncoderCatalog, EncoderInfo, EncoderKind, EncoderPreference, detect_encoders};
 pub use planner::{
@@ -80,6 +95,22 @@ pub use reframe::{
     REFRAME_FPS, ReframeAnalysis, ReframeSample, analyze_reframe,
     build_reframe_args as build_reframe_extract_args,
 };
+pub use scene::{
+    SceneAnalysis, SceneCut, DEFAULT_MIN_SHOT_SEC, DEFAULT_SCENE_THRESHOLD,
+    build_scdet_args, detect_scenes, filter_scene_cuts, finalize_scene_analysis,
+    normalize_min_shot, normalize_threshold, parse_scdet_output,
+};
+pub use tools::{
+    Tool, ToolPackage, ToolStatus, build_download_args, install_package as install_tool_package,
+    rnnoise_model_path, status as tools_status, ytdlp_path,
+};
+pub use upload_check::{
+    DownloadSelection, PlatformVideoInfo, build_ytdlp_download_args, build_ytdlp_metadata_args,
+    parse_ytdlp_metadata, parse_ytdlp_metadata_for_height, validate_publish_url,
+};
+pub use vision::{
+    VisionBox, VisionFrame, boxes_in_range, parse_worker_frames, WORKER_FILENAME as VISION_WORKER_FILENAME,
+};
 pub use stabilize::{
     ResolvedStabilization, STABILIZATION_CACHE_VERSION, StabilizationAnalysis,
     StabilizationCrop, StabilizationEngine, StabilizationGeometry, scale_trf, StabilizationInterpolation, StabilizationPreset,
@@ -88,6 +119,9 @@ pub use stabilize::{
     build_vidstab_transform_filter, resolve_stabilization_engine, suggest_stabilization_preset,
     vidstab_detect_filter,
 };
+pub use stems::{
+    StemKind, build_stem_args as build_stem_separation_args, separate_stems,
+    };
 pub use studio::{
     STUDIO_SCHEMA_VERSION, StudioAsset, StudioClip, StudioDucking, StudioExportFormat,
     StudioExportOptions, StudioMaster, StudioProject, StudioTrack, StudioTrackRole,
@@ -97,7 +131,7 @@ pub use studio::{
     studio_single_track_project, validate_studio_files, validate_studio_project,
 };
 pub use util::{ffmpeg_with_encoder, ffmpeg_with_filter};
-pub use vmaf::{VmafMetrics, build_vmaf_args, parse_vmaf_log};
+pub use vmaf::{VmafMetrics, build_upload_compare_args, build_vmaf_args, parse_vmaf_log};
 pub use voice_leveler::{
     VoiceLevelAnalysis, VoiceLevelParams, VoiceLevelPreset, analyze_voice_level,
     build_level_audio_args, build_mastering_filter, final_gain_db, level_audio_temp_path,

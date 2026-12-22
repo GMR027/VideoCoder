@@ -68,6 +68,58 @@ pub fn build_vmaf_args(plan: &EncodePlan, log_path: &Path) -> Result<Vec<String>
     Ok(args)
 }
 
+/// Construye el comando que compara un video publicado en una plataforma
+/// (distorsionado) contra el máster exportado (referencia). Normaliza el
+/// archivo descargado a la resolución/FPS del máster y muestrea fotogramas
+/// para acortar el análisis.
+pub fn build_upload_compare_args(
+    distorted: &Path,
+    reference: &Path,
+    duration_sec: f64,
+    width: u32,
+    height: u32,
+    fps_arg: &str,
+    log_path: &Path,
+) -> Result<Vec<String>> {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return Err(Error::InvalidDuration(duration_sec));
+    }
+    let fps = fps_arg.trim();
+    let fps = if fps.is_empty() { "30" } else { fps };
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-y".into(),
+        "-i".into(),
+        distorted.to_string_lossy().to_string(),
+        "-i".into(),
+        reference.to_string_lossy().to_string(),
+    ];
+    let graph = format!(
+        "[0:v]fps={fps},scale={width}:{height}:flags=lanczos,setsar=1,setpts=PTS-STARTPTS,format=yuv420p[dist];\
+         [1:v]fps={fps},setpts=PTS-STARTPTS,format=yuv420p[ref];\
+         [dist][ref]libvmaf=log_path={}:log_fmt=json:n_threads=0:n_subsample=5:shortest=1[vmaf]",
+        filter_path(log_path)
+    );
+    args.extend([
+        "-filter_complex".into(),
+        graph,
+        "-map".into(),
+        "[vmaf]".into(),
+        "-an".into(),
+        "-t".into(),
+        format!("{duration_sec:.3}"),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]);
+    Ok(args)
+}
+
 fn reference_chain(plan: &EncodePlan) -> String {
     let mut chain = format!("fps={},setpts=PTS-STARTPTS,", plan.fps_arg);
 
@@ -247,6 +299,40 @@ mod tests {
                 frames: 2,
             }
         );
+    }
+
+    #[test]
+    fn comparacion_post_subida_normaliza_el_descargado() {
+        let args = build_upload_compare_args(
+            Path::new("/tmp/descargado.webm"),
+            Path::new("/tmp/master.mp4"),
+            12.5,
+            1080,
+            1920,
+            "30000/1001",
+            Path::new("/tmp/vc-vmaf.json"),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-i", "/tmp/descargado.webm"]));
+        assert!(args.windows(2).any(|pair| pair == ["-t", "12.500"]));
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-filter_complex")
+            .map(|index| args[index + 1].clone())
+            .unwrap();
+        assert!(graph.contains("fps=30000/1001,scale=1080:1920:flags=lanczos"));
+        assert!(graph.contains("n_subsample=5"));
+        assert!(graph.contains("shortest=1"));
+        assert!(build_upload_compare_args(
+            Path::new("/tmp/a.mp4"),
+            Path::new("/tmp/b.mp4"),
+            0.0,
+            1920,
+            1080,
+            "30",
+            Path::new("/tmp/log.json"),
+        )
+        .is_err());
     }
 
     #[test]

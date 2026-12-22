@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use crate::graphic_animation::EditorGraphicAnimation;
 use crate::tracking::AnchorFrame;
 use serde::Deserialize;
 
@@ -65,6 +66,9 @@ pub struct EditorGraphic {
     pub fade_in_sec: f64,
     #[serde(default)]
     pub fade_out_sec: f64,
+    /// Animaciones relativas a la posición base (presets y keyframes).
+    #[serde(default)]
+    pub animations: Vec<EditorGraphicAnimation>,
     /// Recorrido calculado por el editor si va anclado a una zona.
     #[serde(default)]
     pub anchor_path: Vec<AnchorFrame>,
@@ -344,6 +348,37 @@ pub fn validate_graphic(graphic: &EditorGraphic) -> Result<()> {
             return Err(Error::FileNotFound(path.into()));
         }
     }
+    for animation in &graphic.animations {
+        if !animation.start_sec.is_finite()
+            || animation.start_sec < 0.0
+            || !animation.duration_sec.is_finite()
+            || animation.duration_sec <= 0.0
+            || !animation.strength.is_finite()
+            || !(0.0..=3.0).contains(&animation.strength)
+        {
+            return Err(Error::Other(format!(
+                "El gráfico {} tiene una animación con parámetros inválidos.",
+                graphic.id
+            )));
+        }
+        for keyframe in &animation.keyframes {
+            if !keyframe.time_sec.is_finite()
+                || keyframe.time_sec < 0.0
+                || !keyframe.dx.is_finite()
+                || !keyframe.dy.is_finite()
+                || !keyframe.scale.is_finite()
+                || keyframe.scale <= 0.0
+                || !keyframe.rotation.is_finite()
+                || !keyframe.opacity.is_finite()
+                || !(0.0..=1.0).contains(&keyframe.opacity)
+            {
+                return Err(Error::Other(format!(
+                    "El gráfico {} tiene un keyframe inválido.",
+                    graphic.id
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -411,6 +446,7 @@ mod tests {
             bold: true,
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
+            animations: Vec::new(),
             anchor_path: Vec::new(),
         }
     }

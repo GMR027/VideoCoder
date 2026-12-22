@@ -60,6 +60,7 @@ type Props = {
   sourceTime: number;
   playheadInside: boolean;
   controls: TrackingControls;
+  onAutoDetect?: () => Promise<void> | void;
 };
 
 export const TRACKER_SHAPES: Array<{
@@ -93,7 +94,9 @@ export function TrackingPanel({
   sourceTime,
   playheadInside,
   controls,
+  onAutoDetect,
 }: Props) {
+  const [autoBusy, setAutoBusy] = useState(false);
   const tracker =
     clip.trackers.find((item) => item.id === controls.selectedId) ?? null;
   const job = controls.job;
@@ -144,6 +147,24 @@ export function TrackingPanel({
               ? `${drawHint}. Esc para cancelar.`
               : "Elige una forma y márcala sobre lo que quieres seguir."}
         </p>
+        {onAutoDetect && (
+          <button
+            type="button"
+            className="secondary-button compact tracking-auto-detect"
+            disabled={autoBusy || job !== null}
+            onClick={async () => {
+              setAutoBusy(true);
+              try {
+                await onAutoDetect();
+              } finally {
+                setAutoBusy(false);
+              }
+            }}
+            title="Detecta caras y matrículas con la visión local y crea zonas de desenfoque"
+          >
+            {autoBusy ? "Detectando…" : "Detectar caras y matrículas"}
+          </button>
+        )}
       </div>
 
       {clip.trackers.length > 0 && (

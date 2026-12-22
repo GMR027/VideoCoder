@@ -23,6 +23,8 @@ import type {
   Settings,
   StabilizationSettings,
   TrimRange,
+  VoiceLevelAnalysis,
+  VoiceLevelPreset,
 } from "./types";
 import logoIcon from "./assets/logo.svg";
 import {
@@ -58,6 +60,7 @@ import { StabilizationControls } from "./components/StabilizationControls";
 import { TrimModal } from "./components/TrimModal";
 import { VideoPreview } from "./components/VideoPreview";
 import { QueueView, type QueueViewHandle } from "./components/QueueView";
+import { useToolsStatus } from "./lib/tools";
 import { EditorView } from "./editor/EditorView";
 import type { EditorViewHandle } from "./editor/types";
 import { StudioView } from "./studio/StudioView";
@@ -90,7 +93,18 @@ type ActiveJob =
 
 type EngineTone = "ok" | "muted" | "error";
 
+const voiceLevelOptions: Array<{ value: VoiceLevelPreset; label: string }> = [
+  { value: "off", label: "Desactivado" },
+  { value: "normalize", label: "Solo normalizar" },
+  { value: "soft", label: "Suave" },
+  { value: "balanced", label: "Equilibrado" },
+  { value: "strong", label: "Fuerte" },
+  { value: "music", label: "Música / ambiente" },
+  { value: "auto", label: "Automático" },
+];
+
 export default function App() {
+  const { rnnoiseInstalled } = useToolsStatus();
   const [presets, setPresets] = useState<Preset[]>([]);
   const [catalog, setCatalog] = useState<EncoderCatalog | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -112,6 +126,11 @@ export default function App() {
   const [stabilization, setStabilization] = useState<StabilizationSettings>(
     defaultStabilization,
   );
+  const [voiceLeveling, setVoiceLeveling] = useState<VoiceLevelPreset>("off");
+  const [voiceDenoise, setVoiceDenoise] = useState(false);
+  const [voiceAnalysis, setVoiceAnalysis] =
+    useState<VoiceLevelAnalysis | null>(null);
+  const [analyzingVoice, setAnalyzingVoice] = useState(false);
 
   const [plan, setPlan] = useState<EncodePlan | null>(null);
   const [planLoading, setPlanLoading] = useState(false);
@@ -174,6 +193,7 @@ export default function App() {
       opacity: 80,
     },
     voiceLeveling: "off",
+    voiceDenoise: false,
     stabilization: defaultStabilization(),
   };
 
@@ -182,6 +202,23 @@ export default function App() {
       setStabilization(normalizeStabilization(settings.stabilization));
     }
   }, [settings?.stabilization]);
+
+  useEffect(() => {
+    if (settings?.voiceLeveling) {
+      setVoiceLeveling(settings.voiceLeveling);
+    }
+  }, [settings?.voiceLeveling]);
+
+  useEffect(() => {
+    if (typeof settings?.voiceDenoise === "boolean") {
+      setVoiceDenoise(settings.voiceDenoise);
+    }
+  }, [settings?.voiceDenoise]);
+
+  useEffect(() => {
+    setVoiceAnalysis(null);
+    setAnalyzingVoice(false);
+  }, [media?.path, trim?.startSec, trim?.endSec]);
 
   const socialPresets = useMemo(
     () => presets.filter((preset) => preset.kind === "social"),
@@ -383,6 +420,7 @@ export default function App() {
             opacity: 80,
           },
           voiceLeveling: "off",
+          voiceDenoise: false,
           stabilization: defaultStabilization(),
         });
         setBootError(String(settingsResult.reason));
@@ -640,11 +678,13 @@ export default function App() {
         input: media.path,
         presetId: job.presetId,
         quality: effectiveQuality,
-        fill: "blur",
+        fill: job.fill ?? "blur",
         orientation: job.orientation,
         trim: job.trim ?? null,
+        cropFocus: job.cropFocus ?? null,
         encoderOverride: null,
-        voiceLeveling: currentSettings.voiceLeveling ?? "off",
+        voiceLeveling,
+        voiceDenoise,
         stabilization,
       });
 
@@ -945,7 +985,8 @@ export default function App() {
         trim,
         cropFocus,
         encoderOverride: null,
-        voiceLeveling: currentSettings.voiceLeveling ?? "off",
+        voiceLeveling,
+        voiceDenoise,
         stabilization,
       });
     } catch (err) {
@@ -964,7 +1005,8 @@ export default function App() {
     trim,
     cropFocus,
     engineBusy,
-    currentSettings.voiceLeveling,
+    voiceLeveling,
+    voiceDenoise,
     stabilization,
   ]);
 
@@ -973,8 +1015,6 @@ export default function App() {
       return;
     }
 
-    const sourceOrientation: Orientation =
-      media.displayHeight > media.displayWidth ? "vertical" : "horizontal";
     const youtubePreset =
       recommendedId === "youtube-4k" ? "youtube-4k" : "youtube-1080p";
     const ids = [
@@ -993,9 +1033,11 @@ export default function App() {
         presetId: preset.id,
         label: preset.label,
         platform: preset.platform,
-        orientation: sourceOrientation,
+        orientation,
         inputPath: media.path,
-        fill: "blur",
+        fill,
+        cropFocus: fill === "fill" ? cropFocus : null,
+        isHdr: media.isHdr,
         stabilization,
         trim:
           trim &&
@@ -1031,6 +1073,36 @@ export default function App() {
 
     void startBatchJob(0);
   };
+
+  const analyzeVoice = useCallback(async () => {
+    if (!media || analyzingVoice || engineBusy) {
+      return;
+    }
+    const startSec = trim?.startSec ?? 0;
+    const durationSec = trim
+      ? Math.max(0.01, trim.endSec - trim.startSec)
+      : media.durationSec;
+    if (!(durationSec > 0)) {
+      setToast("El video no tiene una duración válida para analizar.");
+      return;
+    }
+    setAnalyzingVoice(true);
+    try {
+      const analysis = await invoke<VoiceLevelAnalysis>(
+        "analyze_voice_level",
+        {
+          path: media.path,
+          startSec,
+          durationSec,
+        },
+      );
+      setVoiceAnalysis(analysis);
+    } catch (err) {
+      setToast(`No se pudo analizar la voz: ${String(err)}`);
+    } finally {
+      setAnalyzingVoice(false);
+    }
+  }, [media, trim, analyzingVoice, engineBusy]);
 
   const cancel = useCallback(async () => {
     const active = activeJobRef.current;
@@ -1261,6 +1333,56 @@ export default function App() {
           </div>
         </div>
 
+        <nav className="app-tabbar" aria-label="Vistas">
+          <div className="tabbar-inner">
+            <button
+              type="button"
+              className={`view-tab ${view === "individual" ? "is-active" : ""}`}
+              onClick={() => setView("individual")}
+            >
+              Individual
+            </button>
+            <button
+              type="button"
+              className={`view-tab ${view === "queue" ? "is-active" : ""}`}
+              onClick={() => setView("queue")}
+            >
+              Lote
+              {queueCount > 0 && <span className="tab-badge">{queueCount}</span>}
+              {queueBusy && <span className="tab-live" />}
+            </button>
+            <button
+              type="button"
+              className={`view-tab ${view === "editor" ? "is-active" : ""}`}
+              onClick={() => setView("editor")}
+            >
+              Editor
+              {editorClipCount > 0 && (
+                <span className="tab-badge">{editorClipCount}</span>
+              )}
+              {editorBusy && <span className="tab-live" />}
+            </button>
+            <button
+              type="button"
+              className={`view-tab ${view === "studio" ? "is-active" : ""}`}
+              onClick={() => setView("studio")}
+            >
+              Estudio
+              {studioClipCount > 0 && (
+                <span className="tab-badge">{studioClipCount}</span>
+              )}
+              {studioBusy && <span className="tab-live" />}
+            </button>
+            <button
+              type="button"
+              className={`view-tab ${view === "library" ? "is-active" : ""}`}
+              onClick={() => setView("library")}
+            >
+              Biblioteca
+            </button>
+          </div>
+        </nav>
+
         <div className="header-actions">
           <span
             className={`encoder-pill ${
@@ -1295,56 +1417,6 @@ export default function App() {
         </div>
         </div>
       </header>
-
-      <nav className="app-tabbar" aria-label="Vistas">
-        <div className="tabbar-inner">
-          <button
-            type="button"
-            className={`view-tab ${view === "individual" ? "is-active" : ""}`}
-            onClick={() => setView("individual")}
-          >
-            Individual
-          </button>
-          <button
-            type="button"
-            className={`view-tab ${view === "queue" ? "is-active" : ""}`}
-            onClick={() => setView("queue")}
-          >
-            Lote
-            {queueCount > 0 && <span className="tab-badge">{queueCount}</span>}
-            {queueBusy && <span className="tab-live" />}
-          </button>
-          <button
-            type="button"
-            className={`view-tab ${view === "editor" ? "is-active" : ""}`}
-            onClick={() => setView("editor")}
-          >
-            Editor
-            {editorClipCount > 0 && (
-              <span className="tab-badge">{editorClipCount}</span>
-            )}
-            {editorBusy && <span className="tab-live" />}
-          </button>
-          <button
-            type="button"
-            className={`view-tab ${view === "studio" ? "is-active" : ""}`}
-            onClick={() => setView("studio")}
-          >
-            Estudio
-            {studioClipCount > 0 && (
-              <span className="tab-badge">{studioClipCount}</span>
-            )}
-            {studioBusy && <span className="tab-live" />}
-          </button>
-          <button
-            type="button"
-            className={`view-tab ${view === "library" ? "is-active" : ""}`}
-            onClick={() => setView("library")}
-          >
-            Biblioteca
-          </button>
-        </div>
-      </nav>
 
       <div className="app-body">
       {bootError && (
@@ -1595,6 +1667,105 @@ export default function App() {
                     Ajustar
                   </button>
                 </div>
+              </section>
+            )}
+
+          {media &&
+            step !== "encoding" &&
+            step !== "done" &&
+            step !== "batch" && (
+              <section className="panel">
+                <div className="panel-title-row">
+                  <h2>Audio</h2>
+                  <span className="panel-hint">
+                    Nivelación y ruido de voz
+                  </span>
+                </div>
+                <div className="audio-panel-field">
+                  <span>Preset de nivelación</span>
+                  <select
+                    className="queue-level-select"
+                    value={voiceLeveling}
+                    disabled={engineBusy}
+                    onChange={(event) =>
+                      setVoiceLeveling(event.target.value as VoiceLevelPreset)
+                    }
+                  >
+                    {voiceLevelOptions.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="audio-panel-actions">
+                  <button
+                    type="button"
+                    className="queue-action"
+                    onClick={() => void analyzeVoice()}
+                    disabled={
+                      engineBusy ||
+                      analyzingVoice ||
+                      !(media.durationSec > 0)
+                    }
+                  >
+                    {analyzingVoice ? (
+                      <IconLoader size={13} className="spin" />
+                    ) : (
+                      <IconSpark size={13} />
+                    )}
+                    {analyzingVoice ? "Analizando voz…" : "Analizar voz"}
+                  </button>
+                </div>
+                {voiceAnalysis && (
+                  <div className="audio-panel-analysis">
+                    <div>
+                      Variación{" "}
+                      <strong>{voiceAnalysis.variationLu.toFixed(1)} LU</strong>{" "}
+                      · Recomendado{" "}
+                      <strong>
+                        {voiceLevelLabel(voiceAnalysis.suggestedPreset)}
+                      </strong>
+                    </div>
+                    <div>
+                      Voz {Math.round(voiceAnalysis.speechRatio * 100)}% ·
+                      ruido {voiceAnalysis.noiseFloorDbfs.toFixed(1)} dBFS
+                    </div>
+                    {voiceAnalysis.suggestedPreset !== voiceLeveling && (
+                      <button
+                        type="button"
+                        className="crop-adjust-link"
+                        onClick={() =>
+                          setVoiceLeveling(voiceAnalysis.suggestedPreset)
+                        }
+                      >
+                        Usar{" "}
+                        {voiceLevelLabel(voiceAnalysis.suggestedPreset)}
+                      </button>
+                    )}
+                  </div>
+                )}
+                <label className="settings-check audio-panel-check">
+                  <input
+                    type="checkbox"
+                    checked={voiceDenoise}
+                    disabled={!rnnoiseInstalled && !voiceDenoise}
+                    onChange={(event) => setVoiceDenoise(event.target.checked)}
+                  />
+                  <span>
+                    Limpiar ruido del micrófono con IA (RNNoise)
+                    {!rnnoiseInstalled && (
+                      <em className="field-inline-hint">
+                        {" "}
+                        · instala el modelo en Ajustes → Herramientas
+                      </em>
+                    )}
+                  </span>
+                </label>
+                <p className="queue-hint">
+                  Reduce las diferencias de volumen entre frases y también
+                  nivela la música. Se aplica al preparar este video.
+                </p>
               </section>
             )}
 
@@ -1952,6 +2123,25 @@ function hdrLabel(format?: string): string {
       return "Dolby Vision";
     default:
       return "HDR";
+  }
+}
+
+function voiceLevelLabel(preset: VoiceLevelPreset): string {
+  switch (preset) {
+    case "normalize":
+      return "Solo normalizar";
+    case "soft":
+      return "Suave";
+    case "balanced":
+      return "Equilibrado";
+    case "strong":
+      return "Fuerte";
+    case "music":
+      return "Música / ambiente";
+    case "auto":
+      return "Automático";
+    default:
+      return "Desactivado";
   }
 }
 

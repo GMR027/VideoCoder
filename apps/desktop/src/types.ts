@@ -23,6 +23,88 @@ export interface AiToolStatus {
   path: string | null;
   downloadMb: number;
 }
+
+export type Tool =
+  | "rnnoiseModel"
+  | "ytDlp"
+  | "visionRuntime"
+  | "plateCascade";
+
+export interface ToolStatus {
+  tool: Tool;
+  label: string;
+  description: string;
+  license: string;
+  version: string;
+  installed: boolean;
+  path: string | null;
+  downloadMb: number;
+}
+
+export interface ToolsInstallNote {
+  tool: Tool;
+  message: string;
+}
+
+export interface SceneCut {
+  timeSec: number;
+  score: number;
+}
+
+export interface SceneAnalysis {
+  durationSec: number;
+  startSec: number;
+  threshold: number;
+  minShotSec: number;
+  cuts: SceneCut[];
+}
+
+export interface ScenesProgress {
+  jobId: string;
+  progress: EncodeProgress;
+}
+
+export interface PlatformVideoInfo {
+  site: string;
+  title: string;
+  webpageUrl: string;
+  videoId: string | null;
+  formatId: string;
+  ext: string;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  filesizeBytes: number | null;
+  durationSec: number | null;
+  videoBitrateKbps: number | null;
+  audioBitrateKbps: number | null;
+  videoOnly: boolean;
+}
+
+export interface UploadValidationProgress {
+  jobId: string;
+  stage: "metadata" | "download" | "analyze";
+  percent: number | null;
+  message: string;
+}
+
+export interface UploadValidationResult {
+  score: number;
+  minScore: number;
+  maxScore: number;
+  frames: number;
+  elapsedSec: number;
+  analyzedDurationSec: number;
+  referenceWidth: number;
+  referenceHeight: number;
+  referenceFps: number;
+  referenceDurationSec: number;
+  platform: PlatformVideoInfo;
+  downloadedBytes: number;
+  note: string | null;
+}
 export type QualityMode = "ultra" | "max" | "balanced";
 export type QualityChoice = QualityMode | "archive";
 export type ArchiveCodec = "av1" | "hevc";
@@ -298,6 +380,8 @@ export interface Settings {
   enhance: EnhanceOptions;
   watermark: WatermarkSettings;
   voiceLeveling: VoiceLevelPreset;
+  /** Limpia ruido del micrófono con RNNoise en el Preparador. */
+  voiceDenoise?: boolean;
   stabilization: StabilizationSettings;
 }
 
@@ -353,6 +437,8 @@ export interface BatchJob {
   orientation: Orientation;
   inputPath?: string;
   fill?: FillMode;
+  cropFocus?: CropFocus | null;
+  isHdr?: boolean;
   trim?: TrimRange | null;
   stabilization?: StabilizationSettings;
   status: BatchJobStatus;
@@ -381,9 +467,11 @@ export interface QueueItem {
   platform: string;
   quality: QualityMode;
   fill: FillMode;
+  cropFocus?: CropFocus | null;
   orientation?: Orientation;
   trim?: TrimRange | null;
   voiceLeveling?: VoiceLevelPreset;
+  voiceDenoise?: boolean;
   voiceAnalysis?: VoiceLevelAnalysis | null;
   stabilization?: StabilizationSettings;
   stabilizationAnalysis?: StabilizationAnalysis | null;

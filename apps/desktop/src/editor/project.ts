@@ -1,4 +1,5 @@
 import { parseAnchor } from "./anchor";
+import { parseGraphicAnimations } from "./graphicAnimation";
 import type { MediaInfo } from "../types";
 import { fileName, newJobId } from "../lib/format";
 import {
@@ -13,6 +14,7 @@ import type {
   EditorAudioFx,
   EditorAudioTrack,
   EditorAudioTrackRole,
+  EditorChapter,
   EditorChromaKey,
   EditorClip,
   EditorColor,
@@ -26,6 +28,8 @@ import type {
   EditorProject,
   EditorSpeedKeyframe,
   ReframeAnalysis,
+  EditorSubtitleCue,
+  EditorSubtitleTrack,
   EditorTitleClip,
   EditorTransform,
   EditorTransformKeyframe,
@@ -128,6 +132,7 @@ export function defaultAudioFx(): EditorAudioFx {
   return {
     highpassHz: 0,
     denoiseDb: 0,
+    denoiseNeural: false,
     compressor: false,
     eqPreset: "flat",
     voiceLeveling: "off",
@@ -141,6 +146,7 @@ export function audioFxPreset(kind: "none" | "voice" | "ambient"): EditorAudioFx
     return {
       highpassHz: 90,
       denoiseDb: 12,
+      denoiseNeural: false,
       compressor: true,
       eqPreset: "voice",
       voiceLeveling: "off",
@@ -152,6 +158,7 @@ export function audioFxPreset(kind: "none" | "voice" | "ambient"): EditorAudioFx
     return {
       highpassHz: 60,
       denoiseDb: 6,
+      denoiseNeural: false,
       compressor: false,
       eqPreset: "flat",
       voiceLeveling: "off",
@@ -169,6 +176,7 @@ export function isAudioFxActive(fx: EditorAudioFx | null | undefined): boolean {
   return (
     fx.highpassHz > 0.001 ||
     fx.denoiseDb > 0.001 ||
+    Boolean(fx.denoiseNeural) ||
     fx.compressor ||
     fx.eqPreset !== "flat" ||
     (fx.voiceLeveling ?? "off") !== "off" ||
@@ -401,6 +409,7 @@ function parseColorLooks(value: unknown): EditorColorLook[] {
 export function defaultChromaKey(): EditorChromaKey {
   return {
     enabled: false,
+    auto: false,
     color: "#00ff00",
     similarity: 0.25,
     blend: 0.15,
@@ -422,6 +431,7 @@ export function normalizeChromaKey(value: unknown): EditorChromaKey {
       : fallback.color;
   return {
     enabled: Boolean(source.enabled),
+    auto: Boolean(source.auto),
     color,
     similarity: clamp(numberOr(source.similarity, fallback.similarity), 0.01, 1),
     blend: clamp(numberOr(source.blend, fallback.blend), 0, 1),
@@ -582,6 +592,7 @@ export function normalizeGraphic(
     fadeInSec: clamp(numberOr(source.fadeInSec, fallback.fadeInSec), 0, end - start),
     fadeOutSec: clamp(numberOr(source.fadeOutSec, fallback.fadeOutSec), 0, end - start),
     anchor: parseAnchor(source.anchor),
+    animations: parseGraphicAnimations(source.animations),
   };
 }
 
@@ -1433,6 +1444,8 @@ export function createDefaultProject(): EditorProject {
     titles: [],
     graphics: [],
     colorLooks: [],
+    chapters: [],
+    subtitles: [],
     updatedAt: Date.now(),
   };
 }
@@ -2222,7 +2235,43 @@ export function sliceProjectRange(
     })
     .filter((graphic): graphic is EditorGraphic => graphic !== null);
 
-  return { ...project, clips: normalizedClips, audioClips, titles, graphics };
+  const chapters: EditorChapter[] = project.chapters
+    .filter((chapter) => chapter.startSec >= start && chapter.startSec < end)
+    .map((chapter) => ({
+      ...chapter,
+      startSec: Math.max(0, chapter.startSec - start),
+    }))
+    .sort((left, right) => left.startSec - right.startSec);
+
+  const subtitles = project.subtitles
+    .map((track) => ({
+      ...track,
+      cues: track.cues
+        .map((cue) => {
+          const from = Math.max(cue.startSec, start);
+          const to = Math.min(cue.endSec, end);
+          if (to - from < 0.05) {
+            return null;
+          }
+          return {
+            ...cue,
+            startSec: from - start,
+            endSec: to - start,
+          };
+        })
+        .filter((cue): cue is EditorSubtitleCue => cue !== null),
+    }))
+    .filter((track) => track.cues.length > 0);
+
+  return {
+    ...project,
+    clips: normalizedClips,
+    audioClips,
+    titles,
+    graphics,
+    chapters,
+    subtitles,
+  };
 }
 
 export function rippleDeleteVideoClip(
@@ -2749,10 +2798,12 @@ export function normalizeProject(raw: unknown): EditorProject {
   const titles = parseTitles(source.titles);
   const graphics = parseGraphics(source.graphics);
   const colorLooks = parseColorLooks(source.colorLooks);
+  const chapters = parseChapters(source.chapters);
+  const subtitles = parseSubtitles(source.subtitles);
 
-  // Migración de esquemas anteriores: los campos nuevos (audio, retiming) se
-  // rellenan con valores por defecto al normalizar, de modo que los proyectos
-  // antiguos abren igual.
+  // Migración de esquemas anteriores: los campos nuevos (audio, retiming,
+  // capítulos, subtítulos) se rellenan con valores por defecto al normalizar,
+  // de modo que los proyectos antiguos abren igual.
   return {
     version: PROJECT_SCHEMA_VERSION,
     name: typeof source.name === "string" ? source.name : fallback.name,
@@ -2770,8 +2821,87 @@ export function normalizeProject(raw: unknown): EditorProject {
     titles,
     graphics,
     colorLooks,
+    chapters,
+    subtitles,
     updatedAt: numberOr(source.updatedAt, Date.now()),
   };
+}
+
+function parseChapters(value: unknown): EditorChapter[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter(
+      (entry): entry is Record<string, unknown> =>
+        Boolean(entry && typeof entry === "object"),
+    )
+    .map((entry, index) => {
+      const title =
+        typeof entry.title === "string" ? entry.title.trim() : "";
+      return {
+        id:
+          typeof entry.id === "string" && entry.id
+            ? entry.id
+            : `chapter-${index}`,
+        startSec: Math.max(0, numberOr(entry.startSec, 0)),
+        title: title || `Capítulo ${index + 1}`,
+      };
+    })
+    .sort((left, right) => left.startSec - right.startSec);
+}
+
+function parseSubtitleCues(value: unknown): EditorSubtitleCue[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter(
+      (entry): entry is Record<string, unknown> =>
+        Boolean(entry && typeof entry === "object"),
+    )
+    .map((entry) => ({
+      startSec: Math.max(0, numberOr(entry.startSec, 0)),
+      endSec: Math.max(0, numberOr(entry.endSec, 0)),
+      text: typeof entry.text === "string" ? entry.text : "",
+    }))
+    .filter(
+      (cue) =>
+        Number.isFinite(cue.startSec) &&
+        Number.isFinite(cue.endSec) &&
+        cue.endSec - cue.startSec > 0.01 &&
+        cue.text.trim().length > 0,
+    )
+    .sort((left, right) => left.startSec - right.startSec);
+}
+
+function parseSubtitles(value: unknown): EditorSubtitleTrack[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter(
+      (entry): entry is Record<string, unknown> =>
+        Boolean(entry && typeof entry === "object"),
+    )
+    .map((entry, index) => ({
+      id:
+        typeof entry.id === "string" && entry.id
+          ? entry.id
+          : `subtitle-${index}`,
+      name:
+        typeof entry.name === "string" && entry.name.trim()
+          ? entry.name.trim()
+          : `Subtítulos ${index + 1}`,
+      language:
+        typeof entry.language === "string" && entry.language.trim()
+          ? entry.language.trim()
+          : "und",
+      default: Boolean(entry.default),
+      forced: Boolean(entry.forced),
+      cues: parseSubtitleCues(entry.cues),
+    }))
+    .filter((track) => track.cues.length > 0);
 }
 
 function parseVideoTracks(
@@ -2878,6 +3008,7 @@ function parseAudioFx(value: unknown): EditorAudioFx {
   return {
     highpassHz: clamp(numberOr(source.highpassHz, 0), 0, 1000),
     denoiseDb: clamp(numberOr(source.denoiseDb, 0), 0, 40),
+    denoiseNeural: Boolean(source.denoiseNeural),
     compressor: Boolean(source.compressor),
     eqPreset,
     voiceLeveling,
