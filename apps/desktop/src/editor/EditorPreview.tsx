@@ -10,6 +10,16 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { mediaUrl } from "../lib/media";
+import {
+  ClipVideo,
+  HANDOFF_MS,
+  PooledAudio,
+  PooledVideo,
+  frameSerial,
+  mediaOf,
+  mediaTimeAt,
+  type PreviewMedia,
+} from "./PooledMedia";
 import type { EncoderPreference } from "../types";
 import type {
   EditorAsset,
@@ -114,6 +124,8 @@ type Props = {
   onPreviewResolutionChange: (resolution: PreviewResolution) => void;
   missing: Set<string>;
   previewError: string | null;
+  /** Se está arrastrando un borde en la timeline: los proxies esperan. */
+  trimming: boolean;
   onPlaybackBlocked: () => void;
   onPlaybackReady: () => void;
   onProxyPlay: () => void;
@@ -202,32 +214,6 @@ const DIRECT_PRESENTATION = (() => {
   }
 })();
 
-/** Contador de fotogramas presentados por cada video (requestVideoFrameCallback). */
-const frameSerials = new WeakMap<HTMLVideoElement, number>();
-const watchedVideos = new WeakSet<HTMLVideoElement>();
-
-type FrameCallbackVideo = HTMLVideoElement & {
-  requestVideoFrameCallback?: (callback: () => void) => number;
-};
-
-function watchFrames(video: HTMLVideoElement): void {
-  if (watchedVideos.has(video)) {
-    return;
-  }
-  watchedVideos.add(video);
-  const element = video as FrameCallbackVideo;
-  if (typeof element.requestVideoFrameCallback !== "function") {
-    return;
-  }
-  const onFrame = () => {
-    frameSerials.set(video, (frameSerials.get(video) ?? 0) + 1);
-    if (video.isConnected) {
-      element.requestVideoFrameCallback?.(onFrame);
-    }
-  };
-  element.requestVideoFrameCallback(onFrame);
-}
-
 function setMediaGain(
   media: HTMLMediaElement,
   gain: number,
@@ -304,6 +290,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       onPreviewResolutionChange,
       missing,
       previewError,
+      trimming,
       onPlaybackBlocked,
       onPlaybackReady,
       onProxyPlay,
@@ -360,16 +347,15 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     const proxyEntriesRef = useRef<
       Map<
         string,
-        { url: string; height: number; rangeKey: string; requestKey: string }
+        { media: PreviewMedia; path: string; height: number }
       >
     >(new Map());
     const proxyRequestsRef = useRef<Map<string, string>>(new Map());
     const proxyQueueRef = useRef<Promise<void>>(Promise.resolve());
     const proxyGenerationRef = useRef(0);
-    const proxyUrlsRef = useRef<Record<string, string>>({});
     const previewHeightRef = useRef(previewHeight);
     previewHeightRef.current = previewHeight;
-    const [proxyUrls, setProxyUrls] = useState<Record<string, string>>({});
+    const [proxies, setProxies] = useState<Record<string, PreviewMedia>>({});
     const [preparingProxy, setPreparingProxy] = useState(false);
     const [proxyError, setProxyError] = useState<string | null>(null);
     const [proxyReadyName, setProxyReadyName] = useState<string | null>(null);
@@ -479,7 +465,10 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     const lastLiveRef = useRef(0);
     const lastTickRef = useRef(0);
     const publishedTimesRef = useRef<number[]>([]);
-    const directClipIdRef = useRef<string | null>(null);
+    const directVideoRef = useRef<HTMLVideoElement | null>(null);
+    const directClearRef = useRef<number | null>(null);
+    /** Videos que ya se han pintado alguna vez (tienen un fotograma válido). */
+    const paintedVideosRef = useRef(new WeakSet<HTMLVideoElement>());
     const lastPaintRef = useRef<PaintRecord | null>(null);
     const paintingRef = useRef<PaintRecord | null>(null);
     const rafRef = useRef<number | null>(null);
@@ -660,16 +649,43 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           options?.height ?? previewHeightRef.current ?? AUTO_PREVIEW_HEIGHT;
         const generation = proxyGenerationRef.current;
         const duration = Math.max(0.1, clipSourceSpan(clip));
-        const rangeKey = `${clip.trimStartSec.toFixed(3)}:${duration.toFixed(3)}`;
-        const requestKey = `${height}:${rangeKey}`;
+        const requestKey = `${height}:${asset.path}:${clip.trimStartSec.toFixed(3)}:${duration.toFixed(3)}`;
+        const publish = () =>
+          setProxies(
+            Object.fromEntries(
+              [...proxyEntriesRef.current].map(([id, entry]) => [
+                id,
+                entry.media,
+              ]),
+            ),
+          );
+        // Sirve cualquier proxy del mismo archivo que ya cubra el tramo: al
+        // acortar o dividir un clip no hace falta generar ni cargar otro.
+        const covers = (entry: { media: PreviewMedia; path: string; height: number }) =>
+          entry.path === asset.path &&
+          entry.height === height &&
+          entry.media.startSec <= clip.trimStartSec + 0.005 &&
+          entry.media.startSec + entry.media.durationSec >=
+            clip.trimStartSec + duration - 0.005;
         const existing = proxyEntriesRef.current.get(clip.id);
-        if (existing?.requestKey === requestKey) {
+        if (existing && covers(existing)) {
+          proxyRequestsRef.current.delete(clip.id);
+          setPreparingProxy(proxyRequestsRef.current.size > 0);
           return;
         }
-        if (existing && existing.rangeKey !== rangeKey) {
+        const shared = [...proxyEntriesRef.current.values()].find(covers);
+        if (shared) {
+          proxyRequestsRef.current.delete(clip.id);
+          setPreparingProxy(proxyRequestsRef.current.size > 0);
+          proxyEntriesRef.current.set(clip.id, shared);
+          publish();
+          return;
+        }
+        if (existing && proactive) {
+          // El proxy se queda corto: el original cubre el tramo mientras se
+          // genera otro (el relevo conserva la imagen anterior hasta cargarlo).
           proxyEntriesRef.current.delete(clip.id);
-          delete proxyUrlsRef.current[clip.id];
-          setProxyUrls({ ...proxyUrlsRef.current });
+          publish();
         }
         if (proxyRequestsRef.current.get(clip.id) === requestKey) {
           return;
@@ -679,6 +695,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         setProxyError(null);
         const isCurrentTarget = () =>
           generation === proxyGenerationRef.current &&
+          proxyRequestsRef.current.get(clip.id) === requestKey &&
           (previewHeightRef.current === height ||
             (previewHeightRef.current === null && !proactive));
         const run = async () => {
@@ -695,15 +712,17 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             if (!isCurrentTarget()) {
               return;
             }
-            const url = mediaUrl(path);
             proxyEntriesRef.current.set(clip.id, {
-              url,
+              media: {
+                url: mediaUrl(path),
+                proxy: true,
+                startSec: clip.trimStartSec,
+                durationSec: duration,
+              },
+              path: asset.path,
               height,
-              rangeKey,
-              requestKey,
             });
-            proxyUrlsRef.current[clip.id] = url;
-            setProxyUrls({ ...proxyUrlsRef.current });
+            publish();
             if (!proactive) {
               setProxyReadyName(asset.name);
             }
@@ -732,8 +751,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       // Al cambiar la resolución de reproducción se regeneran los proxies
       // visibles para reproducir exactamente a la resolución elegida.
       proxyEntriesRef.current.clear();
-      proxyUrlsRef.current = {};
-      setProxyUrls({});
+      setProxies({});
     }, [previewHeight]);
 
     useEffect(() => {
@@ -767,7 +785,8 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         return;
       }
       if (video) {
-        record.videos.push([video, frameSerials.get(video) ?? -1]);
+        record.videos.push([video, frameSerial(video) ?? -1]);
+        paintedVideosRef.current.add(video);
       }
     };
 
@@ -885,7 +904,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             clip,
             elapsed,
             source === video ? video : undefined,
-            Boolean(proxyUrlsRef.current[clip.id]),
+            video ? (mediaOf(video)?.startSec ?? 0) : 0,
           ),
           trackerScratch,
           (tracker) => trackerMedia(clip, tracker),
@@ -1199,7 +1218,8 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         !asset ||
         asset.kind !== "video" ||
         !video ||
-        video.readyState < 2 ||
+        // Durante un salto el video ya visible conserva su último fotograma.
+        video.readyState < (video === directVideoRef.current ? 1 : 2) ||
         video.videoWidth <= 0 ||
         clip.trackers.length > 0 ||
         clip.chromaKey?.enabled ||
@@ -1266,7 +1286,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           video.style.objectFit = "";
         }
       }
-      directClipIdRef.current = direct ? direct.clip.id : null;
+      directVideoRef.current = direct ? direct.video : null;
       if (!direct) {
         return;
       }
@@ -1305,20 +1325,26 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       }
 
       const direct = findDirectClip(time);
+      const enteringDirect =
+        direct !== null && direct.video !== directVideoRef.current;
       applyDirect(direct);
-      if (direct) {
-        // El video se ve encima; el lienzo solo hace de fondo negro.
-        if (lastPaintRef.current?.signature !== "direct" || resized) {
-          context.setTransform(1, 0, 0, 1, 0, 0);
-          context.clearRect(0, 0, pixelWidth, pixelHeight);
-          lastPaintRef.current = {
-            at: performance.now(),
-            signature: "direct",
-            videos: [],
-            fallback: false,
-          };
-        }
+      if (direct && !enteringDirect) {
         return;
+      }
+      if (directClearRef.current !== null) {
+        window.clearTimeout(directClearRef.current);
+        directClearRef.current = null;
+      }
+      if (enteringDirect) {
+        // WebKit tarda unos fotogramas en pintar el video a tamaño completo.
+        // El lienzo muestra debajo la misma imagen y se vacía después.
+        opportunistic = false;
+        directClearRef.current = window.setTimeout(() => {
+          directClearRef.current = null;
+          context.setTransform(1, 0, 0, 1, 0, 0);
+          context.clearRect(0, 0, canvas.width, canvas.height);
+          lastPaintRef.current = null;
+        }, HANDOFF_MS);
       }
 
       const currentProject = projectRef.current;
@@ -1331,6 +1357,25 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       }
       const last = lastPaintRef.current;
       if (
+        !resized &&
+        last?.signature === signature &&
+        currentProject.clips.some((clip) => {
+          const video = isClipActive(clip, time)
+            ? videoRefs.current.get(clip.id)
+            : undefined;
+          return (
+            video !== undefined &&
+            video.seeking &&
+            video.readyState < 2 &&
+            paintedVideosRef.current.has(video)
+          );
+        })
+      ) {
+        // A mitad de un salto no hay fotograma: se deja el anterior en vez de
+        // enseñar la miniatura. `seeked` vuelve a pintar.
+        return;
+      }
+      if (
         opportunistic &&
         !resized &&
         last &&
@@ -1339,7 +1384,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
         now - last.at < 250 &&
         last.videos.every(
           ([video, serial]) =>
-            serial >= 0 && frameSerials.get(video) === serial,
+            serial >= 0 && frameSerial(video) === serial,
         ) &&
         !sceneAnimated(currentProject, time)
       ) {
@@ -1480,7 +1525,8 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       (
         time: number,
         isPlaying: boolean,
-        hardSeek = false,
+        /** `true`: alinear todo; un elemento: alinear solo ese. */
+        align: boolean | HTMLMediaElement = false,
       ): SyncStats => {
         const currentProject = projectRef.current;
         const stats: SyncStats = {
@@ -1502,21 +1548,17 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           const visible = Boolean(track && !track.hidden);
           const active =
             visible && time >= clip.startSec && time < clipEnd(clip);
-          const usingProxy = Boolean(proxyUrlsRef.current[clip.id]);
+          const hardSeek = align === true || align === video;
 
           if (active) {
             const elapsed = Math.max(0, time - clip.startSec);
             const sourceSpan = Math.max(0.01, clipSourceSpan(clip));
             const sourceOffset = sourceOffsetForClipElapsed(clip, elapsed);
-            const target = usingProxy
-              ? Math.max(0, Math.min(sourceSpan, sourceOffset))
-              : Math.max(
-                  clip.trimStartSec,
-                  Math.min(
-                    clip.trimEndSec,
-                    clip.trimStartSec + sourceOffset,
-                  ),
-                );
+            const target = mediaTimeAt(
+              video,
+              clip.trimStartSec +
+                Math.max(0, Math.min(sourceSpan, sourceOffset)),
+            );
             const drift = target - video.currentTime;
             const absDrift = Math.abs(drift);
             const baseRate = clipInstantSpeedAtElapsed(clip, elapsed);
@@ -1618,7 +1660,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               time > clip.startSec - 1 &&
               time < clip.startSec
             ) {
-              const leadTarget = usingProxy ? 0 : clip.trimStartSec;
+              const leadTarget = mediaTimeAt(video, clip.trimStartSec);
               if (
                 !video.seeking &&
                 Math.abs(video.currentTime - leadTarget) > 0.1
@@ -1663,6 +1705,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
             }
             continue;
           }
+          const hardSeek = align === true || align === video;
           const drift = Math.abs(target - video.currentTime);
           const moving =
             isPlaying && !isContentFrozen(tracker, sourceTime, asset.durationSec);
@@ -1697,6 +1740,7 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           if (!audio) {
             continue;
           }
+          const hardSeek = align === true || align === audio;
           const track = currentProject.audioTracks.find(
             (item) => item.id === clip.trackId,
           );
@@ -2070,6 +2114,10 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           cancelAnimationFrame(rafRef.current);
           rafRef.current = null;
         }
+        if (directClearRef.current !== null) {
+          window.clearTimeout(directClearRef.current);
+          directClearRef.current = null;
+        }
         for (const video of videoRefs.current.values()) {
           video.pause();
         }
@@ -2080,16 +2128,50 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
     }, []);
 
     const handleMediaReady = useCallback(
-      (event: React.SyntheticEvent<HTMLMediaElement>) => {
-        const source = event.currentTarget.getAttribute("src") ?? "";
-        if (source.toLowerCase().includes("previews")) {
+      (media: HTMLMediaElement, metadata: boolean) => {
+        if (media instanceof HTMLVideoElement && mediaOf(media)?.proxy) {
           onPlaybackReadyRef.current();
         }
         const time = internalTimeRef.current;
-        syncVideos(time, enginePlayingRef.current, enginePlayingRef.current);
+        const isPlaying = enginePlayingRef.current;
+        // Reproduciendo, solo se alinea el elemento recién cargado: mover los
+        // demás por cada evento daba un tirón en el video que se está viendo.
+        syncVideos(time, isPlaying, isPlaying && metadata ? media : false);
         drawRef.current(time);
       },
       [syncVideos],
+    );
+
+    /** Lleva al cabezal un video que aún no se ve; `true` si ya está. */
+    const alignHiddenVideo = useCallback(
+      (clipId: string, video: HTMLVideoElement): boolean => {
+        const clip = projectRef.current.clips.find(
+          (item) => item.id === clipId,
+        );
+        if (!clip) {
+          return true;
+        }
+        const elapsed = Math.max(
+          0,
+          Math.min(clipDuration(clip), internalTimeRef.current - clip.startSec),
+        );
+        const target = mediaTimeAt(
+          video,
+          Math.min(
+            clip.trimEndSec,
+            clip.trimStartSec + sourceOffsetForClipElapsed(clip, elapsed),
+          ),
+        );
+        const moving =
+          enginePlayingRef.current &&
+          isClipActive(clip, internalTimeRef.current);
+        if (Math.abs(target - video.currentTime) <= (moving ? 0.3 : 0.04)) {
+          return true;
+        }
+        video.currentTime = target + (moving ? 0.1 : 0);
+        return false;
+      },
+      [],
     );
 
     const hasActiveVideo = useMemo(
@@ -2238,21 +2320,31 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
       });
     }, [project.clips, project.videoTracks, poolTime]);
 
+    // Los proxies se piden cuando el recorte se queda quieto, no en cada paso
+    // del ratón: cada petición es una codificación y un video nuevo.
     useEffect(() => {
-      if (previewHeight == null) {
+      if (trimming) {
         return;
       }
-      for (const clip of previewClips) {
-        const asset = findAsset(project, clip.assetId);
-        if (!asset || asset.kind === "image" || missing.has(asset.id)) {
-          continue;
+      const timer = window.setTimeout(() => {
+        for (const clip of previewClips) {
+          const asset = findAsset(projectRef.current, clip.assetId);
+          if (!asset || asset.kind === "image" || missing.has(asset.id)) {
+            continue;
+          }
+          if (previewHeight != null) {
+            ensurePreviewProxy(clip, asset, {
+              height: previewHeight,
+              proactive: true,
+            });
+          } else if (proxyEntriesRef.current.has(clip.id)) {
+            // El original no se puede reproducir: su proxy sigue al recorte.
+            ensurePreviewProxy(clip, asset);
+          }
         }
-        ensurePreviewProxy(clip, asset, {
-          height: previewHeight,
-          proactive: true,
-        });
-      }
-    }, [ensurePreviewProxy, missing, previewClips, previewHeight, project]);
+      }, 200);
+      return () => window.clearTimeout(timer);
+    }, [ensurePreviewProxy, missing, previewClips, previewHeight, trimming]);
 
     const beginInteraction = (
       event: ReactPointerEvent<HTMLElement>,
@@ -2779,41 +2871,45 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
                   return null;
                 }
                 return (
-                  <video
-                    key={`${clip.id}-${proxyUrls[clip.id] ?? "source"}`}
-                    ref={(element) => {
-                      if (element) {
-                        videoRefs.current.set(clip.id, element);
-                        watchFrames(element);
-                      } else {
+                  <ClipVideo
+                    key={clip.id}
+                    media={
+                      proxies[clip.id] ?? {
+                        url: mediaUrl(asset.path),
+                        proxy: false,
+                        startSec: 0,
+                        durationSec: asset.durationSec,
+                      }
+                    }
+                    className="editor-stage-video"
+                    muted={clip.muted}
+                    onShow={(video, previous) => {
+                      videoRefs.current.set(clip.id, video);
+                      if (previous) {
+                        previous.pause();
+                        handleMediaReady(video, false);
+                      }
+                    }}
+                    onDetach={(video) => {
+                      if (videoRefs.current.get(clip.id) === video) {
                         videoRefs.current.delete(clip.id);
                       }
                     }}
-                    className="editor-stage-video"
-                    src={
-                      proxyUrls[clip.id] ?? mediaUrl(asset.path)
-                    }
-                    crossOrigin="anonymous"
-                    preload="auto"
-                    playsInline
-                    muted={clip.muted}
-                    onLoadedMetadata={handleMediaReady}
-                    onCanPlay={handleMediaReady}
-                    onSeeked={handleMediaReady}
-                    onError={(event) => {
-                      const video = event.currentTarget;
-                      const proxyUrl = proxyUrlsRef.current[clip.id];
-                      const currentSrc = video.getAttribute("src") ?? "";
-                      if (proxyUrl && currentSrc === proxyUrl) {
+                    onReady={handleMediaReady}
+                    onAlign={(video) => alignHiddenVideo(clip.id, video)}
+                    onError={(video, media, shown) => {
+                      if (media.proxy) {
                         onErrorRef.current(
                           `No se pudo reproducir el proxy de ${asset.name} (código ${
                             video.error?.code ?? "?"
                           }). Prueba con el reproductor del sistema.`,
                         );
-                      } else if (!proxyUrl) {
-                        onPlaybackBlockedRef.current();
-                        void ensurePreviewProxy(clip, asset);
+                        return;
                       }
+                      if (shown) {
+                        onPlaybackBlockedRef.current();
+                      }
+                      ensurePreviewProxy(clip, asset);
                     }}
                   />
                 );
@@ -3539,33 +3635,41 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
           {trackerVideos(previewClips, project.assets)
             .filter(({ asset }) => !missing.has(asset.id))
             .map(({ key, clip, asset }) => (
-              <video
-                key={`${key}-${proxyUrls[key] ?? "source"}`}
-                ref={(element) => {
-                  if (element) {
-                    videoRefs.current.set(key, element);
-                    watchFrames(element);
-                  } else {
+              <PooledVideo
+                key={`${key}-${proxies[key]?.url ?? "source"}`}
+                media={
+                  proxies[key] ?? {
+                    url: mediaUrl(asset.path),
+                    proxy: false,
+                    startSec: 0,
+                    durationSec: asset.durationSec,
+                  }
+                }
+                onAttach={(video) => videoRefs.current.set(key, video)}
+                onDetach={(video) => {
+                  if (videoRefs.current.get(key) === video) {
                     videoRefs.current.delete(key);
                   }
                 }}
                 className="editor-pool-video"
-                src={proxyUrls[key] ?? mediaUrl(asset.path)}
-                crossOrigin="anonymous"
-                preload="auto"
-                playsInline
                 muted
-                onLoadedMetadata={handleMediaReady}
-                onCanPlay={handleMediaReady}
-                onSeeked={handleMediaReady}
+                onLoadedMetadata={(event) =>
+                  handleMediaReady(event.currentTarget, true)
+                }
+                onCanPlay={(event) =>
+                  handleMediaReady(event.currentTarget, false)
+                }
+                onSeeked={(event) =>
+                  handleMediaReady(event.currentTarget, false)
+                }
                 onError={() => {
-                  if (proxyUrlsRef.current[key]) {
+                  if (proxies[key]) {
                     onErrorRef.current(
                       `No se pudo reproducir el proxy de ${asset.name}.`,
                     );
                     return;
                   }
-                  void ensurePreviewProxy(
+                  ensurePreviewProxy(
                     {
                       ...clip,
                       id: key,
@@ -3583,21 +3687,21 @@ export const EditorPreview = forwardRef<EditorPreviewHandle, Props>(
               return null;
             }
             return (
-              <audio
+              <PooledAudio
                 key={clip.id}
-                ref={(element) => {
-                  if (element) {
-                    audioRefs.current.set(clip.id, element);
-                  } else {
-                    audioRefs.current.delete(clip.id);
-                  }
-                }}
+                onAttach={(audio) => audioRefs.current.set(clip.id, audio)}
+                onDetach={() => audioRefs.current.delete(clip.id)}
                 className="editor-pool-audio"
                 src={mediaUrl(asset.path)}
-                preload="auto"
-                onLoadedMetadata={handleMediaReady}
-                onCanPlay={handleMediaReady}
-                onSeeked={handleMediaReady}
+                onLoadedMetadata={(event) =>
+                  handleMediaReady(event.currentTarget, true)
+                }
+                onCanPlay={(event) =>
+                  handleMediaReady(event.currentTarget, false)
+                }
+                onSeeked={(event) =>
+                  handleMediaReady(event.currentTarget, false)
+                }
                 onError={(event) => {
                   const audio = event.currentTarget;
                   const asset = findAsset(project, clip.assetId);

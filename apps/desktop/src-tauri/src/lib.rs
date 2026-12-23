@@ -7909,6 +7909,29 @@ fn kill_all_jobs(state: &AppState) {
     }
 }
 
+/// Sube el límite de archivos abiertos (1024 por defecto en Linux). Cada video
+/// del editor usa una docena de descriptores dentro del proceso web, que hereda
+/// este límite; al agotarlo WebKit aborta y la ventana se queda congelada.
+#[cfg(target_os = "linux")]
+fn raise_open_file_limit() {
+    const WANTED: libc::rlim_t = 16_384;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` es válido durante ambas llamadas.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        let target = WANTED.min(limit.rlim_max);
+        if limit.rlim_cur < target {
+            limit.rlim_cur = target;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 /// En Linux, pide a GStreamer/WebKit que prefiera los decodificadores por
 /// hardware (NVIDIA NVDEC y VA-API de AMD/Intel) cuando estén instalados.
 fn configure_media_acceleration() {
@@ -8422,6 +8445,8 @@ async fn validate_upload(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    raise_open_file_limit();
     configure_media_acceleration();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -8551,6 +8576,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raises_the_open_file_limit() {
+        super::raise_open_file_limit();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` es válido durante la llamada.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        assert!(limit.rlim_cur >= limit.rlim_max.min(16_384));
+    }
 
     #[test]
     fn codificaciones_identicas_se_reutilizan() {

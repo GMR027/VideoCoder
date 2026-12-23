@@ -100,13 +100,12 @@ export function shownSourceTime(
   clip: EditorClip,
   elapsed: number,
   video: HTMLVideoElement | undefined,
-  usingProxy: boolean,
+  /** Segundo del original en el que empieza el archivo que se reproduce. */
+  mediaStartSec: number,
 ): number {
   if (video && video.readyState >= 2) {
     // El elemento puede ir algo desfasado del cabezal: manda lo que se ve.
-    return usingProxy
-      ? clip.trimStartSec + video.currentTime
-      : video.currentTime;
+    return mediaStartSec + video.currentTime;
   }
   return clip.trimStartSec + sourceOffsetForClipElapsed(clip, elapsed);
 }

@@ -423,6 +423,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [trimClipId, setTrimClipId] = useState<string | null>(null);
+  const [timelineTrimming, setTimelineTrimming] = useState(false);
   const [sceneClipId, setSceneClipId] = useState<string | null>(null);
   const [libraryTrimAssetId, setLibraryTrimAssetId] = useState<string | null>(
     null,
@@ -1044,7 +1045,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
 
   const handlePlaybackReady = useCallback(() => {
     setPreviewError(null);
-    if (resumeAfterRecoveryRef.current || playingRef.current) {
+    // Solo reanuda tras un bloqueo. Si ya se está reproduciendo, reiniciar el
+    // motor con el tiempo de React (hasta 250 ms atrasado) daba un salto atrás.
+    if (resumeAfterRecoveryRef.current) {
       resumeAfterRecoveryRef.current = false;
       setPlaying(true);
       previewRef.current?.play(currentTimeRef.current);
@@ -4797,6 +4800,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           onEditCanvas={() => setCanvasOpen(true)}
           previewFocus={previewFocus}
           onTogglePreviewFocus={() => setPreviewFocus((value) => !value)}
+          trimming={timelineTrimming}
           onPlaybackBlocked={handlePlaybackBlocked}
           onPlaybackReady={handlePlaybackReady}
           onProxyPlay={handleProxyPlay}
@@ -4844,6 +4848,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         project={project}
         collapsed={timelineCollapsed}
         onToggleCollapsed={() => setTimelineCollapsed((value) => !value)}
+        onTrimmingChange={setTimelineTrimming}
         selectedClipId={selectedClipId}
         selectedAudioClipId={selectedAudioClipId}
         selectedTitleId={selectedTitleId}

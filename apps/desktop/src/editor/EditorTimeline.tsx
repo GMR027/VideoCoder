@@ -128,6 +128,8 @@ type Props = {
   ) => void;
   onToggleClipMuted: (clipId: string) => void;
   onZoomChange: (value: number) => void;
+  /** Se empieza o se termina de arrastrar un borde. */
+  onTrimmingChange: (trimming: boolean) => void;
 };
 
 export type OverlayPatch = {
@@ -254,6 +256,7 @@ export function EditorTimeline({
   onAudioFade,
   onToggleClipMuted,
   onZoomChange,
+  onTrimmingChange,
 }: Props) {
   const solidClips = clipLook.mode === "color";
   const lightClips = isLightColor(clipLook.color);
@@ -290,6 +293,10 @@ export function EditorTimeline({
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [trimmingId, setTrimmingId] = useState<string | null>(null);
   const [fadingId, setFadingId] = useState<string | null>(null);
+  const trimming = trimmingId !== null;
+  useEffect(() => {
+    onTrimmingChange(trimming);
+  }, [onTrimmingChange, trimming]);
   const [draggingAudioId, setDraggingAudioId] = useState<string | null>(
     null,
   );
