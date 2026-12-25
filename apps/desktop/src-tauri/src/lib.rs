@@ -1,3 +1,5 @@
+mod projects;
+
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -172,7 +174,12 @@ struct StickerInfo {
 
 #[tauri::command]
 fn list_builtin_stickers(app: AppHandle) -> Result<Vec<StickerInfo>, String> {
-    let directory = cache_dir(&app, "stickers")?;
+    ensure_builtin_stickers(&app)
+}
+
+/// Escribe en la caché los stickers integrados que falten.
+fn ensure_builtin_stickers(app: &AppHandle) -> Result<Vec<StickerInfo>, String> {
+    let directory = cache_dir(app, "stickers")?;
     let mut stickers = Vec::new();
     for sticker in builtin_stickers() {
         let path = directory.join(format!("{}.svg", sticker.id));
@@ -1184,7 +1191,7 @@ async fn sticker_convert_file(app: AppHandle, path: String) -> Result<String, St
         if !matches!(kind, StickerFileKind::Tgs | StickerFileKind::WebM) {
             return Ok(path);
         }
-        let directory = cache_dir(&app, "stickers-converted")?;
+        let directory = generated_dir(&app, "stickers")?;
         let key = artifact_key(&path, "webp")?;
         let output = directory.join(format!("{key}.webp"));
         if output.is_file() && fs::metadata(&output).map(|value| value.len()).unwrap_or(0) > 0 {
@@ -1803,6 +1810,19 @@ fn cache_dir(app: &AppHandle, subdir: &str) -> Result<PathBuf, String> {
         .path()
         .app_cache_dir()
         .map_err(|error| error.to_string())?
+        .join(subdir);
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    Ok(directory)
+}
+
+/// Archivos generados que un proyecto guardado puede usar: van con los datos de
+/// la app, no en la caché, para que limpiarla no rompa proyectos.
+fn generated_dir(app: &AppHandle, subdir: &str) -> Result<PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("generados")
         .join(subdir);
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     Ok(directory)
@@ -3019,7 +3039,7 @@ fn capture_frame_blocking(
     time_sec: f64,
     is_hdr: bool,
 ) -> Result<String, String> {
-    let directory = cache_dir(app, "frames")?;
+    let directory = generated_dir(app, "fotogramas")?;
     let time = if time_sec.is_finite() {
         time_sec.max(0.0)
     } else {
@@ -5241,17 +5261,7 @@ fn state_load_from_path(path: &Path) -> Result<Option<String>, String> {
 fn state_save_to_path(path: &Path, state: &str) -> Result<(), String> {
     // Valida el JSON antes de escribir para no corromper el estado.
     serde_json::from_str::<serde_json::Value>(state).map_err(|error| error.to_string())?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, state).map_err(|error| error.to_string())?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(temporary, path).map_err(|error| error.to_string())
+    projects::write_atomic(path, state)
 }
 
 #[tauri::command]
@@ -5265,52 +5275,6 @@ fn queue_load(app: AppHandle) -> Result<Option<String>, String> {
 #[tauri::command]
 fn queue_save(app: AppHandle, state: String) -> Result<(), String> {
     let Some(path) = queue_file_path(&app) else {
-        return Err("no se pudo resolver la carpeta de configuración".to_string());
-    };
-    state_save_to_path(&path, &state)
-}
-
-fn editor_file_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|directory| directory.join("editor.json"))
-}
-
-#[tauri::command]
-fn editor_load(app: AppHandle) -> Result<Option<String>, String> {
-    let Some(path) = editor_file_path(&app) else {
-        return Ok(None);
-    };
-    state_load_from_path(&path)
-}
-
-#[tauri::command]
-fn editor_save(app: AppHandle, state: String) -> Result<(), String> {
-    let Some(path) = editor_file_path(&app) else {
-        return Err("no se pudo resolver la carpeta de configuración".to_string());
-    };
-    state_save_to_path(&path, &state)
-}
-
-fn studio_file_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|directory| directory.join("studio.json"))
-}
-
-#[tauri::command]
-fn studio_load(app: AppHandle) -> Result<Option<String>, String> {
-    let Some(path) = studio_file_path(&app) else {
-        return Ok(None);
-    };
-    state_load_from_path(&path)
-}
-
-#[tauri::command]
-fn studio_save(app: AppHandle, state: String) -> Result<(), String> {
-    let Some(path) = studio_file_path(&app) else {
         return Err("no se pudo resolver la carpeta de configuración".to_string());
     };
     state_save_to_path(&path, &state)
@@ -8496,10 +8460,14 @@ pub fn run() {
             open_path,
             queue_load,
             queue_save,
-            editor_load,
-            editor_save,
-            studio_load,
-            studio_save,
+            projects::project_default_dir,
+            projects::project_save,
+            projects::project_open,
+            projects::project_relink,
+            projects::project_recents,
+            projects::project_recovery_save,
+            projects::project_recovery_take,
+            projects::project_recovery_discard,
             render_studio_preview,
             read_studio_preview,
             render_studio_handoff,

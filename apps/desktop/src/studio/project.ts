@@ -214,10 +214,12 @@ export function defaultStudioTrack(name = "Pista 1"): StudioTrack {
   };
 }
 
+export const DEFAULT_STUDIO_PROJECT_NAME = "Proyecto de audio";
+
 export function createDefaultStudioProject(): StudioProject {
   return {
     version: 2,
-    name: "Proyecto de audio",
+    name: DEFAULT_STUDIO_PROJECT_NAME,
     sampleRate: 48000,
     tracks: [defaultStudioTrack("Pista 1")],
     clips: [],

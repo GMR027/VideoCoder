@@ -1397,10 +1397,12 @@ export function uid(prefix: string): string {
   return `${prefix}-${newJobId()}`;
 }
 
+export const DEFAULT_PROJECT_NAME = "Proyecto sin título";
+
 export function createDefaultProject(): EditorProject {
   return {
     version: PROJECT_SCHEMA_VERSION,
-    name: "Proyecto sin título",
+    name: DEFAULT_PROJECT_NAME,
     canvas: { width: 1920, height: 1080, fps: 30, auto: true },
     videoTracks: [
       {

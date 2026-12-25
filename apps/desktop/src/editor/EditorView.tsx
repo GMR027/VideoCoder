@@ -79,6 +79,7 @@ import {
   MAX_TRANSITION_SEC,
   MIN_CLIP_SEC,
   MIN_TRANSITION_SEC,
+  DEFAULT_PROJECT_NAME,
   nextAudioTrackName,
   nextVideoTrackName,
   normalizeAudioClipTiming,
@@ -101,6 +102,12 @@ import {
   upsertTransformKeyframe,
 } from "./project";
 import { useEditorHistory } from "./useEditorHistory";
+import { useProjectFile } from "../lib/useProjectFile";
+import {
+  ProjectDialogs,
+  ProjectMenu,
+  ProjectRecoveryBanner,
+} from "../components/ProjectMenu";
 import { EditorLibrary } from "./EditorLibrary";
 import { EditorPreview, type EditorPreviewHandle } from "./EditorPreview";
 import { EditorInspector } from "./EditorInspector";
@@ -314,6 +321,9 @@ const EDITOR_SESSION_KEY = "vc-editor-session-v1";
 type EditorSession = {
   project: EditorProject;
   currentTime: number;
+  /** Archivo del proyecto, si ya se guardó. */
+  path: string | null;
+  dirty: boolean;
 };
 
 function loadEditorSession(): EditorSession | null {
@@ -330,6 +340,8 @@ function loadEditorSession(): EditorSession | null {
     return {
       project: normalizeProject(parsed.project),
       currentTime: Number.isFinite(time) ? Math.max(0, time) : 0,
+      path: typeof parsed.path === "string" ? parsed.path : null,
+      dirty: parsed.dirty !== false,
     };
   } catch {
     return null;
@@ -569,7 +581,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
   const [filmstrips, setFilmstrips] = useState<Record<string, string[]>>({});
   const [exportQueueOpen, setExportQueueOpen] = useState(false);
   const [exportPreview, setExportPreview] = useState<string | null>(null);
-  const [nameDraft, setNameDraft] = useState("Proyecto sin título");
+  const [nameDraft, setNameDraft] = useState(DEFAULT_PROJECT_NAME);
 
   const loadedRef = useRef(false);
   const selectedClipRef = useRef<string | null>(null);
@@ -3798,26 +3810,70 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [],
   );
 
+  /** Pone `next` como proyecto abierto y reinicia selección, marcas y cachés. */
+  const applyProject = useCallback(
+    (next: EditorProject, time = 0) => {
+      pausePlayback();
+      reset(next);
+      setNameDraft(next.name);
+      thumbAttemptedRef.current.clear();
+      waveformRequestedRef.current.clear();
+      filmstripRequestedRef.current.clear();
+      setThumbnails({});
+      setWaveforms({});
+      setFilmstrips({});
+      setMissing(new Set());
+      setPreviewError(null);
+      setInPoint(null);
+      setOutPoint(null);
+      setExportExtraAudioTrackIds([]);
+      const first = [...next.clips].sort(
+        (left, right) => left.startSec - right.startSec,
+      )[0];
+      setActiveTrackId(first?.trackId ?? next.videoTracks[0]?.id ?? "V1");
+      setActiveAudioTrackId(next.audioTracks[0]?.id ?? "A1");
+      setSelectedClipId(first?.id ?? null);
+      setSelectedAudioClipId(null);
+      setSelectedTitleId(null);
+      setSelectedGraphicId(null);
+      const start = Math.min(time, projectDuration(next));
+      currentTimeRef.current = start;
+      setCurrentTime(start);
+    },
+    [pausePlayback, reset],
+  );
+
+  const projectFile = useProjectFile<EditorProject>({
+    kind: "editor",
+    active,
+    loaded,
+    busy: importing,
+    project,
+    projectRef,
+    defaultName: DEFAULT_PROJECT_NAME,
+    createDefault: createDefaultProject,
+    normalize: normalizeProject,
+    apply: applyProject,
+    rename: (name) => update((current) => ({ ...current, name })),
+    onToast,
+  });
+  const { begin: beginProjectFile, checkRecovery } = projectFile;
+  const projectFileRef = useRef(projectFile);
+  projectFileRef.current = projectFile;
+
   // La app arranca con un proyecto en blanco en el Editor; solo se recupera
-  // el de esta misma sesión si la ventana se recarga.
+  // el de esta misma sesión si la ventana se recarga. Los cambios sin guardar
+  // de otra sesión se ofrecen con un aviso.
   useEffect(() => {
     const session = loadEditorSession();
     const next = session?.project ?? createDefaultProject();
-    reset(next);
-    setNameDraft(next.name);
+    applyProject(next, session?.currentTime ?? 0);
+    beginProjectFile(next, session?.path ?? null, session?.dirty ?? false);
+    if (!session) {
+      checkRecovery();
+    }
     setLoaded(true);
     loadedRef.current = true;
-    const first = [...next.clips].sort(
-      (left, right) => left.startSec - right.startSec,
-    )[0];
-    setActiveTrackId(first?.trackId ?? next.videoTracks[0]?.id ?? "V1");
-    setSelectedClipId(first?.id ?? null);
-    setSelectedAudioClipId(null);
-    setSelectedTitleId(null);
-    setSelectedGraphicId(null);
-    const time = Math.min(session?.currentTime ?? 0, projectDuration(next));
-    currentTimeRef.current = time;
-    setCurrentTime(time);
 
     const pending = pendingPathsRef.current.splice(0);
     if (pending.length > 0) {
@@ -3828,7 +3884,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     if (pendingAudio) {
       void applyStudioAudioRef.current(pendingAudio);
     }
-  }, [reset]);
+  }, [applyProject, beginProjectFile, checkRecovery]);
 
   // Guarda el proyecto de la sesión poco después de cada cambio, y también
   // al recargar o cerrar la ventana para no perder el último.
@@ -3842,10 +3898,12 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       saveEditorSession({
         project,
         currentTime: currentTimeRef.current,
+        path: projectFile.path,
+        dirty: projectFile.dirty,
       });
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [loaded, project]);
+  }, [loaded, project, projectFile.dirty, projectFile.path]);
   useEffect(() => {
     if (!loaded) {
       return;
@@ -3854,6 +3912,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       saveEditorSession({
         project: latestProjectRef.current,
         currentTime: currentTimeRef.current,
+        path: projectFileRef.current.path,
+        dirty: projectFileRef.current.dirty,
       });
     window.addEventListener("pagehide", flush);
     return () => {
@@ -4444,6 +4504,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         </div>
 
         <div className="editor-toolbar-actions">
+          <ProjectMenu file={projectFile} />
           <button
             type="button"
             className="secondary-button compact"
@@ -4777,6 +4838,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           </button>
         </div>
       </header>
+      <ProjectRecoveryBanner file={projectFile} />
 
       <div className="editor-main">
         {!leftSlot && libraryPanel}
@@ -5094,6 +5156,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         onOpenFolder={(path) => void openOutputFolder(path)}
         onPreview={(path) => setExportPreview(path)}
       />
+
+      <ProjectDialogs file={projectFile} />
 
       {exportPreview && (
         <VideoPreview

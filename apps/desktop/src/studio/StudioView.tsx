@@ -15,6 +15,12 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type { AudioFileInfo } from "../editor/types";
 import type { DonePayload, EncodeProgress, TrimRange } from "../types";
 import { fileName, formatTimecode, newJobId } from "../lib/format";
+import { useProjectFile } from "../lib/useProjectFile";
+import {
+  ProjectDialogs,
+  ProjectMenu,
+  ProjectRecoveryBanner,
+} from "../components/ProjectMenu";
 import {
   notifyLibraryChanged,
   type LibraryImportResult,
@@ -44,6 +50,7 @@ import {
   appendStartForTrack,
   clampSpeed,
   createDefaultStudioProject,
+  DEFAULT_STUDIO_PROJECT_NAME,
   defaultStudioTrack,
   findStudioAsset,
   findStudioClip,
@@ -52,6 +59,7 @@ import {
   makeStudioTrack,
   normalizeStudioClip,
   normalizeStudioMaster,
+  normalizeStudioProject,
   splitStudioClip,
   startForTrack,
   studioAssetFromFile,
@@ -232,7 +240,7 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
     const [mixError, setMixError] = useState<string | null>(null);
     const [loudness, setLoudness] = useState<AudioLoudness | null>(null);
     const [measuring, setMeasuring] = useState(false);
-    const [nameDraft, setNameDraft] = useState("Proyecto de audio");
+    const [nameDraft, setNameDraft] = useState(DEFAULT_STUDIO_PROJECT_NAME);
     const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
     const [levelDialog, setLevelDialog] = useState<{
       clipId: string | null;
@@ -803,7 +811,7 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
     );
 
     const commitName = useCallback(() => {
-      const next = nameDraft.trim() || "Proyecto de audio";
+      const next = nameDraft.trim() || DEFAULT_STUDIO_PROJECT_NAME;
       if (next !== projectRef.current.name) {
         update((state) => ({ ...state, name: next }));
       }
@@ -1579,15 +1587,48 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
       }
     }, [active, pausePlayback, stopAudition]);
 
-    // La app siempre arranca con un proyecto en blanco en Estudio: no se
-    // restaura el proyecto de la sesión anterior.
+    /** Pone `next` como proyecto abierto y reinicia selección y cachés. */
+    const applyProject = useCallback(
+      (next: StudioProject) => {
+        pausePlayback();
+        stopAudition();
+        reset(next);
+        setNameDraft(next.name);
+        setActiveTrackId(next.tracks[0]?.id ?? "");
+        setSelectedClipId(null);
+        setCurrentTime(0);
+        waveformRequestedRef.current.clear();
+        setWaveforms({});
+        setMissing(new Set());
+        setMixError(null);
+        setLoudness(null);
+      },
+      [pausePlayback, reset, stopAudition],
+    );
+
+    const projectFile = useProjectFile<StudioProject>({
+      kind: "studio",
+      active,
+      loaded,
+      busy: importing || recordOpen || exportState.status === "running",
+      project,
+      projectRef,
+      defaultName: DEFAULT_STUDIO_PROJECT_NAME,
+      createDefault: createDefaultStudioProject,
+      normalize: normalizeStudioProject,
+      apply: applyProject,
+      rename: (name) => update((state) => ({ ...state, name })),
+      onToast,
+    });
+    const { begin: beginProjectFile, checkRecovery } = projectFile;
+
+    // La app siempre arranca con un proyecto en blanco en Estudio; los cambios
+    // sin guardar de la sesión anterior se ofrecen con un aviso.
     useEffect(() => {
       const next = createDefaultStudioProject();
-      reset(next);
-      setNameDraft(next.name);
-      setActiveTrackId(next.tracks[0]?.id ?? "");
-      setSelectedClipId(null);
-      setCurrentTime(0);
+      applyProject(next);
+      beginProjectFile(next, null, false);
+      checkRecovery();
       setLoaded(true);
       loadedRef.current = true;
       onCountChange(next.clips.length);
@@ -1595,7 +1636,7 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
       if (pending.length > 0) {
         void importPathsRef.current(pending, true);
       }
-    }, [onCountChange, reset]);
+    }, [applyProject, beginProjectFile, checkRecovery, onCountChange]);
 
     useEffect(() => {
       if (!loaded) {
@@ -2049,6 +2090,7 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
           </div>
 
           <div className="studio-toolbar-actions">
+            <ProjectMenu file={projectFile} />
             <button
               type="button"
               className="icon-button"
@@ -2103,6 +2145,9 @@ export const StudioView = forwardRef<StudioViewHandle, Props>(
             </button>
           </div>
         </header>
+
+        <ProjectRecoveryBanner file={projectFile} />
+        <ProjectDialogs file={projectFile} />
 
         <StudioTimeline
           project={project}
