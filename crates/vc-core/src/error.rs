@@ -45,6 +45,9 @@ pub enum Error {
     #[error("encoder no disponible: {0}")]
     EncoderUnavailable(String),
 
+    #[error("cancelado")]
+    Cancelled,
+
     #[error("{0}")]
     Other(String),
 }

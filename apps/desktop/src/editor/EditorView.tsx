@@ -43,8 +43,7 @@ import type {
   BuiltinSticker,
   PreviewAcceleration,
   ReframeAnalysis,
-  VisionAnalysis,
-  VisionBox,
+  PrivacyZone,
   WaveformData,
 } from "./types";
 import {
@@ -162,7 +161,8 @@ import {
 import "./editor.css";
 
 import { useTracking } from "./useTracking";
-import { makeTracker } from "./tracking";
+import { ClipJobBar, useClipJob } from "./useClipJob";
+import { makeTracker, plainPoint } from "./tracking";
 
 type Props = {
   active: boolean;
@@ -1339,6 +1339,8 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     [update],
   );
 
+  const { job: clipJob, run: runClipJob, cancel: cancelClipJob } = useClipJob();
+
   const autoReframeSelectedClip = useCallback(
     async () => {
       const current = projectRef.current;
@@ -2508,122 +2510,48 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       return;
     }
     pausePlayback();
-    onToast("Detectando caras y matrículas con la visión local…");
     try {
-      const analysis = await invoke<VisionAnalysis>("analyze_vision", {
-        path: asset.path,
-        startSec: clip.trimStartSec,
-        durationSec: span,
-        fps: 4,
-        detectPlates: true,
-      });
-      const iou = (a: VisionBox, b: VisionBox) => {
-        const x0 = Math.max(a.x, b.x);
-        const y0 = Math.max(a.y, b.y);
-        const x1 = Math.min(a.x + a.w, b.x + b.w);
-        const y1 = Math.min(a.y + a.h, b.y + b.h);
-        const inter = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
-        const union = a.w * a.h + b.w * b.h - inter;
-        return union > 1e-7 ? inter / union : 0;
-      };
-      const pending: Array<{
-        kind: string;
-        lastTime: number;
-        lastBox: VisionBox;
-        samples: EditorTracker["samples"];
-      }> = [];
-      const frameInterval =
-        analysis.fps > 0 ? 1 / analysis.fps : 0.25;
-      for (const frame of analysis.frames) {
-        const boxes = [...frame.boxes]
-          .filter((box) => box.w * box.h >= 0.0006)
-          .sort((left, right) => right.w * right.h - left.w * left.h);
-        for (const box of boxes) {
-          const quad = [
-            box.x,
-            box.y,
-            box.x + box.w,
-            box.y,
-            box.x + box.w,
-            box.y + box.h,
-            box.x,
-            box.y + box.h,
-          ];
-          const sample = {
-            timeSec: frame.timeSec,
-            quad,
-            confidence: 1,
-            manual: false,
-          };
-          const matched = pending.find(
-            (entry) =>
-              entry.kind === box.kind &&
-              Math.abs(frame.timeSec - entry.lastTime) <= frameInterval * 3.5 &&
-              iou(entry.lastBox, box) >= 0.18,
-          );
-          if (matched) {
-            matched.samples.push(sample);
-            matched.lastBox = box;
-            matched.lastTime = frame.timeSec;
-          } else {
-            pending.push({
-              kind: box.kind,
-              lastTime: frame.timeSec,
-              lastBox: box,
-              samples: [sample],
-            });
-          }
-        }
-      }
-      const created: EditorTracker[] = [];
-      pending.forEach((entry, index) => {
-        const first = entry.samples[0].quad;
-        const corners = [
-          [first[0], first[1]],
-          [first[2], first[3]],
-          [first[4], first[5]],
-          [first[6], first[7]],
-        ];
-        const shape = {
-          kind: "rect" as const,
-          points: corners.map(([x, y]) => ({
-            x,
-            y,
-            inX: 0,
-            inY: 0,
-            outX: 0,
-            outY: 0,
-          })),
-        };
-        const tracker = makeTracker(
-          `privacy-${Date.now().toString(36)}-${index}`,
-          `${entry.kind === "plate" ? "Matrícula" : "Cara"} ${index + 1}`,
-          shape,
-        );
-        tracker.refQuad = first;
-        tracker.startSec = Math.max(
-          clip.trimStartSec,
-          entry.samples[0].timeSec,
-        );
-        tracker.endSec = Math.min(
-          clip.trimEndSec,
-          entry.samples[entry.samples.length - 1].timeSec + frameInterval,
-        );
-        tracker.samples = entry.samples;
-        tracker.content = {
-          ...tracker.content,
-          kind: "blur",
-          strength: 0.85,
-        };
-        tracker.feather = 6;
-        tracker.expand = 0.03;
-        tracker.opacity = 1;
-        created.push(tracker);
-      });
-      if (created.length === 0) {
-        onToast("No se detectaron caras ni matrículas con los ajustes actuales.");
+      const zones = await runClipJob<PrivacyZone[]>(
+        "Buscando caras y matrículas…",
+        "detect_privacy_zones",
+        {
+          path: asset.path,
+          startSec: clip.trimStartSec,
+          durationSec: span,
+        },
+      );
+      if (!zones) {
+        onToast("Detección cancelada.");
         return;
       }
+      if (zones.length === 0) {
+        onToast("No se detectaron caras ni matrículas en este clip.");
+        return;
+      }
+      const stamp = Date.now().toString(36);
+      const counts = { face: 0, plate: 0 };
+      const created = zones.map((zone, index): EditorTracker => {
+        counts[zone.kind] += 1;
+        const first = zone.samples[0].quad;
+        const points = [0, 1, 2, 3].map((corner) =>
+          plainPoint(first[corner * 2], first[corner * 2 + 1]),
+        );
+        const tracker = makeTracker(
+          `privacy-${stamp}-${index}`,
+          `${zone.kind === "plate" ? "Matrícula" : "Cara"} ${counts[zone.kind]}`,
+          { kind: zone.kind === "plate" ? "rect" : "ellipse", points },
+        );
+        return {
+          ...tracker,
+          startSec: zone.startSec,
+          endSec: zone.endSec,
+          samples: zone.samples,
+          content: { ...tracker.content, kind: "blur", strength: 0.85 },
+          feather: 6,
+          // La caja va de cejas a barbilla: el margen cubre toda la cabeza.
+          expand: zone.kind === "plate" ? 8 : 18,
+        };
+      });
       update((state) => ({
         ...state,
         clips: state.clips.map((item) =>
@@ -2632,17 +2560,20 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
             : item,
         ),
       }));
+      const doubtful = zones.filter((zone) => zone.doubtfulSec > 0.05);
       onToast(
         `${created.length} ${
           created.length === 1 ? "zona añadida" : "zonas añadidas"
-        } en Seguimiento. Revisa la vista previa antes de exportar.`,
+        } en Seguimiento. ${
+          doubtful.length > 0
+            ? `${doubtful.length} con tramos dudosos, en rojo en su barra: revísalos antes de exportar.`
+            : "Revisa el video completo antes de publicar: puede faltar alguna."
+        }`,
       );
     } catch (error) {
-      onToast(
-        `No se pudo detectar: ${String(error)}. Si falta Visión local, instálala en Ajustes → Herramientas.`,
-      );
+      onToast(`No se pudo detectar: ${String(error)}`);
     }
-  }, [onToast, pausePlayback, projectRef, update]);
+  }, [onToast, pausePlayback, projectRef, runClipJob, update]);
 
   const restoreFacesSelectedClip = useCallback(async () => {
     const current = projectRef.current;
@@ -4839,6 +4770,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         </div>
       </header>
       <ProjectRecoveryBanner file={projectFile} />
+      <ClipJobBar job={clipJob} onCancel={cancelClipJob} />
 
       <div className="editor-main">
         {!leftSlot && libraryPanel}

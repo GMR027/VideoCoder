@@ -480,22 +480,14 @@ export interface EditorTitleClip {
   anchorPath?: number[][];
 }
 
-export interface VisionBox {
-  kind: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-export interface VisionFrame {
-  timeSec: number;
-  boxes: VisionBox[];
-}
-
-export interface VisionAnalysis {
-  fps: number;
-  frames: VisionFrame[];
+/** Zona propuesta para tapar una cara o una matrícula. */
+export interface PrivacyZone {
+  kind: "face" | "plate";
+  startSec: number;
+  endSec: number;
+  samples: TrackerSample[];
+  /** Segundos sin detección ni seguimiento fiables. */
+  doubtfulSec: number;
 }
 
 export interface EditorChapter {

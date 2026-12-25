@@ -409,7 +409,9 @@ pub fn simplify_samples(samples: &[TrackSample], tolerance: f64) -> Vec<TrackSam
             let fits = samples[next].time_sec - a.time_sec <= 0.5
                 && samples[anchor + 1..next].iter().all(|sample| {
                     let t = (sample.time_sec - a.time_sec) / (b.time_sec - a.time_sec).max(1e-9);
+                    // Los tramos dudosos se conservan para poder mostrarlos.
                     !sample.manual
+                        && (sample.confidence < 0.5) == (a.confidence < 0.5)
                         && (0..8).all(|k| {
                             let value = a.quad[k] + (b.quad[k] - a.quad[k]) * t;
                             (value - sample.quad[k]).abs() <= tolerance

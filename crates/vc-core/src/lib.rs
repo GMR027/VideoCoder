@@ -109,7 +109,7 @@ pub use upload_check::{
     parse_ytdlp_metadata, parse_ytdlp_metadata_for_height, validate_publish_url,
 };
 pub use vision::{
-    VisionBox, VisionFrame, boxes_in_range, parse_worker_frames, WORKER_FILENAME as VISION_WORKER_FILENAME,
+    PrivacyZone, VisionBox, VisionFrame, VisionKind, VisionRequest, find_privacy_zones,
 };
 pub use stabilize::{
     ResolvedStabilization, STABILIZATION_CACHE_VERSION, StabilizationAnalysis,

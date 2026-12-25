@@ -175,10 +175,6 @@ pub fn vision_worker_path() -> Option<PathBuf> {
     vision_runtime_dir().map(|dir| dir.join(crate::vision::WORKER_FILENAME))
 }
 
-pub fn vision_lib_dir() -> Option<PathBuf> {
-    vision_runtime_dir().map(|dir| dir.join("lib"))
-}
-
 pub fn vision_plate_cascade() -> Option<PathBuf> {
     installed_path(Tool::PlateCascade)
 }

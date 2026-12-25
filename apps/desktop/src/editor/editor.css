@@ -7498,3 +7498,25 @@
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
+
+.clip-job {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.clip-job span {
+  flex: none;
+  min-width: 210px;
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-job progress {
+  flex: 1;
+  height: 6px;
+  accent-color: var(--success);
+}

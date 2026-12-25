@@ -2693,125 +2693,71 @@ fn suggest_auto_color_blocking(
     Ok(suggestion)
 }
 
-#[tauri::command]
-async fn analyze_reframe(
+/// Trabajo de un clip en curso: se cancela con `cancel_encode` y avisa del
+/// avance con `clip-job-progress`.
+#[derive(Clone)]
+struct ClipJob {
     app: AppHandle,
-    path: String,
-    start_sec: f64,
-    duration_sec: f64,
-) -> Result<ReframeAnalysis, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        analyze_reframe_blocking(&app, &path, start_sec, duration_sec)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    id: String,
+    cancelled: Arc<AtomicBool>,
+    pid: Arc<Mutex<Option<u32>>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VisionAnalysisPayload {
-    fps: f64,
-    frames: Vec<vc_core::VisionFrame>,
-}
-
-/// Ejecuta FFmpeg (fotogramas RGB pequeños) + worker de OpenCV para detectar
-/// caras y matrículas. Devuelve tiempos absolutos del archivo fuente.
-fn run_vision_frames(
-    path: &str,
-    start_sec: f64,
-    duration_sec: f64,
-    requested_fps: f64,
-    width: u32,
-    height: u32,
-    detect_plates: bool,
-) -> Result<VisionAnalysisPayload, String> {
-    let worker = vc_core::tools::vision_worker_path().ok_or_else(|| {
-        "Falta Visión local (OpenCV). Instálala en Ajustes → Herramientas.".to_string()
-    })?;
-    let lib_dir = vc_core::tools::vision_lib_dir()
-        .ok_or_else(|| "Falta el runtime de Visión local.".to_string())?;
-    let ffmpeg = vc_core::util::ffmpeg_bin()
-        .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
-    if !duration_sec.is_finite() || duration_sec <= 0.05 {
-        return Err("El tramo a analizar no es válido.".to_string());
+impl ClipJob {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
     }
-    let max_frames = 420.0;
-    let requested = if requested_fps.is_finite() && requested_fps > 0.0 {
-        requested_fps.clamp(1.0, 8.0)
-    } else {
-        3.0
+
+    /// Informa del avance (0–1) dentro de `from..to`, sin saturar la interfaz.
+    fn reporter(&self, from: f64, to: f64) -> impl FnMut(f64) + use<> {
+        let job = self.clone();
+        let mut last: Option<Instant> = None;
+        move |progress| {
+            if last.is_some_and(|time| time.elapsed() < Duration::from_millis(120)) {
+                return;
+            }
+            last = Some(Instant::now());
+            let _ = job.app.emit(
+                "clip-job-progress",
+                serde_json::json!({
+                    "jobId": job.id,
+                    "progress": from + (to - from) * progress.clamp(0.0, 1.0),
+                }),
+            );
+        }
+    }
+}
+
+const CLIP_JOB_CANCELLED: &str = "Trabajo cancelado.";
+
+fn clip_job_error(error: vc_core::Error) -> String {
+    match error {
+        vc_core::Error::Cancelled => CLIP_JOB_CANCELLED.to_string(),
+        other => truncate_error(&other.to_string(), 400),
+    }
+}
+
+async fn run_clip_job<T: Send + 'static>(
+    app: AppHandle,
+    job_id: String,
+    work: impl FnOnce(ClipJob) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let job = ClipJob {
+        app: app.clone(),
+        id: job_id.clone(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        pid: Arc::new(Mutex::new(None)),
     };
-    let fps = (requested.min(max_frames / duration_sec).max(0.25) * 100.0).round() / 100.0;
-    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-    if start_sec.is_finite() && start_sec > 0.0 {
-        args.extend(["-ss".into(), format!("{start_sec:.3}")]);
-    }
-    args.extend([
-        "-i".into(),
-        path.to_string(),
-        "-t".into(),
-        format!("{duration_sec:.3}"),
-        "-an".into(),
-        "-vf".into(),
-        format!("fps={fps},scale={width}:{height}:flags=fast_bilinear"),
-        "-f".into(),
-        "rawvideo".into(),
-        "-pix_fmt".into(),
-        "rgb24".into(),
-        "pipe:1".into(),
-    ]);
-    let extracted = Command::new(&ffmpeg)
-        .args(&args)
-        .output()
-        .map_err(|error| format!("No se pudieron extraer fotogramas: {error}"))?;
-    if !extracted.status.success() {
-        return Err(format!(
-            "FFmpeg falló al extraer fotogramas: {}",
-            truncate_error(String::from_utf8_lossy(&extracted.stderr).trim(), 240)
-        ));
-    }
-    let bytes = &extracted.stdout;
-    let frame_len = (width * height * 3) as usize;
-    let frame_count = bytes.len() / frame_len;
-    if frame_count == 0 {
-        return Ok(VisionAnalysisPayload {
-            fps,
-            frames: Vec::new(),
-        });
-    }
-    let mut command = Command::new("python3");
-    command
-        .arg(&worker)
-        .args(["--width", &width.to_string(), "--height", &height.to_string()])
-        .args(["--frames", &frame_count.to_string()])
-        .env("PYTHONPATH", &lib_dir);
-    if detect_plates && let Some(plate) = vc_core::tools::vision_plate_cascade() {
-        command.args(["--plates", &plate.to_string_lossy()]);
-    }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("No se pudo lanzar el detector local: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&bytes[..frame_count * frame_len])
-            .map_err(|error| error.to_string())?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "El detector local falló: {}",
-            truncate_error(String::from_utf8_lossy(&output.stderr).trim(), 300)
-        ));
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let frames = vc_core::vision::parse_worker_frames(&raw, start_sec, fps)
-        .map_err(|error| error.to_string())?;
-    Ok(VisionAnalysisPayload { fps, frames })
+    app.state::<AppState>().jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: job.pid.clone(),
+            cancelled: job.cancelled.clone(),
+        },
+    );
+    let result = tauri::async_runtime::spawn_blocking(move || work(job)).await;
+    app.state::<AppState>().jobs.lock().unwrap().remove(&job_id);
+    result.map_err(|error| error.to_string())?
 }
 
 #[derive(Clone, Serialize)]
@@ -2867,28 +2813,101 @@ async fn separate_stems(
     .map_err(|error| error.to_string())?
 }
 
-/// Detecta caras y (opcionalmente) matrículas en un tramo del video.
+/// Análisis de privacidad: suficiente para no perder una cara que pasa rápido.
+const PRIVACY_FPS: f64 = 8.0;
+/// Las caras lejanas necesitan resolución: en un 4K real, a 960 se encontraba
+/// una cuarta parte de lo que se encuentra a 1920.
+const PRIVACY_LONG_SIDE: u32 = 1920;
+
+/// Se borra al terminar, también si el trabajo falla o se cancela.
+struct TemporaryFile(Option<PathBuf>);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Zonas que cubren las caras y matrículas de un tramo.
 #[tauri::command]
-async fn analyze_vision(
+async fn detect_privacy_zones(
+    app: AppHandle,
+    job_id: String,
     path: String,
     start_sec: f64,
     duration_sec: f64,
-    fps: Option<f64>,
-    detect_plates: Option<bool>,
-) -> Result<VisionAnalysisPayload, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        run_vision_frames(
-            &path,
+) -> Result<Vec<vc_core::PrivacyZone>, String> {
+    run_clip_job(app, job_id, move |job| {
+        let info = probe_media_core(&path).map_err(|error| error.to_string())?;
+        let proxy = TemporaryFile(
+            (info.display_width.max(info.display_height) > PRIVACY_LONG_SIDE)
+                .then(|| cache_dir(&job.app, "vision"))
+                .transpose()?
+                .map(|dir| dir.join(format!("{}.mkv", sanitize_file_stem(&job.id)))),
+        );
+        // La copia empieza en 0; el original, en su propio tiempo.
+        let (follow_path, offset) = match &proxy.0 {
+            Some(file) => (file.to_string_lossy().to_string(), start_sec),
+            None => (path.clone(), 0.0),
+        };
+        let request = vc_core::VisionRequest {
+            proxy: proxy.0.as_deref(),
+            path: &path,
             start_sec,
             duration_sec,
-            fps.unwrap_or(3.0),
-            480,
-            270,
-            detect_plates.unwrap_or(false),
-        )
+            fps: PRIVACY_FPS,
+            long_side: PRIVACY_LONG_SIDE,
+            plates: true,
+        };
+        let cancelled = || job.is_cancelled();
+        let frames =
+            vc_core::vision::detect(&request, &info, &cancelled, &mut job.reporter(0.0, 0.8))
+                .map_err(clip_job_error)?;
+        let mut report = job.reporter(0.8, 1.0);
+        let mut done = 0.0;
+        let mut zones = vc_core::find_privacy_zones(
+            &frames,
+            start_sec,
+            start_sec + duration_sec,
+            PRIVACY_FPS,
+            &mut |area, from_sec, to_sec| {
+                // El número de seguimientos no se sabe antes: el avance frena
+                // al acercarse al final.
+                done += 1.0;
+                report(done / (done + 6.0));
+                if job.is_cancelled() {
+                    return Vec::new();
+                }
+                let (left, top) = (area.x, area.y);
+                let (right, bottom) = (area.x + area.w, area.y + area.h);
+                let request = TrackRequest {
+                    path: follow_path.clone(),
+                    outline: vec![[left, top], [right, top], [right, bottom], [left, bottom]],
+                    quad: [left, top, right, top, right, bottom, left, bottom],
+                    mode: Default::default(),
+                    from_sec: from_sec - offset,
+                    to_sec: to_sec - offset,
+                };
+                let mut samples = track_video(&request, &cancelled, &mut |_, _| {})
+                    .map(|outcome| outcome.samples)
+                    .unwrap_or_default();
+                for sample in &mut samples {
+                    sample.time_sec += offset;
+                }
+                samples
+            },
+        );
+        if job.is_cancelled() {
+            return Err(CLIP_JOB_CANCELLED.to_string());
+        }
+        for zone in &mut zones {
+            zone.samples = simplify_samples(&zone.samples, TRACKING_TOLERANCE);
+        }
+        Ok(zones)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 /// Procesa un video mejorando las zonas de rostro detectadas (experimental).
@@ -2901,10 +2920,8 @@ async fn enhance_faces(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let source = probe_media_core(&input).map_err(|error| error.to_string())?;
-        let worker = vc_core::tools::vision_worker_path()
-            .ok_or_else(|| "Falta Visión local. Instálala en Ajustes → Herramientas.".to_string())?;
-        let lib_dir = vc_core::tools::vision_lib_dir()
-            .ok_or_else(|| "Falta el runtime de Visión local.".to_string())?;
+        let runtime = vc_core::vision::VisionRuntime::locate()
+            .map_err(|error| error.to_string())?;
         let ffmpeg = vc_core::util::ffmpeg_bin()
             .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
         let width = (source.display_width.max(2) / 2) * 2;
@@ -2936,10 +2953,9 @@ async fn enhance_faces(
             .spawn()
             .map_err(|error| format!("No se pudo decodificar el video: {error}"))?;
         let decode_stdout = decode.stdout.take().ok_or("FFmpeg no expuso el video.")?;
-        let mut worker_child = Command::new("python3")
-            .arg(&worker)
-            .args(["--mode", "enhance", "--width", &width.to_string(), "--height", &height.to_string(), "--strength", &strength.to_string()])
-            .env("PYTHONPATH", &lib_dir)
+        let mut worker_child = runtime
+            .command(width, height)
+            .args(["--mode", "enhance", "--strength", &strength.to_string()])
             .stdin(Stdio::from(decode_stdout))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2980,6 +2996,20 @@ async fn enhance_faces(
     .map_err(|error| error.to_string())?
 }
 
+#[tauri::command]
+async fn analyze_reframe(
+    app: AppHandle,
+    path: String,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<ReframeAnalysis, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_reframe_blocking(&app, &path, start_sec, duration_sec)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn analyze_reframe_blocking(
     app: &AppHandle,
     path: &str,
@@ -3000,14 +3030,26 @@ fn analyze_reframe_blocking(
         return Ok(cached);
     }
     let analysis = if ai_ready {
-        match run_vision_frames(path, start_sec, duration_sec, 2.0, 480, 270, false) {
+        let detected = probe_media_core(path).and_then(|info| {
+            let request = vc_core::VisionRequest {
+                path,
+                start_sec,
+                duration_sec,
+                fps: 2.0,
+                long_side: 960,
+                plates: false,
+                proxy: None,
+            };
+            vc_core::vision::detect(&request, &info, &|| false, &mut |_| {})
+        });
+        match detected {
             Ok(detected) => {
                 let mut samples: Vec<vc_core::ReframeSample> = Vec::new();
-                for frame in &detected.frames {
+                for frame in &detected {
                     let Some(best) = frame
                         .boxes
                         .iter()
-                        .filter(|item| item.kind == "face")
+                        .filter(|item| item.kind == vc_core::VisionKind::Face)
                         .max_by(|left, right| left.area().total_cmp(&right.area()))
                     else {
                         continue;
@@ -3028,7 +3070,7 @@ fn analyze_reframe_blocking(
                         duration_sec: if duration_sec.is_finite() && duration_sec > 0.0 {
                             duration_sec
                         } else {
-                            detected.frames.last().map(|frame| frame.time_sec - start_sec).unwrap_or(0.0)
+                            detected.last().map(|frame| frame.time_sec - start_sec).unwrap_or(0.0)
                         },
                         samples,
                     }
@@ -8573,7 +8615,7 @@ pub fn run() {
             render_audio_preview,
             capture_frame,
             analyze_reframe,
-            analyze_vision,
+            detect_privacy_zones,
             separate_stems,
             enhance_faces,
             track_zone,
