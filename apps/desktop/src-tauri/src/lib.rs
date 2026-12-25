@@ -2765,10 +2765,9 @@ async fn run_clip_job<T: Send + 'static>(
 struct StemsPayload {
     vocals_path: String,
     instrumental_path: String,
-    note: String,
 }
 
-/// Separa voz e instrumental por matriz estéreo (mid/side) a WAV 48 kHz.
+/// Separa el centro (donde suele ir la voz) del resto, en WAV a 48 kHz.
 #[tauri::command]
 async fn separate_stems(
     app: AppHandle,
@@ -2781,32 +2780,15 @@ async fn separate_stems(
         if !Path::new(&input).is_file() {
             return Err("El archivo de audio ya no existe.".to_string());
         }
-        let base = app
-            .path()
-            .app_data_dir()
-            .or_else(|_| app.path().app_cache_dir())
-            .map_err(|error| error.to_string())?
-            .join("stems");
-        fs::create_dir_all(&base).map_err(|error| error.to_string())?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|value| value.as_millis())
-            .unwrap_or(0);
-        let stem = format!("{}-{}", sanitize_file_stem(&job_id), stamp);
-        let vocals = base.join(format!("{stem}-voz.wav"));
-        let instrumental = base.join(format!("{stem}-instrumental.wav"));
-        vc_core::separate_stems(
-            &input,
-            start_sec,
-            duration_sec,
-            &vocals,
-            &instrumental,
-        )
-        .map_err(|error| error.to_string())?;
+        let base = generated_dir(&app, "stems")?;
+        let stem = sanitize_file_stem(&job_id);
+        let vocals = base.join(format!("{stem}-centro.wav"));
+        let instrumental = base.join(format!("{stem}-sin-centro.wav"));
+        vc_core::separate_stems(&input, start_sec, duration_sec, &vocals, &instrumental)
+            .map_err(|error| error.to_string())?;
         Ok(StemsPayload {
             vocals_path: vocals.to_string_lossy().to_string(),
             instrumental_path: instrumental.to_string_lossy().to_string(),
-            note: "Separación estéreo (voz central e instrumental). Funciona mejor con voz centrada y audio estéreo.".to_string(),
         })
     })
     .await

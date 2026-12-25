@@ -2418,17 +2418,16 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     const clip = clipId ? findAudioClip(current, clipId) : null;
     const asset = clip ? findAsset(current, clip.assetId) : null;
     if (!clip || !asset || asset.kind !== "audio") {
-      onToast("Selecciona un clip de audio externo para separar voz y música.");
+      onToast("Selecciona un clip de audio externo para separar su centro.");
       return;
     }
     const span = Math.max(0.1, clip.trimEndSec - clip.trimStartSec);
-    onToast("Separando voz e instrumental…");
+    onToast("Separando el centro de la mezcla…");
     try {
       const jobId = newJobId();
       const result = await invoke<{
         vocalsPath: string;
         instrumentalPath: string;
-        note: string;
       }>("separate_stems", {
         jobId,
         input: asset.path,
@@ -2450,7 +2449,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         const base = `stem-${Date.now().toString(36)}`;
         const vocalTrack: EditorAudioTrack = {
           id: `${base}-voz`,
-          name: "Voz separada",
+          name: "Centro (voz)",
           volume: 1,
           muted: false,
           role: "voz",
@@ -2458,7 +2457,7 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         };
         const instTrack: EditorAudioTrack = {
           id: `${base}-inst`,
-          name: "Instrumental",
+          name: "Sin centro (música)",
           volume: 1,
           muted: false,
           role: "musica",
@@ -2466,11 +2465,11 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
         };
         const vocalAsset = {
           ...audioAssetFromFile(vocalsInfo),
-          name: "Voz separada",
+          name: "Centro (voz)",
         };
         const instAsset = {
           ...audioAssetFromFile(instInfo),
-          name: "Instrumental",
+          name: "Sin centro (música)",
         };
         const vocalClip = makeAudioClip(
           vocalAsset,
@@ -2507,7 +2506,9 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       if (createdId) {
         setSelectedAudioClipId(createdId);
       }
-      onToast(result.note);
+      onToast(
+        "Listo: dos pistas nuevas y el clip original silenciado. Escucha el resultado: solo separa bien si la voz está centrada.",
+      );
     } catch (error) {
       onToast(`No se pudo separar el audio: ${String(error)}`);
     }

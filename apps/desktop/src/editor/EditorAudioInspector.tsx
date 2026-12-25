@@ -145,7 +145,7 @@ export function EditorAudioInspector({
           <>
             {onSeparateStems && (
               <div className="inspector-section">
-                <div className="inspector-section-title">Separar voz y música</div>
+                <div className="inspector-section-title">Separar centro y lados</div>
                 <button
                   type="button"
                   className="secondary-button compact"
@@ -161,12 +161,13 @@ export function EditorAudioInspector({
                 >
                   {stemsBusy
                     ? "Separando…"
-                    : "Separar en pistas de voz e instrumental"}
+                    : "Realzar centro / Quitar centro"}
                 </button>
                 <div className="field-note">
-                  Crea dos pistas nuevas (voz e instrumental) y silencia este
-                  clip. Separación estéreo por mid/side: funciona mejor con voz
-                  centrada en audio estéreo.
+                  Crea dos pistas, una con lo que suena en el centro (casi
+                  siempre la voz) y otra con el resto, y silencia este clip. No
+                  reconoce voces: el bajo y la batería centrados se van con
+                  ella. Necesita audio estéreo.
                 </div>
               </div>
             )}
