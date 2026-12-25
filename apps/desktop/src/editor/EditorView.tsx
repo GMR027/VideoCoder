@@ -163,7 +163,7 @@ import "./editor.css";
 
 import { useTracking } from "./useTracking";
 import { ClipJobBar, useClipJob } from "./useClipJob";
-import { makeTracker, plainPoint } from "./tracking";
+import { makeTracker, plainPoint, shiftClipSource } from "./tracking";
 
 type Props = {
   active: boolean;
@@ -2604,40 +2604,60 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
     const clip = clipId ? findClip(current, clipId) : null;
     const asset = clip ? findAsset(current, clip.assetId) : null;
     if (!clip || !asset || asset.kind !== "video") {
-      onToast("Selecciona un clip de video para mejorar sus rostros.");
+      onToast("Selecciona un clip de video para realzar sus caras.");
       return;
     }
     if (trackIsLocked(current, clip.trackId)) {
       onToast("La capa está bloqueada. Desbloquéala para modificar el clip.");
       return;
     }
-    onToast("Mejorando rostros con la visión local (puede tardar)…");
     try {
-      const jobId = newJobId();
-      const outputPath = await invoke<string>("enhance_faces", {
-        jobId,
-        input: asset.path,
-        strength: 0.55,
-      });
+      const result = await runClipJob<{ path: string; startSec: number }>(
+        "Realzando detalle en caras…",
+        "enhance_faces",
+        {
+          input: asset.path,
+          startSec: clip.trimStartSec,
+          durationSec: clipSourceSpan(clip),
+          strength: 0.55,
+        },
+      );
+      if (!result) {
+        onToast("Realce cancelado. El clip no cambió.");
+        return;
+      }
       const info = await invoke<MediaInfo>("probe_media", {
-        path: outputPath,
+        path: result.path,
       });
       const nextAsset = assetFromMedia(info);
-      nextAsset.name = `${asset.name} · caras mejoradas`;
+      nextAsset.name = `${asset.name} · caras realzadas`;
+      const target = findClip(projectRef.current, clip.id);
+      if (
+        !target ||
+        target.assetId !== asset.id ||
+        target.trimStartSec < result.startSec - 0.01 ||
+        target.trimEndSec > result.startSec + info.durationSec + 0.05
+      ) {
+        onToast("El clip cambió mientras se procesaba. Vuelve a intentarlo.");
+        return;
+      }
       update((state) => ({
         ...state,
         assets: [...state.assets, nextAsset],
         clips: state.clips.map((item) =>
-          item.id === clip.id ? { ...item, assetId: nextAsset.id } : item,
+          item.id === clip.id
+            ? {
+                ...shiftClipSource(item, -result.startSec, info.durationSec),
+                assetId: nextAsset.id,
+              }
+            : item,
         ),
       }));
-      onToast("Rostros mejorados y clip actualizado. Se aplicó un filtro local suave (experimental).");
+      onToast("Detalle de caras realzado. Deshacer recupera el clip original.");
     } catch (error) {
-      onToast(
-        `No se pudieron mejorar las caras: ${String(error)}. Si falta Visión local, instálala en Ajustes → Herramientas.`,
-      );
+      onToast(`No se pudo realzar las caras: ${String(error)}`);
     }
-  }, [onToast, projectRef, update]);
+  }, [onToast, projectRef, runClipJob, update]);
 
   const freezeSelectedFrame = useCallback(
     async (durationSec: number) => {

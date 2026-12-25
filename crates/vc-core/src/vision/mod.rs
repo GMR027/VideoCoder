@@ -5,10 +5,12 @@
 //! va dentro de la app. FFmpeg entrega los fotogramas por tubería, así que la
 //! memoria no depende de la duración.
 
+mod enhance;
 mod privacy;
 
 pub use privacy::{Follow, PrivacyZone, find_privacy_zones};
 pub(crate) use privacy::{Track, link};
+pub use enhance::{EnhanceRequest, enhance_faces};
 
 use crate::error::{Error, Result};
 use crate::probe::MediaInfo;

@@ -1594,15 +1594,14 @@ export function EditorInspector({
               {asset?.kind === "video" && onRestoreFaces && (
                 <InspectorSection
                   id="facerestore"
-                  title="Restaurar caras (experimental)"
+                  title="Realzar detalle en caras"
                   layout={clipLayout}
                 >
                   <div className="inspector-info-box">
                     <span>
-                      Detecta rostros y aplica una mejora local de detalle y
-                      contraste. Es experimental: no inventa identidades, pero
-                      puede suavizar la piel o cambiar el aspecto de caras
-                      pequeñas. Se procesa el video completo del clip y tarda.
+                      Aumenta el contraste fino dentro de cada cara. No
+                      reconstruye rostros borrosos ni de baja resolución. Crea
+                      una copia solo del tramo usado; el original no cambia.
                     </span>
                   </div>
                   <div className="inspector-button-row">
@@ -1619,7 +1618,7 @@ export function EditorInspector({
                         }
                       }}
                     >
-                      {faceBusy ? "Mejorando…" : "Mejorar caras"}
+                      {faceBusy ? "Realzando…" : "Realzar detalle en caras"}
                     </button>
                   </div>
                 </InspectorSection>

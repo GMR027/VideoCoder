@@ -683,6 +683,33 @@ export function normalizeTrackers(value: unknown): EditorTracker[] {
   });
 }
 
+/** Pasa un clip a otro archivo cuyo tiempo va desplazado `delta` segundos. */
+export function shiftClipSource(
+  clip: EditorClip,
+  delta: number,
+  durationSec: number,
+): EditorClip {
+  const trimStartSec = Math.max(0, clip.trimStartSec + delta);
+  return {
+    ...clip,
+    trimStartSec,
+    trimEndSec: Math.min(durationSec, clip.trimEndSec + delta),
+    trackers: clip.trackers.map((tracker) => ({
+      ...tracker,
+      startSec: Math.max(0, tracker.startSec + delta),
+      endSec: tracker.endSec + delta,
+      samples: tracker.samples.map((sample) => ({
+        ...sample,
+        timeSec: sample.timeSec + delta,
+      })),
+      content: {
+        ...tracker.content,
+        anchorSec: tracker.content.anchorSec + delta,
+      },
+    })),
+  };
+}
+
 /**
  * Del fotograma original (0–1) al lienzo (0–1), siguiendo el mismo orden que
  * la vista previa y la exportación: recorte, espejo, giro, encaje y

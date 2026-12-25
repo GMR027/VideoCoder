@@ -2894,90 +2894,55 @@ async fn detect_privacy_zones(
     .await
 }
 
-/// Procesa un video mejorando las zonas de rostro detectadas (experimental).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnhancedClip {
+    path: String,
+    /// Instante del archivo original en el que empieza el nuevo.
+    start_sec: f64,
+}
+
+/// Metraje de más por cada lado, para poder alargar el clip o poner transición.
+const ENHANCE_HANDLE_SEC: f64 = 1.0;
+
+/// Copia del tramo usado con más detalle en las caras.
 #[tauri::command]
 async fn enhance_faces(
     app: AppHandle,
     job_id: String,
     input: String,
+    start_sec: f64,
+    duration_sec: f64,
     strength: Option<f64>,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let source = probe_media_core(&input).map_err(|error| error.to_string())?;
-        let runtime = vc_core::vision::VisionRuntime::locate()
-            .map_err(|error| error.to_string())?;
-        let ffmpeg = vc_core::util::ffmpeg_bin()
-            .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
-        let width = (source.display_width.max(2) / 2) * 2;
-        let height = (source.display_height.max(2) / 2) * 2;
-        let fps = if source.video.fps > 0.0 {
-            source.video.fps
-        } else {
-            30.0
-        };
-        let base = app
-            .path()
-            .app_data_dir()
-            .or_else(|_| app.path().app_cache_dir())
-            .map_err(|error| error.to_string())?
-            .join("rostros");
-        fs::create_dir_all(&base).map_err(|error| error.to_string())?;
-        let output = base.join(format!("{}-caras.mp4", sanitize_file_stem(&job_id)));
-        let strength = strength.unwrap_or(0.55).clamp(0.1, 1.0);
-        let decode_args = [
-            "-hide_banner", "-loglevel", "error", "-i", &input, "-an",
-            "-vf", &format!("scale={width}:{height}"),
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-        ];
-        let mut decode = Command::new(&ffmpeg)
-            .args(decode_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("No se pudo decodificar el video: {error}"))?;
-        let decode_stdout = decode.stdout.take().ok_or("FFmpeg no expuso el video.")?;
-        let mut worker_child = runtime
-            .command(width, height)
-            .args(["--mode", "enhance", "--strength", &strength.to_string()])
-            .stdin(Stdio::from(decode_stdout))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("No se pudo lanzar el mejorador de rostros: {error}"))?;
-        let worker_stdout = worker_child.stdout.take().ok_or("El mejorador no expuso el video.")?;
-        let fps_arg = format!("{fps:.6}");
-        let encode_args = [
-            "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "rawvideo", "-pix_fmt", "rgb24",
-            "-s", &format!("{width}x{height}"), "-r", &fps_arg, "-i", "pipe:0",
-            "-i", &input,
-            "-map", "0:v:0", "-map", "1:a?",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "copy", "-shortest",
-            &output.to_string_lossy(),
-        ];
-        let mut encode = Command::new(&ffmpeg)
-            .args(encode_args)
-            .stdin(Stdio::from(worker_stdout))
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("No se pudo codificar el resultado: {error}"))?;
-        let encode_status = encode.wait().map_err(|error| error.to_string())?;
-        let worker_output = worker_child.wait_with_output().map_err(|error| error.to_string())?;
-        let decode_status = decode.wait().map_err(|error| error.to_string())?;
-        if !decode_status.success() || !worker_output.status.success() || !encode_status.success() {
-            let _ = fs::remove_file(&output);
-            return Err(format!(
-                "No se pudo mejorar las caras: {}",
-                truncate_error(String::from_utf8_lossy(&worker_output.stderr).trim(), 240)
-            ));
+) -> Result<EnhancedClip, String> {
+    run_clip_job(app, job_id, move |job| {
+        let info = probe_media_core(&input).map_err(|error| error.to_string())?;
+        let from = (start_sec - ENHANCE_HANDLE_SEC).max(0.0);
+        let mut to = start_sec + duration_sec + ENHANCE_HANDLE_SEC;
+        if info.duration_sec > 0.0 {
+            to = to.min(info.duration_sec);
         }
-        Ok(output.to_string_lossy().to_string())
+        let output = generated_dir(&job.app, "rostros")?
+            .join(format!("{}-caras.mp4", sanitize_file_stem(&job.id)));
+        vc_core::vision::enhance_faces(
+            &vc_core::vision::EnhanceRequest {
+                path: &input,
+                start_sec: from,
+                duration_sec: to - from,
+                strength: strength.unwrap_or(0.55),
+            },
+            &info,
+            &output,
+            &|| job.is_cancelled(),
+            &mut job.reporter(0.0, 1.0),
+        )
+        .map_err(clip_job_error)?;
+        Ok(EnhancedClip {
+            path: output.to_string_lossy().to_string(),
+            start_sec: from,
+        })
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 /// Lo que cuesta calcular del auto-reframe; el recorrido se planifica aparte
