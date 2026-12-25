@@ -1,86 +1,34 @@
-import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import type { AiTool, AiToolStatus, EnhanceOptions } from "../types";
+import type { EnhanceOptions } from "../types";
+import { useToolsStatus } from "../lib/tools";
 
 type Props = {
   enhance: EnhanceOptions;
   onChange: (enhance: EnhanceOptions) => void;
 };
 
-/** IA local: estado y descarga de Real-ESRGAN y RIFE, y sus opciones. */
+/** Opciones de la IA local. Los modelos se descargan en Herramientas. */
 export function AiToolsPanel({ enhance, onChange }: Props) {
-  const [tools, setTools] = useState<AiToolStatus[]>([]);
-  const [installing, setInstalling] = useState<AiTool | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-
-  const refresh = useCallback(() => {
-    invoke<AiToolStatus[]>("ai_tools_status")
-      .then(setTools)
-      .catch(() => setTools([]));
-  }, []);
-
-  useEffect(() => {
-    refresh();
-    const unlisten = listen<{ tool: AiTool; message: string }>(
-      "ai-install-note",
-      (event) => setMessage(event.payload.message),
-    );
-    return () => {
-      void unlisten.then((stop) => stop());
-    };
-  }, [refresh]);
-
-  const install = async (tool: AiTool) => {
-    setInstalling(tool);
-    setMessage(null);
-    try {
-      await invoke<string>("ai_install", { tool });
-      setMessage("Instalado y verificado.");
-    } catch (error) {
-      setMessage(String(error));
-    } finally {
-      setInstalling(null);
-      refresh();
-    }
-  };
-
-  const status = (tool: AiTool) => tools.find((item) => item.tool === tool);
-  const upscale = status("upscale");
-  const interpolate = status("interpolate");
+  const { loaded, aiStatusFor } = useToolsStatus();
+  const upscale = aiStatusFor("upscale");
+  const interpolate = aiStatusFor("interpolate");
   // Solo aparece con GPU NVIDIA: TensorRT/CUDA, más rápido que Vulkan.
-  const nvidia = status("nvidia");
+  const nvidia = aiStatusFor("nvidia");
   const nvidiaReady = nvidia?.installed ?? false;
+  const missing = !nvidiaReady && (!upscale?.installed || !interpolate?.installed);
 
   return (
     <div className="settings-ai">
-      {[upscale, interpolate, nvidia].map(
-        (item) =>
-          item && (
-            <div className="field-row" key={item.tool}>
-              <span>
-                {item.label}
-                {item.installed ? " · instalado" : ` · ${item.downloadMb} MB`}
-              </span>
-              {!item.installed && (
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={installing !== null}
-                  onClick={() => void install(item.tool)}
-                >
-                  {installing === item.tool ? "Descargando…" : "Descargar"}
-                </button>
-              )}
-            </div>
-          ),
+      {loaded && missing && (
+        <div className="settings-encoders">
+          Las opciones desactivadas necesitan su modelo: descárgalo en
+          Herramientas.
+        </div>
       )}
-      {message && <div className="settings-encoders">{message}</div>}
       {nvidia && (
         <div className="settings-encoders">
           {nvidiaReady
             ? "GPU NVIDIA: la IA usa TensorRT (o CUDA) en memoria; la primera vez prepara el motor y tarda unos minutos más."
-            : "GPU NVIDIA detectada: la aceleración TensorRT/CUDA es varias veces más rápida que Vulkan. Necesita Python 3 con venv y unos 3 GB."}
+            : "GPU NVIDIA detectada: la aceleración TensorRT/CUDA es varias veces más rápida que Vulkan. Descárgala en Herramientas (unos 3 GB)."}
         </div>
       )}
       <label className="settings-check">

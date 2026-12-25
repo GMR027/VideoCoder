@@ -637,7 +637,7 @@ export function SettingsPanel({
 
               <SettingsSection
                 title="Herramientas"
-                description="Modelos y utilidades que se descargan bajo demanda y se verifican con SHA-256."
+                description="Modelos y utilidades que se descargan solo si los necesitas. Aquí también se desinstalan."
               >
                 <ToolsPanel />
               </SettingsSection>

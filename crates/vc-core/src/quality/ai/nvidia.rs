@@ -12,7 +12,9 @@
 //! Modelos: Real-ESRGAN x4plus exportado 1:1 a ONNX (entrada dinámica) y RIFE
 //! v4.25 de vs-mlrt (variante v2, entrada `[N, 7, H, W]`). Ambos con SHA-256.
 
-use super::models::{GpuVendor, InstallStep, detect_gpu_vendor, models_root, sha256_file};
+use super::models::{
+    GpuVendor, InstallStep, detect_gpu_vendor, download_step, models_root, verify_download,
+};
 use super::pipeline::AiPrepass;
 use crate::error::{Error, Result};
 use crate::probe::MediaInfo;
@@ -114,6 +116,7 @@ pub fn install_steps(dir: &Path) -> Vec<InstallStep> {
             program: "python3",
             args: vec!["-m".into(), "venv".into(), venv],
             message: "Creando el entorno de IA para NVIDIA…".to_string(),
+            download: None,
         },
         InstallStep {
             program: "sh",
@@ -126,6 +129,7 @@ pub fn install_steps(dir: &Path) -> Vec<InstallStep> {
                 ),
             ],
             message: "Descargando ONNX Runtime con CUDA y cuDNN (~2 GB)…".to_string(),
+            download: None,
         },
         InstallStep {
             program: "sh",
@@ -138,25 +142,16 @@ pub fn install_steps(dir: &Path) -> Vec<InstallStep> {
                 ),
             ],
             message: "Descargando TensorRT (opcional, ~1 GB)…".to_string(),
+            download: None,
         },
     ];
     for model in [ESRGAN_MODEL, RIFE_MODEL] {
-        steps.push(InstallStep {
-            program: "curl",
-            args: vec![
-                "-fL".into(),
-                "--retry".into(),
-                "3".into(),
-                "-o".into(),
-                dir.join(model.download).to_string_lossy().to_string(),
-                model.url.into(),
-            ],
-            message: format!(
-                "Descargando {} ({:.0} MB)…",
-                model.file,
-                model.bytes as f64 / 1_048_576.0
-            ),
-        });
+        steps.push(download_step(
+            model.file,
+            model.url,
+            model.bytes,
+            &dir.join(model.download),
+        ));
     }
     if let Some(member) = RIFE_MODEL.member {
         steps.push(InstallStep {
@@ -172,6 +167,7 @@ pub fn install_steps(dir: &Path) -> Vec<InstallStep> {
                 model_path(dir, &RIFE_MODEL).to_string_lossy().to_string(),
             ],
             message: "Extrayendo RIFE…".to_string(),
+            download: None,
         });
     }
     steps
@@ -189,14 +185,8 @@ pub fn install(run: &mut dyn FnMut(&InstallStep) -> Result<()>) -> Result<PathBu
             run(step)?;
             for model in [ESRGAN_MODEL, RIFE_MODEL] {
                 let path = dir.join(model.download);
-                let is_download = step.program == "curl"
-                    && step.args.iter().any(|arg| Path::new(arg) == path);
-                if is_download && sha256_file(&path)? != model.sha256 {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(Error::Other(format!(
-                        "La descarga de {} no coincide con la firma esperada (SHA-256); se descartó.",
-                        model.file
-                    )));
+                if step.download.as_ref().is_some_and(|(target, _)| *target == path) {
+                    verify_download(model.file, &path, model.sha256)?;
                 }
             }
         }

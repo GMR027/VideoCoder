@@ -4016,3 +4016,20 @@ input:focus-visible,
 .audio-panel .queue-hint {
   margin-top: 8px;
 }
+
+.tools-row-main {
+  flex: 1;
+}
+
+.tools-row-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.tools-progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 5px;
+  accent-color: #7fe0a0;
+}

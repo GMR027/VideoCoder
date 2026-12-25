@@ -2514,74 +2514,148 @@ fn tools_status() -> Vec<vc_core::tools::ToolStatus> {
     vc_core::tools::status()
 }
 
-/// Descarga e instala una herramienta verificada con SHA-256. Emite
-/// `tools-install-note` con el avance.
+/// Ejecuta un paso de instalación con avance y cancelación. Va en su propio
+/// grupo de procesos para detener también a los hijos (p. ej. pip).
+fn run_install_step(
+    step: &vc_core::tools::InstallStep,
+    cancelled: &AtomicBool,
+    on_progress: &mut dyn FnMut(Option<f64>),
+) -> vc_core::Result<()> {
+    let failure = |message: String| vc_core::Error::Other(message);
+    on_progress(step.download.as_ref().map(|_| 0.0));
+    let mut command = Command::new(step.program);
+    command
+        .args(&step.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| failure(format!("{}: {error}", step.program)))?;
+    let mut stderr = child.stderr.take();
+    let errors = thread::spawn(move || {
+        let mut output = Vec::new();
+        if let Some(stderr) = stderr.as_mut() {
+            let _ = stderr.read_to_end(&mut output);
+        }
+        String::from_utf8_lossy(&output).trim().to_string()
+    });
+    let status = loop {
+        if cancelled.load(Ordering::SeqCst) {
+            #[cfg(unix)]
+            // SAFETY: el grupo es el del proceso recién lanzado, aún sin recoger.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failure("Instalación cancelada.".to_string()));
+        }
+        if let Some(status) = child.try_wait().map_err(|error| failure(error.to_string()))? {
+            break status;
+        }
+        if let Some((path, bytes)) = &step.download {
+            let done = fs::metadata(path).map(|value| value.len()).unwrap_or(0);
+            on_progress(Some((done as f64 / (*bytes).max(1) as f64).min(1.0)));
+        }
+        thread::sleep(Duration::from_millis(150));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    // La última línea de curl y pip es la que explica el fallo.
+    let detail = errors.join().unwrap_or_default();
+    let last = detail.lines().last().unwrap_or("").trim();
+    Err(failure(if last.is_empty() {
+        format!("{} no pudo terminar.", step.program)
+    } else {
+        truncate_error(last, 240)
+    }))
+}
+
+/// Instala con `install`, emitiendo `tools-progress`. Se cancela con
+/// `cancel_encode(job_id)`.
+async fn install_with_progress<T: Serialize + Copy + Send + 'static>(
+    app: AppHandle,
+    job_id: String,
+    tool: T,
+    install: fn(
+        T,
+        &mut dyn FnMut(&vc_core::tools::InstallStep) -> vc_core::Result<()>,
+    ) -> vc_core::Result<PathBuf>,
+) -> Result<String, String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    app.state::<AppState>().jobs.lock().unwrap().insert(
+        job_id.clone(),
+        JobHandle {
+            pid: Arc::new(Mutex::new(None)),
+            cancelled: cancelled.clone(),
+        },
+    );
+    let worker_app = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        install(tool, &mut |step| {
+            run_install_step(step, &cancelled, &mut |progress| {
+                let _ = worker_app.emit(
+                    "tools-progress",
+                    serde_json::json!({
+                        "tool": tool,
+                        "message": step.message,
+                        "progress": progress,
+                    }),
+                );
+            })
+        })
+    })
+    .await;
+    app.state::<AppState>().jobs.lock().unwrap().remove(&job_id);
+    result
+        .map_err(|error| error.to_string())?
+        .map(|path| path.to_string_lossy().to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// Descarga e instala una herramienta verificada con SHA-256.
 #[tauri::command]
 async fn tools_install(
     app: AppHandle,
+    job_id: String,
     tool: vc_core::tools::Tool,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut run = |step: &vc_core::tools::InstallStep| -> vc_core::Result<()> {
-            let _ = app.emit(
-                "tools-install-note",
-                serde_json::json!({ "tool": tool, "message": step.message }),
-            );
-            let output = Command::new(step.program)
-                .args(&step.args)
-                .output()
-                .map_err(|error| {
-                    vc_core::Error::Other(format!("{}: {error}", step.program))
-                })?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                Err(vc_core::Error::Other(truncate_error(
-                    String::from_utf8_lossy(&output.stderr).trim(),
-                    240,
-                )))
-            }
-        };
-        vc_core::tools::install_package(tool, &mut run)
-            .map(|path| path.to_string_lossy().to_string())
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    install_with_progress(app, job_id, tool, vc_core::tools::install_package).await
 }
 
-/// Descarga e instala una herramienta de IA (verificada con SHA-256). Emite
-/// `ai-install-note` con el avance.
+#[tauri::command]
+async fn tools_uninstall(tool: vc_core::tools::Tool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || vc_core::tools::uninstall(tool))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+/// Descarga e instala una herramienta de IA para GPU.
 #[tauri::command]
 async fn ai_install(
     app: AppHandle,
+    job_id: String,
     tool: vc_core::quality::ai::AiTool,
 ) -> Result<String, String> {
+    install_with_progress(app, job_id, tool, vc_core::quality::ai::install_package).await
+}
+
+#[tauri::command]
+async fn ai_uninstall(tool: vc_core::quality::ai::AiTool) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut run = |step: &vc_core::quality::ai::InstallStep| -> vc_core::Result<()> {
-            let _ = app.emit(
-                "ai-install-note",
-                serde_json::json!({ "tool": tool, "message": step.message }),
-            );
-            let output = Command::new(step.program)
-                .args(&step.args)
-                .output()
-                .map_err(|error| vc_core::Error::Other(format!("{}: {error}", step.program)))?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                Err(vc_core::Error::Other(truncate_error(
-                    String::from_utf8_lossy(&output.stderr).trim(),
-                    240,
-                )))
-            }
-        };
-        vc_core::quality::ai::install_package(tool, &mut run)
-            .map(|path| path.to_string_lossy().to_string())
-            .map_err(|error| error.to_string())
+        vc_core::quality::ai::models::uninstall(tool)
     })
     .await
     .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -8435,8 +8509,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ai_tools_status,
             ai_install,
+            ai_uninstall,
             tools_status,
             tools_install,
+            tools_uninstall,
             media_base_url,
             probe_media,
             probe_audio,
@@ -8544,6 +8620,44 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn instalar_informa_del_avance_y_se_cancela_con_sus_hijos() {
+        let dir = std::env::temp_dir().join(format!("vc-paso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("descarga");
+        let step = |script: &str| vc_core::tools::InstallStep {
+            program: "sh",
+            args: vec!["-c".into(), script.into(), "sh".into(), file.to_string_lossy().into()],
+            message: String::new(),
+            download: Some((file.clone(), 100)),
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        run_install_step(&step("head -c 50 /dev/zero > \"$1\"; sleep 0.4"), &cancelled, &mut |value| {
+            seen.push(value.unwrap())
+        })
+        .unwrap();
+        assert!(seen.contains(&0.5), "{seen:?}");
+        let error = run_install_step(&step("echo uno >&2; echo dos >&2; exit 3"), &cancelled, &mut |_| {})
+            .unwrap_err();
+        assert!(error.to_string().contains("dos"));
+        // El hijo escribiría el archivo si sobreviviera a la cancelación.
+        let late = dir.join("tarde");
+        let started = Instant::now();
+        let script = format!("(sleep 0.6; touch '{}') & wait", late.display());
+        let result = run_install_step(&step(&script), &cancelled, &mut |_| {
+            if started.elapsed() > Duration::from_millis(200) {
+                cancelled.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(result.is_err());
+        thread::sleep(Duration::from_millis(700));
+        assert!(!late.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -101,7 +101,7 @@ pub use scene::{
     normalize_min_shot, normalize_threshold, parse_scdet_output,
 };
 pub use tools::{
-    Tool, ToolPackage, ToolStatus, build_download_args, install_package as install_tool_package,
+    Tool, ToolPackage, ToolStatus, install_package as install_tool_package,
     rnnoise_model_path, status as tools_status, ytdlp_path,
 };
 pub use upload_check::{

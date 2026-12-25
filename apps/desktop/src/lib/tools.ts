@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { Tool, ToolStatus } from "../types";
+import type { AiTool, AiToolStatus, Tool, ToolStatus } from "../types";
 
 const TOOLS_CHANGED = "vc-tools-changed";
 
@@ -12,18 +12,18 @@ export function notifyToolsChanged() {
 /** Estado compartido de las herramientas descargables (Ajustes → Herramientas). */
 export function useToolsStatus() {
   const [tools, setTools] = useState<ToolStatus[]>([]);
+  const [aiTools, setAiTools] = useState<AiToolStatus[]>([]);
   const [loaded, setLoaded] = useState(false);
 
   const refresh = useCallback(() => {
-    invoke<ToolStatus[]>("tools_status")
-      .then((status) => {
-        setTools(status);
-        setLoaded(true);
-      })
-      .catch(() => {
-        setTools([]);
-        setLoaded(true);
-      });
+    void Promise.all([
+      invoke<ToolStatus[]>("tools_status").catch(() => []),
+      invoke<AiToolStatus[]>("ai_tools_status").catch(() => []),
+    ]).then(([nextTools, nextAiTools]) => {
+      setTools(nextTools);
+      setAiTools(nextAiTools);
+      setLoaded(true);
+    });
   }, []);
 
   useEffect(() => {
@@ -37,12 +37,18 @@ export function useToolsStatus() {
     (tool: Tool) => tools.find((item) => item.tool === tool) ?? null,
     [tools],
   );
+  const aiStatusFor = useCallback(
+    (tool: AiTool) => aiTools.find((item) => item.tool === tool) ?? null,
+    [aiTools],
+  );
 
   return {
     tools,
+    aiTools,
     loaded,
     refresh,
     statusFor,
+    aiStatusFor,
     rnnoiseInstalled: statusFor("rnnoiseModel")?.installed ?? false,
     ytdlpInstalled: statusFor("ytDlp")?.installed ?? false,
   };

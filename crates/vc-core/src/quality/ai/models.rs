@@ -87,12 +87,15 @@ pub fn tool_dir(tool: AiTool) -> PathBuf {
     if tool == AiTool::Nvidia {
         return super::nvidia::runtime_dir();
     }
-    let package = package(tool);
-    let name = match tool {
+    models_root().join(format!("{}-{}", slug(tool), package(tool).version))
+}
+
+fn slug(tool: AiTool) -> &'static str {
+    match tool {
         AiTool::Upscale => "realesrgan",
-        AiTool::Interpolate | AiTool::Nvidia => "rife",
-    };
-    models_root().join(format!("{name}-{}", package.version))
+        AiTool::Interpolate => "rife",
+        AiTool::Nvidia => "nvidia",
+    }
 }
 
 /// Binario instalado por la app o, si no, el del PATH.
@@ -171,6 +174,12 @@ pub struct AiToolStatus {
     pub installed: bool,
     pub path: Option<String>,
     pub download_mb: f64,
+    /// Espacio de lo que instaló VC; 0 si no hay nada que desinstalar.
+    pub disk_mb: f64,
+}
+
+fn disk_mb(tool: AiTool) -> f64 {
+    megabytes(installed_dirs(tool).iter().map(|dir| directory_bytes(dir)).sum())
 }
 
 pub fn ai_status() -> Vec<AiToolStatus> {
@@ -183,7 +192,8 @@ pub fn ai_status() -> Vec<AiToolStatus> {
                 label: package.label.to_string(),
                 installed: path.is_some(),
                 path: path.map(|path| path.to_string_lossy().to_string()),
-                download_mb: (package.download_bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0,
+                download_mb: megabytes(package.download_bytes),
+                disk_mb: disk_mb(package.tool),
             }
         })
         .collect();
@@ -196,6 +206,7 @@ pub fn ai_status() -> Vec<AiToolStatus> {
             installed: path.is_some(),
             path: path.map(|path| path.to_string_lossy().to_string()),
             download_mb: super::nvidia::DOWNLOAD_MB,
+            disk_mb: disk_mb(AiTool::Nvidia),
         });
     }
     status
@@ -207,25 +218,101 @@ pub struct InstallStep {
     pub program: &'static str,
     pub args: Vec<String>,
     pub message: String,
+    /// Archivo que se descarga y su tamaño, para mostrar el avance.
+    pub download: Option<(PathBuf, u64)>,
+}
+
+/// Descarga `url` en `destination` con `curl`.
+pub fn download_step(label: &str, url: &str, bytes: u64, destination: &Path) -> InstallStep {
+    let args = [
+        "-fL",
+        "--retry",
+        "3",
+        "--connect-timeout",
+        "20",
+        "-o",
+        &destination.to_string_lossy(),
+        url,
+    ];
+    InstallStep {
+        program: "curl",
+        args: args.map(String::from).to_vec(),
+        message: format!("Descargando {label} ({:.1} MB)…", bytes as f64 / 1_048_576.0),
+        download: Some((destination.to_path_buf(), bytes)),
+    }
+}
+
+/// Comprueba la firma de una descarga; si no coincide, la borra.
+pub fn verify_download(label: &str, path: &Path, sha256: &str) -> Result<()> {
+    if path.is_file() && sha256_file(path)?.eq_ignore_ascii_case(sha256) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(path);
+    Err(Error::Other(format!(
+        "La descarga de {label} no coincide con la firma esperada (SHA-256); se descartó."
+    )))
+}
+
+/// Espacio que ocupa una carpeta, sin seguir enlaces.
+pub fn directory_bytes(directory: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(metadata) if metadata.is_dir() => directory_bytes(&entry.path()),
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Carpetas `<nombre>-…` de `root`: todas las versiones de una herramienta.
+pub fn version_dirs(root: &Path, name: &str) -> Vec<PathBuf> {
+    let prefix = format!("{name}-");
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+pub fn megabytes(bytes: u64) -> f64 {
+    (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0
+}
+
+/// Carpetas que VC instaló para una herramienta (incluidas versiones viejas).
+fn installed_dirs(tool: AiTool) -> Vec<PathBuf> {
+    if tool == AiTool::Nvidia {
+        let dir = super::nvidia::runtime_dir();
+        return if dir.is_dir() { vec![dir] } else { Vec::new() };
+    }
+    version_dirs(&models_root(), slug(tool))
+}
+
+/// Borra lo que VC instaló. No toca un binario propio que esté en el PATH.
+pub fn uninstall(tool: AiTool) -> Result<()> {
+    for dir in installed_dirs(tool) {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
 }
 
 /// Pasos para descargar, verificar y extraer un paquete en `dir`.
 pub fn install_steps(package: &AiPackage, dir: &Path) -> Vec<InstallStep> {
-    let zip = dir.join("descarga.zip").to_string_lossy().to_string();
+    let zip_path = dir.join("descarga.zip");
+    let zip = zip_path.to_string_lossy().to_string();
     let target = dir.to_string_lossy().to_string();
-    let mb = package.download_bytes as f64 / 1_048_576.0;
-    let mut steps = vec![InstallStep {
-        program: "curl",
-        args: vec![
-            "-fL".into(),
-            "--retry".into(),
-            "3".into(),
-            "-o".into(),
-            zip.clone(),
-            package.url.into(),
-        ],
-        message: format!("Descargando {} ({mb:.0} MB)…", package.label),
-    }];
+    let mut steps = vec![download_step(
+        package.label,
+        package.url,
+        package.download_bytes,
+        &zip_path,
+    )];
     // `-j` aplana las carpetas: binario en `dir`, modelos en su subcarpeta.
     steps.push(InstallStep {
         program: "unzip",
@@ -238,6 +325,7 @@ pub fn install_steps(package: &AiPackage, dir: &Path) -> Vec<InstallStep> {
             target.clone(),
         ],
         message: "Extrayendo…".to_string(),
+        download: None,
     });
     let models_dir = match package.tool {
         AiTool::Upscale => dir.join("models"),
@@ -250,6 +338,7 @@ pub fn install_steps(package: &AiPackage, dir: &Path) -> Vec<InstallStep> {
         program: "unzip",
         args,
         message: "Extrayendo modelos…".to_string(),
+        download: None,
     });
     steps
 }
@@ -285,13 +374,7 @@ pub fn install_package(
     let zip = dir.join("descarga.zip");
     let result = (|| -> Result<PathBuf> {
         run(&steps[0])?;
-        let hash = sha256_file(&zip)?;
-        if hash != package.sha256 {
-            return Err(Error::Other(format!(
-                "La descarga de {} no coincide con la firma esperada (SHA-256); se descartó.",
-                package.label
-            )));
-        }
+        verify_download(package.label, &zip, package.sha256)?;
         for step in &steps[1..] {
             run(step)?;
         }

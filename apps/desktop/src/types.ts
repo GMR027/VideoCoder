@@ -22,6 +22,8 @@ export interface AiToolStatus {
   installed: boolean;
   path: string | null;
   downloadMb: number;
+  /** Espacio de lo que instaló VC; 0 si no hay nada que desinstalar. */
+  diskMb: number;
 }
 
 export type Tool =
@@ -39,11 +41,17 @@ export interface ToolStatus {
   installed: boolean;
   path: string | null;
   downloadMb: number;
+  /** Espacio de lo que instaló VC; 0 si no hay nada que desinstalar. */
+  diskMb: number;
+  /** Hay una versión anterior instalada. */
+  outdated: boolean;
 }
 
-export interface ToolsInstallNote {
-  tool: Tool;
+export interface ToolsProgress {
+  tool: Tool | AiTool;
   message: string;
+  /** 0–1, o nulo si el paso no tiene avance medible. */
+  progress: number | null;
 }
 
 export interface SceneCut {
