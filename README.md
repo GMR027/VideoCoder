@@ -26,6 +26,7 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Editor multipista base: biblioteca, timeline, PiP y proyecto en blanco al iniciar
 - [x] Editor: reproducción compuesta, audio mezclado y PiP arrastrable
 - [x] Editor: exportación base con capas, audio y progreso
+- [x] Editor y Estudio: guardar, abrir y recuperar proyectos (`.vcedit` y `.vcaudio`)
 - [x] Editor: exportación H.264 por hardware con fallback automático a software
 - [x] Editor: cola de exportaciones persistente con pausa, cancelación y reintentos
 - [x] Editor: formatos MP4/MKV/WebM con H.264, H.265/HEVC, AV1 y VP9 (10 bits en HEVC y AV1); audio AAC/Opus/FLAC
@@ -64,16 +65,16 @@ Todo se procesa en el equipo. La app no sube videos a ningún servidor.
 - [x] Lote: dos trabajos a la vez con reparto GPU/CPU; en modo Rápido, si la GPU está ocupada el siguiente video va por CPU
 - [x] Codificación por software con el FFmpeg más nuevo disponible (SVT-AV1 4.x en `~/.local/bin`: 2.2× más rápido que el del sistema)
 - [x] IA en NVIDIA con TensorRT/CUDA (ONNX Runtime en un entorno Python aislado, sin pasar fotogramas por disco)
-- [x] Ajustes → Herramientas: RNNoise, yt-dlp, Visión local (OpenCV) y detector de matrículas descargables bajo demanda
+- [x] Ajustes → Herramientas: RNNoise, yt-dlp, Visión local (OpenCV) y detector de matrículas descargables bajo demanda, con avance, cancelación y desinstalación
 - [x] Limpieza de ruido de voz con RNNoise en Preparador, Editor y Estudio
 - [x] Editor: detectar escenas y dividir el clip seleccionado
 - [x] Editor: capítulos, subtítulos suaves SRT/VTT y pistas de audio adicionales incrustadas
 - [x] Validación tras publicar: descarga la versión servida y la compara con VMAF frente al máster
-- [x] Auto-reframe con detección local de rostros (OpenCV) y respaldo heurístico
+- [x] Auto-reframe que mantiene a la persona principal (YuNet), suaviza la cámara y salta en los cortes
 - [x] Privacidad: detectar caras y matrículas y crear zonas de desenfoque editables
 - [x] Fondo automático sin croma para fondos estáticos (backgroundkey) y modo chroma clásico
-- [x] Separar voz e instrumental por matriz estéreo (mid/side) en pistas nuevas del Editor
-- [x] Restaurar caras (experimental): detección y mejora local de detalle con OpenCV
+- [x] Realzar o quitar el centro de una mezcla estéreo (voz y música) en pistas nuevas del Editor
+- [x] Realzar detalle en caras con OpenCV, solo en el tramo usado
 - [x] HDR: tonemapping con libplacebo y detección de metadata HDR10+
 - [ ] Presets remotos firmados
 - [ ] App móvil nativa
@@ -201,15 +202,19 @@ En **Ajustes → Avanzado → Herramientas** se descargan bajo demanda:
 - **Modelo de voz RNNoise** (~0,3 MB): necesario para la limpieza de ruido con
   IA del Preparador, Editor y Estudio. Usa el filtro `arnndn` de FFmpeg.
 - **yt-dlp** (~40 MB): necesario para Validar tras publicar.
-- **Visión local (OpenCV)** (~55 MB, requiere `python3-pip`): detecta caras para
-  auto-reframe, privacidad y mejora experimental de rostros.
+- **Visión local (OpenCV)** (~63 MB; necesita Python 3.10–3.14 en x86_64 o ARM de
+  64 bits, sin `pip`): detecta caras para auto-reframe, privacidad y realce.
 - **Detector de matrículas OpenCV** (~75 KB): clasificador Haar para privacidad.
+- **IA para GPU**: Real-ESRGAN, RIFE y, con NVIDIA, el entorno TensorRT/CUDA.
 
-Los archivos se guardan en `~/.local/share/vc/tools/` (o `$VC_TOOLS_DIR`), se
-verifican con SHA-256 antes de instalarse (el runtime de OpenCV se instala con
-pip fijado a la versión 4.11.0.86) y la app muestra su licencia y tamaño. Si
-faltan, las opciones relacionadas aparecen deshabilitadas o usan el respaldo
-heurístico.
+Cada fila muestra el avance y permite cancelar, actualizar y desinstalar, con el
+espacio que ocupa. Los archivos se guardan en `~/.local/share/vc/tools/` (o
+`$VC_TOOLS_DIR`) y los modelos de GPU en su propia carpeta. Todas las descargas
+tienen versión fijada y se comprueban con SHA-256 antes de instalarse; la única
+excepción son los paquetes de Python del entorno NVIDIA, que instala `pip` con
+versión fijada pero sin firma propia. Una descarga cancelada o incorrecta no deja
+restos ni borra la versión anterior. Desinstalar no toca los programas del
+sistema.
 
 ### Orientación y encuadre
 
@@ -429,7 +434,13 @@ la compresión tienen un botón **Editar** que los envía directamente al Editor
 también puedes añadir videos desde la biblioteca o desde una carpeta externa.
 
 - Al abrir la app, el Editor y Estudio empiezan siempre con un proyecto en
-  blanco; no se restaura el proyecto de la sesión anterior.
+  blanco. El menú **Proyecto** permite crear, abrir, guardar y guardar como
+  (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Mayús+S`) y muestra los recientes. Los
+  archivos (`.vcedit` en el Editor, `.vcaudio` en Estudio) guardan la edición y
+  las rutas, no copias de los videos.
+- Si la app se cierra con cambios sin guardar, la siguiente vez aparece
+  **Recuperar proyecto**. Si faltan archivos al abrir, **Localizar** los busca en
+  la carpeta que elijas.
 - La biblioteca permite añadir videos, imágenes y audio, y quitar elementos con
   el icono de papelera. Si el elemento está en la timeline, la app avisa y
   elimina también sus clips; el archivo original nunca se borra del disco.
@@ -545,7 +556,7 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   divide el clip en 24 segmentos por rampa, los concatena y aplica `atempo`
   equivalente al audio.
 - **Congelar fotograma**: en Inspector → Clip → **Congelar en el cursor** se
-  captura el fotograma actual como PNG en caché, se inserta como clip de imagen
+  captura el fotograma actual como PNG en los datos de la app, se inserta como clip de imagen
   en la misma pista y se desplaza lo posterior. La duración se elige antes de
   insertar y se puede ajustar después como cualquier imagen.
 - **Ajustar a duración**: en Inspector → Clip se puede fijar una duración
@@ -563,13 +574,14 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
 - **Recorte, espejo y rotación**: recorte normalizado por los cuatro bordes
   (actúa como máscara), espejo horizontal/vertical y rotación de 0°, 90°, 180°
   o 270° por clip, con filtros `crop`, `hflip`/`vflip` y `transpose`.
-- **Auto-reframe con seguimiento**: en clips de video de la pista base, el
-  botón **Reencuadrar y seguir sujeto** analiza el clip a 2 fps con una
-  heurística local (tonos de piel, bordes y movimiento; sin subir nada a la
-  nube) y crea keyframes que llenan el lienzo y panean siguiendo al sujeto.
-  Para 9:16 hay que poner antes el lienzo en vertical (1080×1920). El análisis
-  se guarda en caché por archivo y rango y los keyframes resultantes se pueden
-  editar a mano.
+- **Auto-reframe con seguimiento**: en clips de video de la pista base,
+  **Reencuadrar y seguir sujeto** llena el lienzo y sigue a la persona que más
+  sale y más grande se ve; no salta a otra salvo que la primera desaparezca más
+  de un segundo. La cámara no se mueve con temblores pequeños, suaviza los
+  desplazamientos y salta en seco en cada corte. En tomas sin caras, o sin Visión
+  local, usa tonos de piel, bordes y movimiento. Pon antes el lienzo en vertical
+  (1080×1920). El análisis se guarda en caché y los puntos se pueden editar. Al
+  exportar se recorta de la imagen a su tamaño real, sin reducirla antes.
 - **Guías y corrección manual**: el botón **Guías** de la vista previa muestra
   la cuadrícula de tercios y los ejes centrales. **Restablecer encuadre**
   devuelve la pista base a un encuadre centrado.
@@ -585,7 +597,7 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
 - **Tonemapping HDR→SDR configurable**: en el diálogo de exportación, si hay
   clips HDR se puede elegir el algoritmo (**Hable**, **Mobius**, **Reinhard** o
   **Clip**), la desaturación y el pico en nits (0 = automático). La salida del
-  editor sigue siendo MP4 H.264/AAC SDR 8 bits BT.709.
+  editor es siempre SDR BT.709.
 - **Recursos gráficos**: la biblioteca incluye una pestaña **Gráficos** con
   stickers integrados (estrella, corazón, flecha, check, campana, fuego,
   suscribirse y nuevo), carga de un **sticker propio** (PNG/WebP/SVG/JPG/GIF),
@@ -653,19 +665,22 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   + `despill`. El modo **Automático sin croma (fondo estático)** usa
   `backgroundkey` de FFmpeg para fondos fijos; la vista previa no lo aplica y
   conviene revisar el resultado exportado.
-- **Separar voz y música**: en un clip de audio externo del Editor, el botón
-  **Separar en pistas de voz e instrumental** crea dos pistas nuevas a partir
-  del archivo original (mid/side estéreo) y silencia el clip origen. Funciona
-  mejor con voz centrada y audio estéreo; no es separación con modelos
-  neuronales pesados.
-- **Privacidad automática**: en **Seguimiento → Detectar caras y matrículas** se
-  analiza el clip con Visión local y se añaden zonas de seguimiento con
-  desenfoque editable. Requiere los datos de OpenCV; revisa siempre la vista
-  previa antes de exportar. La detección Haar puede fallar en perfiles, mala luz
-  o movimiento rápido.
-- **Restaurar caras (experimental)**: en el Inspector del clip de video,
-  **Mejorar caras** procesa el archivo completo con detección facial y mejora
-  local de detalle; puede tardar y no reconstruye identidad perdida.
+- **Realzar centro / Quitar centro**: en un clip de audio externo del Editor crea
+  dos pistas, lo que suena en el centro (casi siempre la voz) y el resto, y
+  silencia el clip original. El resto conserva el estéreo y se oye también en
+  mono. No reconoce voces: un bajo o una batería centrados se van con la voz. Con
+  audio mono avisa, porque no hay nada que separar.
+- **Privacidad automática**: **Seguimiento → Detectar caras y matrículas** analiza
+  el clip con Visión local y crea una zona de desenfoque editable por cara o
+  matrícula. Entre detecciones, y hasta un segundo antes y después, sigue la zona
+  con el seguimiento propio; si no lo consigue, la mantiene y marca el tramo en
+  rojo como dudoso. Puede fallar con perfiles, gafas, caras muy pequeñas o mala
+  luz, y tapar algo que no es una cara: revisa el video completo antes de
+  publicar.
+- **Realzar detalle en caras**: en el Inspector del clip de video, aumenta el
+  contraste fino dentro de cada cara. Crea una copia solo del tramo usado (más un
+  segundo por lado), con el mismo color y 10 bits si la fuente los tiene. No
+  reconstruye rostros borrosos.
 - **Marca de agua / logo global**: en **Ajustes** se elige un logo PNG/SVG/JPG/
   WebP, posición (4 esquinas o centro), tamaño, margen y opacidad. Se aplica
   automáticamente a todas las exportaciones del preparador (Individual y Lote)
@@ -694,7 +709,7 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   la posición (también arrastrándolo en la vista previa), el tamaño, la fuente,
   el color, la negrita, el fondo con su opacidad y los fades de entrada y
   salida. Se queman en el MP4 con libass.
-- **Exportar** renderiza la composición completa a MP4 H.264/AAC, mezclando el
+- **Exportar** renderiza la composición completa (MP4 H.264/AAC por defecto), mezclando el
   audio de los videos y las pistas externas. Puedes elegir **Máster** (la
   resolución del lienzo) o un destino social: **YouTube 1080p/4K**,
   **Instagram**, **TikTok**, **Facebook** o **WhatsApp**. Los destinos verticales
@@ -702,8 +717,8 @@ también puedes añadir videos desde la biblioteca o desde una carpeta externa.
   negros**. Se aplican los límites de bitrate, FPS y audio de cada red, con aviso
   si el video supera la duración recomendada. También puedes elegir entre tres
   calidades (CRF 16, 18 o 20), ver el progreso, estimar el tiempo restante y
-  cancelar. El formato de salida se puede cambiar entre **MP4** (H.264 o H.265),
-  **MKV** (H.264/H.265/VP9) y **WebM** (VP9), con audio **AAC**, **Opus** o
+  cancelar. El formato de salida se puede cambiar entre **MP4**, **MKV** y
+  **WebM**, con H.264, H.265, AV1 o VP9 según el contenedor, y audio **AAC**, **Opus** o
   **FLAC** según el contenedor y bitrate de audio automático o manual.
 - **Cola de exportación**: cada configuración se añade a una cola que procesa
   los renders uno a uno. Puedes seguir editando o añadir más destinos mientras
@@ -912,7 +927,7 @@ sirve para validar HDR.
   arrastrable, recorte, audio multipista con fades y puntos de volumen,
   transiciones de video con crossfade de audio, fundidos de imagen y audio,
   títulos con estilo y fades, reproducción compuesta, proyecto en blanco al
-  iniciar, deshacer/rehacer y exportación a MP4 H.264/AAC con los títulos quemados. La
+  iniciar, deshacer/rehacer y exportación a MP4, MKV o WebM con los títulos quemados. La
   exportación ofrece destinos sociales verticales y horizontales con encuadre
   recortar/encajar. Usa el encoder H.264 configurado en Ajustes (VA-API, NVENC,
   QSV, AMF o software) y reintenta con x264 si el hardware falla; convierte HDR
@@ -923,17 +938,16 @@ sirve para validar HDR.
   lienzo, la salida se amplía; si pide más fps, se limita a los fps del lienzo.
   El diálogo de exportación muestra ambos avisos. Exportar a 4K/60 con H.264
   por software es considerablemente más lento.
-- **Auto-reframe**: usa una heurística local de piel/movimiento/bordes (sin
-  modelo de IA ni detección facial específica); funciona mejor con una persona
-  o sujeto claro y se guarda en caché. Solo se aplica a clips de video de la
-  pista base; la corrección manual se hace con los campos y keyframes del
-  inspector o moviendo el PiP en la vista previa. En la pista base el zoom y
-  paneo transforman el encuadre ya ajustado al lienzo.
+- **Auto-reframe**: sigue caras visibles, no cuerpos ni objetos: una persona de
+  espaldas cuenta como toma sin caras. Solo se aplica a la pista base y guarda
+  hasta 220 puntos por clip; en clips largos con mucho movimiento conviene
+  dividirlos. La corrección manual se hace con los campos y keyframes del
+  inspector.
 - **Retiming**: las rampas de velocidad usan segmentos de 24 pasos (la duración
   se calcula con esos mismos pasos) y la vista previa las aproxima con la
   velocidad instantánea; la exportación los aplica con una sola expresión de
   tiempo, sin acumular redondeos entre segmentos. El freeze frame
-  guarda el PNG en la caché de la app. Las rampas solo se aplican a clips de
+  guarda el PNG en los datos de la app. Las rampas solo se aplican a clips de
   video (el audio externo admite velocidad constante).
 - **Transformaciones animadas**: en clips PiP con keyframes se omite el fondo
   negro del encuadre cuando la relación de aspecto no coincide y las
@@ -945,10 +959,10 @@ sirve para validar HDR.
   del lienzo: un proyecto con muchos stickers animados largos puede tardar más.
   La barra de progreso no admite animaciones de movimiento propias. Los
   keyframes mantienen el último valor después del último keyframe y no aplican
-  nada antes del primero. La rotación de gráficos no se expone en la interfaz (se mantiene en 0).
+  nada antes del primero.
   El chroma key en la vista previa procesa el fotograma a resolución reducida;
-  la exportación es la referencia exacta. La eliminación de fondo sin croma no
-  está incluida todavía. Las imágenes animadas se muestran en la vista previa
+  la exportación es la referencia exacta. Quitar el fondo sin croma solo
+  funciona con fondos fijos y no se ve en la vista previa. Las imágenes animadas se muestran en la vista previa
   mediante el elemento de imagen, sin scrubbing fotograma a fotograma.
 - **Color y HDR en editor**: solo se admiten LUTs `.cube` del usuario (no se
   empaquetan LUTs por licencias). La vista previa no renderiza la
@@ -992,12 +1006,10 @@ sirve para validar HDR.
   no conocen la corrección de la estabilización: el inspector lo avisa y no
   permite elegir zonas de clips estabilizados. El video insertado comparte la
   velocidad del clip y no tiene sonido.
-- **IA local de visión y separación**: la visión usa clasificadores Haar de
-  OpenCV (detección de caras/matrículas, no segmentación profunda); la mejora de
-  caras es un realce local experimental, no un modelo generativo GFPGAN. La
-  separación de voz/instrumental es mid/side estéreo (la voz debe estar
-  centrada). El auto-reframe usa detección de caras cuando Visión local está
-  instalada y el heurístico local como respaldo.
+- **IA local de visión y separación**: las caras se detectan con YuNet y las
+  matrículas con un clasificador Haar, bastante menos fiable. El realce de caras
+  es contraste local, no un modelo generativo. Realzar o quitar el centro depende
+  de cómo esté hecha la mezcla estéreo; no usa un modelo de separación.
 - **HDR**: se detecta HDR10+ y se añade tonemapping con `libplacebo` cuando el
   FFmpeg instalado incluye el filtro; la inyección de metadata dinámica
   Dolby Vision/HDR10+ en el bitstream sigue pendiente de las herramientas
