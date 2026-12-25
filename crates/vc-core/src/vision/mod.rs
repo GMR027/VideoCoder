@@ -8,6 +8,7 @@
 mod privacy;
 
 pub use privacy::{Follow, PrivacyZone, find_privacy_zones};
+pub(crate) use privacy::{Track, link};
 
 use crate::error::{Error, Result};
 use crate::probe::MediaInfo;

@@ -39,7 +39,12 @@ import type {
   EditorVolumeKeyframe,
 } from "./types";
 
-import { normalizeTrackers } from "./tracking";
+import {
+  apply as applyMatrix,
+  invert as invertMatrix,
+  normalizeTrackers,
+  sourceToCanvas,
+} from "./tracking";
 
 export const PROJECT_SCHEMA_VERSION = 2 as const;
 export const PROJECT_PADDING_SEC = 0.25;
@@ -692,6 +697,9 @@ export function normalizeRotation(
   return 0;
 }
 
+/** Igual que en la exportación (`editor.rs`). */
+const MAX_TRANSFORM_KEYFRAMES = 240;
+
 export function normalizeTransformKeyframes(
   value: unknown,
   duration: number,
@@ -719,7 +727,7 @@ export function normalizeTransformKeyframes(
   }
   return [...byTime.values()]
     .sort((left, right) => left.timeSec - right.timeSec)
-    .slice(0, 32);
+    .slice(0, MAX_TRANSFORM_KEYFRAMES);
 }
 
 export function transformAtClipTime(
@@ -951,6 +959,56 @@ export function makeKenBurnsKeyframes(
   ];
 }
 
+/** Lienzo que ocuparía el clip encajado y zoom que hace falta para llenarlo. */
+function reframeLayout(
+  clip: EditorClip,
+  asset: EditorAsset,
+  canvas: EditorProject["canvas"],
+) {
+  const matrix = sourceToCanvas(
+    { ...clip, crop: clip.crop ?? defaultCrop(), fit: "fit" },
+    asset,
+    canvas,
+    { x: 0, y: 0, width: 1, height: 1, opacity: 1 },
+    true,
+  );
+  const crop = clip.crop ?? defaultCrop();
+  const [ax, ay] = applyMatrix(matrix, [crop.left, crop.top]);
+  const [bx, by] = applyMatrix(matrix, [1 - crop.right, 1 - crop.bottom]);
+  const box = {
+    left: Math.min(ax, bx),
+    right: Math.max(ax, bx),
+    top: Math.min(ay, by),
+    bottom: Math.max(ay, by),
+  };
+  const scale = clamp(
+    Math.max(1 / (box.right - box.left), 1 / (box.bottom - box.top)),
+    1,
+    10,
+  );
+  return { matrix, box, scale };
+}
+
+/** Parte de la imagen original que cabe en el lienzo, por eje. */
+export function reframeView(
+  clip: EditorClip,
+  asset: EditorAsset,
+  canvas: EditorProject["canvas"],
+): { x: number; y: number } | null {
+  if (canvas.width <= 0 || asset.width <= 0 || asset.height <= 0) {
+    return null;
+  }
+  const { matrix, scale } = reframeLayout(clip, asset, canvas);
+  const inverse = invertMatrix(matrix);
+  if (!inverse) {
+    return null;
+  }
+  return {
+    x: Math.min(1, (Math.abs(inverse[0]) + Math.abs(inverse[1])) / scale),
+    y: Math.min(1, (Math.abs(inverse[3]) + Math.abs(inverse[4])) / scale),
+  };
+}
+
 export function autoReframeForBaseClip(
   clip: EditorClip,
   asset: EditorAsset,
@@ -961,83 +1019,45 @@ export function autoReframeForBaseClip(
   transform: EditorTransform;
   transformKeyframes: EditorTransformKeyframe[];
 } | null {
-  if (canvas.width <= 0 || canvas.height <= 0) {
-    return null;
-  }
-  const crop = clip.crop ?? defaultCrop();
-  const cropWidth = asset.width * (1 - crop.left - crop.right);
-  const cropHeight = asset.height * (1 - crop.top - crop.bottom);
-  if (cropWidth <= 0 || cropHeight <= 0) {
-    return null;
-  }
-  const rotated = clip.rotation === 90 || clip.rotation === 270;
-  const sourceWidth = rotated ? cropHeight : cropWidth;
-  const sourceHeight = rotated ? cropWidth : cropHeight;
-  const sourceAspect = sourceWidth / sourceHeight;
-  const canvasAspect = canvas.width / canvas.height;
-  const relative = sourceAspect / canvasAspect;
-  const fitWidth = relative >= 1 ? 1 : relative;
-  const fitHeight = relative >= 1 ? 1 / relative : 1;
-  const rawScale = Math.max(1 / fitWidth, 1 / fitHeight);
-  const scale = Math.max(1, Math.min(8, rawScale));
-  const duration = Math.max(0.1, clipDuration(clip));
-  const samples = analysis.samples
-    .filter(
-      (sample) =>
-        Number.isFinite(sample.timeSec) &&
-        Number.isFinite(sample.centerX) &&
-        Number.isFinite(sample.centerY),
-    )
-    .sort((left, right) => left.timeSec - right.timeSec);
+  const { samples } = analysis;
   if (samples.length === 0) {
     return null;
   }
-  const maxPoints = 24;
-  const stride = Math.max(1, Math.ceil(samples.length / maxPoints));
-  const selected = samples.filter(
-    (_, index) => index % stride === 0 || index === samples.length - 1,
-  );
-  const frameAt = (
-    centerX: number,
-    centerY: number,
-    timeSec: number,
-  ): EditorTransformKeyframe => {
-    const x = clamp(0.5 - centerX * scale, 1 - scale, 0);
-    const y = clamp(0.5 - centerY * scale, 1 - scale, 0);
+  const { matrix, box, scale } = reframeLayout(clip, asset, canvas);
+  const duration = Math.max(0.1, clipDuration(clip));
+  const elapsedAt = (timeSec: number) =>
+    Math.min(
+      duration,
+      clip.speedKeyframes.length > 0
+        ? sourceOffsetToTimelineElapsed(clip, timeSec)
+        : timeSec / clampSpeed(clip.speed),
+    );
+  const keyframes = samples.map((sample, index): EditorTransformKeyframe => {
+    const [x, y] = applyMatrix(matrix, [sample.centerX, sample.centerY]);
+    // Justo antes de un corte se mantiene el encuadre de la toma que acaba.
+    const next = samples[index + 1];
     return {
-      timeSec,
-      x,
-      y,
+      timeSec: next?.cut
+        ? Math.max(0, elapsedAt(next.timeSec) - 0.002)
+        : elapsedAt(sample.timeSec),
+      // Centrado en el sujeto sin dejar ver el fondo del lienzo.
+      x: clamp(0.5 - x * scale, 1 - box.right * scale, -box.left * scale),
+      y: clamp(0.5 - y * scale, 1 - box.bottom * scale, -box.top * scale),
       width: scale,
       height: scale,
       opacity: 1,
     };
-  };
-  const first = selected[0];
-  const last = selected[selected.length - 1];
-  const keyframes: EditorTransformKeyframe[] = [
-    frameAt(first.centerX, first.centerY, 0),
-    ...selected.map((sample) => {
-      const elapsed =
-        clip.speedKeyframes.length > 0
-          ? sourceOffsetToTimelineElapsed(clip, sample.timeSec)
-          : sample.timeSec / clampSpeed(clip.speed);
-      return frameAt(sample.centerX, sample.centerY, Math.min(duration, elapsed));
-    }),
-    frameAt(last.centerX, last.centerY, duration),
-  ];
-  const normalized = normalizeTransformKeyframes(keyframes, duration);
-  const staticTransform: EditorTransform = {
-    x: 0.5 - scale / 2,
-    y: 0.5 - scale / 2,
-    width: scale,
-    height: scale,
-    opacity: 1,
-  };
+  });
   return {
     fit: "fit",
-    transform: staticTransform,
-    transformKeyframes: normalized,
+    transform: {
+      x: 0.5 - scale / 2,
+      y: 0.5 - scale / 2,
+      width: scale,
+      height: scale,
+      opacity: 1,
+    },
+    transformKeyframes: normalizeTransformKeyframes(keyframes, duration),
   };
 }
 

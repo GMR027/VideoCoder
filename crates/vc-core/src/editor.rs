@@ -2355,6 +2355,9 @@ fn canonical_rotation(rotation: i32) -> i32 {
     }
 }
 
+/// El auto-reframe usa un punto por cada cambio de rumbo del sujeto.
+const MAX_TRANSFORM_KEYFRAMES: usize = 240;
+
 fn normalize_transform_keyframes(clip: &EditorClip, duration: f64) -> Vec<EditorTransformKeyframe> {
     let total = duration.max(0.01);
     let mut points: Vec<EditorTransformKeyframe> = clip
@@ -2379,7 +2382,7 @@ fn normalize_transform_keyframes(clip: &EditorClip, duration: f64) -> Vec<Editor
         .collect();
     points.sort_by(|left, right| left.time_sec.total_cmp(&right.time_sec));
     points.dedup_by(|left, right| (left.time_sec - right.time_sec).abs() < 0.0005);
-    points.truncate(32);
+    points.truncate(MAX_TRANSFORM_KEYFRAMES);
     points
 }
 
@@ -2391,23 +2394,43 @@ fn transform_value_expression(
     if points.len() == 1 {
         return format!("{:.5}", field(&points[0]));
     }
-    let last = points[points.len() - 1];
-    let mut expression = format!("{:.5}", field(&last));
-    for pair in points.windows(2).rev() {
-        let (start, end) = (pair[0], pair[1]);
-        let start_value = field(&start);
-        let end_value = field(&end);
-        let span = (end.time_sec - start.time_sec).max(0.0001);
-        let segment = format!(
-            "{start_value:.5}+({end_value:.5}-{start_value:.5})*({time_var}-{:.3})/{span:.3}",
-            start.time_sec
-        );
-        expression = format!(
-            "if(lt({time_var}\\,{:.3})\\,{segment}\\,{expression})",
-            end.time_sec
-        );
+    if points.iter().all(|point| (field(point) - field(&points[0])).abs() < 5e-6) {
+        return format!("{:.5}", field(&points[0]));
+    }
+    // Árbol equilibrado: FFmpeg limita cuántos `if` se pueden anidar.
+    fn branch(
+        points: &[EditorTransformKeyframe],
+        time_var: &str,
+        field: fn(&EditorTransformKeyframe) -> f64,
+    ) -> String {
+        if points.len() == 2 {
+            let (start, end) = (points[0], points[1]);
+            let (from, to) = (field(&start), field(&end));
+            if (to - from).abs() < 5e-6 {
+                return format!("{from:.5}");
+            }
+            let span = (end.time_sec - start.time_sec).max(0.0001);
+            return format!(
+                "{from:.5}+({to:.5}-{from:.5})*({time_var}-{:.3})/{span:.4}",
+                start.time_sec
+            );
+        }
+        let middle = points.len() / 2;
+        format!(
+            "if(lt({time_var}\\,{:.3})\\,{}\\,{})",
+            points[middle].time_sec,
+            branch(&points[..=middle], time_var, field),
+            branch(&points[middle..], time_var, field)
+        )
     }
     let first = points[0];
+    let last = points[points.len() - 1];
+    let mut expression = format!(
+        "if(lt({time_var}\\,{:.3})\\,{}\\,{:.5})",
+        last.time_sec,
+        branch(points, time_var, field),
+        field(&last)
+    );
     if first.time_sec > 0.0005 {
         expression = format!(
             "if(lt({time_var}\\,{:.3})\\,{:.5}\\,{expression})",
@@ -2416,6 +2439,76 @@ fn transform_value_expression(
         );
     }
     expression
+}
+
+/// Encuadre animado de la pista base que solo desplaza la imagen y siempre
+/// llena el lienzo (auto-reframe). Se recorta de la imagen a su tamaño real: el
+/// camino general la reduce al lienzo y luego la amplía, y pierde detalle.
+/// Devuelve los filtros y la opacidad.
+fn panning_crop(
+    clip: &EditorClip,
+    asset: &EditorAsset,
+    keyframes: &[EditorTransformKeyframe],
+    width: u32,
+    height: u32,
+) -> Option<(String, f64)> {
+    let first = keyframes.first()?;
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-4;
+    if clip.fit != EditorFit::Fit
+        || asset.width == 0
+        || asset.height == 0
+        || !same(first.width, first.height)
+        || keyframes.iter().any(|point| {
+            !same(point.width, first.width)
+                || !same(point.height, first.height)
+                || !same(point.opacity, first.opacity)
+        })
+    {
+        return None;
+    }
+    let crop = clip.crop.normalized();
+    let mut source = (
+        asset.width as f64 * crop.width_factor(),
+        asset.height as f64 * crop.height_factor(),
+    );
+    if matches!(canonical_rotation(clip.rotation), 90 | 270) {
+        source = (source.1, source.0);
+    }
+    // Tamaño de la imagen encajada, en partes del lienzo.
+    let relative = (source.0 / source.1) / (width as f64 / height as f64);
+    let fitted = (relative.min(1.0), (1.0 / relative).min(1.0));
+    let size = (fitted.0 * first.width, fitted.1 * first.height);
+    let margin = 2e-3;
+    let covers = |position: f64, box_size: f64, content: f64| {
+        let start = position + (box_size - content) * 0.5;
+        start <= margin && start + content >= 1.0 - margin
+    };
+    if keyframes
+        .iter()
+        .any(|p| !covers(p.x, p.width, size.0) || !covers(p.y, p.height, size.1))
+    {
+        return None;
+    }
+    // `increase` llena el lienzo justo; el resto es el zoom pedido de más.
+    let zoom = (size.0.min(size.1)).max(1.0);
+    let scaled = |value: u32| even((value as f64 * zoom).round() as u32);
+    let offset = |field: fn(&EditorTransformKeyframe) -> f64, canvas: u32, axis: &str, out: &str| {
+        let position = transform_value_expression(keyframes, "t", field);
+        format!(
+            "'clip(-(({position})*{canvas}+({:.5}*{canvas}-{axis})/2)\\,0\\,{axis}-{out})'",
+            first.width
+        )
+    };
+    Some((
+        format!(
+            ",scale={}:{}:force_original_aspect_ratio=increase,format=rgba,crop={width}:{height}:x={}:y={}",
+            scaled(width),
+            scaled(height),
+            offset(|point| point.x, width, "iw", "ow"),
+            offset(|point| point.y, height, "ih", "oh"),
+        ),
+        first.opacity,
+    ))
 }
 
 /// Filtros de estabilización de un clip del Editor.
@@ -3111,7 +3204,22 @@ fn build_video_graph(
         chain.push_str(&clip_color_filters(&clip.color));
         chain = append_lut_filter(clip, index, &mut graph, chain);
 
-        if animated_transform {
+        let panning = if is_base {
+            panning_crop(clip, entry.asset, &transform_keyframes, width, height)
+        } else {
+            None
+        };
+        if let Some((filters, opacity)) = panning {
+            let opacity = (opacity * entry.track_opacity).clamp(0.0, 1.0);
+            chain.push_str(&format!(
+                "{filters}{zoom_filter},format=rgba{mask_filter},colorchannelmixer=aa={opacity:.3}{alpha_filters},setpts=PTS+{:.3}/TB[{layer_label}]",
+                clip.start_sec
+            ));
+            graph.push_str(&format!(";{chain}"));
+            graph.push_str(&format!(
+                ";[{last_label}][{layer_label}]overlay={overlay_x}:{overlay_y}:eof_action=pass:shortest=0[{overlay_label}]"
+            ));
+        } else if animated_transform {
             let time_overlay = format!("(t-{:.3})", clip.start_sec);
             let width_scale = transform_value_expression(&transform_keyframes, "t", |k| k.width);
             let height_scale = transform_value_expression(&transform_keyframes, "t", |k| k.height);
@@ -5454,6 +5562,44 @@ mod tests {
         assert!(graph.contains(":eval=frame"), "graph={graph}");
         assert!(graph.contains("geq=r='r(X,Y)'"), "graph={graph}");
         assert!(graph.contains("overlay=("), "graph={graph}");
+    }
+
+    #[test]
+    fn el_auto_reframe_recorta_a_tamano_real() {
+        let mut project = project();
+        project.canvas.width = 1080;
+        project.canvas.height = 1920;
+        project.assets[0].width = 3840;
+        project.assets[0].height = 2160;
+        project.clips[0].fit = EditorFit::Fit;
+        let scale = (16.0 / 9.0) * (16.0 / 9.0);
+        let point = |time_sec: f64, x: f64, y: f64| EditorTransformKeyframe {
+            time_sec,
+            x,
+            y,
+            width: scale,
+            height: scale,
+            opacity: 1.0,
+        };
+        let centered = 0.5 - scale / 2.0;
+        let graph = |project: &EditorProject| {
+            let args =
+                build_editor_args(project, EditorExportQuality::High, &PathBuf::from("/tmp/s.mp4"))
+                    .unwrap();
+            let index = args.iter().position(|arg| arg == "-filter_complex").unwrap();
+            args[index + 1].clone()
+        };
+        project.clips[0].transform_keyframes =
+            (0..200).map(|i| point(i as f64 * 0.02, -0.01 * i as f64, centered)).collect();
+        let wide = graph(&project);
+        assert!(wide.contains("scale=1080:1920:force_original_aspect_ratio=increase,format=rgba,crop=1080:1920:x='clip("), "{wide}");
+        assert!(!wide.contains("geq="));
+        // Pocos `if` anidados aunque haya 200 puntos.
+        let depth = wide.split("+(").next().unwrap().matches("if(lt(t").count();
+        assert!(depth <= 10, "{depth}");
+        // Si deja ver el fondo, sigue por el camino general.
+        project.clips[0].transform_keyframes = vec![point(0.0, 0.2, centered), point(2.0, 0.0, centered)];
+        assert!(graph(&project).contains("geq="));
     }
 
     #[test]

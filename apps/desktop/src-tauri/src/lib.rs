@@ -2815,9 +2815,11 @@ async fn separate_stems(
 
 /// Análisis de privacidad: suficiente para no perder una cara que pasa rápido.
 const PRIVACY_FPS: f64 = 8.0;
+const REFRAME_FACE_FPS: f64 = 4.0;
 /// Las caras lejanas necesitan resolución: en un 4K real, a 960 se encontraba
 /// una cuarta parte de lo que se encuentra a 1920.
 const PRIVACY_LONG_SIDE: u32 = 1920;
+const REFRAME_LONG_SIDE: u32 = 960;
 
 /// Se borra al terminar, también si el trabajo falla o se cancela.
 struct TemporaryFile(Option<PathBuf>);
@@ -2996,94 +2998,143 @@ async fn enhance_faces(
     .map_err(|error| error.to_string())?
 }
 
+/// Lo que cuesta calcular del auto-reframe; el recorrido se planifica aparte
+/// porque depende del lienzo.
+#[derive(Clone, Serialize, Deserialize)]
+struct ReframeObservations {
+    faces: Vec<vc_core::VisionFrame>,
+    cuts: Vec<f64>,
+    fallback: Vec<vc_core::ReframeSample>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReframePayload {
+    #[serde(flatten)]
+    analysis: ReframeAnalysis,
+    faces_found: bool,
+    vision_installed: bool,
+}
+
+/// Recorrido del encuadre para seguir al sujeto. `view` es la parte de la
+/// imagen que cabe en el lienzo.
 #[tauri::command]
 async fn analyze_reframe(
     app: AppHandle,
+    job_id: String,
     path: String,
     start_sec: f64,
     duration_sec: f64,
-) -> Result<ReframeAnalysis, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        analyze_reframe_blocking(&app, &path, start_sec, duration_sec)
+    view: vc_core::ReframeView,
+) -> Result<ReframePayload, String> {
+    run_clip_job(app, job_id, move |job| {
+        let vision_installed = vc_core::tools::vision_runtime_installed();
+        let key = artifact_key(
+            &path,
+            &format!("reframe-v3:{start_sec:.3}:{duration_sec:.3}:{vision_installed}"),
+        )?;
+        let cache_path = cache_dir(&job.app, "reframe")?.join(format!("{key}.json"));
+        let observed = match read_json_cache::<ReframeObservations>(&cache_path) {
+            Some(cached) => cached,
+            None => {
+                let observed =
+                    observe_reframe(&job, &path, start_sec, duration_sec, vision_installed)?;
+                let _ = write_json_cache(&cache_path, &observed);
+                observed
+            }
+        };
+        Ok(ReframePayload {
+            analysis: vc_core::plan_reframe(
+                &observed.faces,
+                start_sec,
+                &observed.fallback,
+                &observed.cuts,
+                duration_sec,
+                view,
+            ),
+            faces_found: observed.faces.iter().any(|frame| !frame.boxes.is_empty()),
+            vision_installed,
+        })
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
-fn analyze_reframe_blocking(
-    app: &AppHandle,
+fn observe_reframe(
+    job: &ClipJob,
     path: &str,
     start_sec: f64,
     duration_sec: f64,
-) -> Result<ReframeAnalysis, String> {
-    let directory = cache_dir(app, "reframe")?;
-    let ai_ready = vc_core::tools::vision_worker_path().is_some();
-    let key = artifact_key(
-        path,
-        &format!(
-            "reframe-v2:{start_sec:.3}:{duration_sec:.3}:{}",
-            if ai_ready { "ai" } else { "heur" }
-        ),
-    )?;
-    let cache_path = directory.join(format!("{key}.json"));
-    if let Some(cached) = read_json_cache::<ReframeAnalysis>(&cache_path) {
-        return Ok(cached);
-    }
-    let analysis = if ai_ready {
-        let detected = probe_media_core(path).and_then(|info| {
-            let request = vc_core::VisionRequest {
-                path,
+    vision_installed: bool,
+) -> Result<ReframeObservations, String> {
+    let ffmpeg = vc_core::util::ffmpeg_bin().ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
+    let info = probe_media_core(path).map_err(|error| error.to_string())?;
+    let (cuts, faces) = thread::scope(|scope| {
+        let cuts = scope.spawn(|| {
+            let threshold = vc_core::DEFAULT_SCENE_THRESHOLD;
+            let args = vc_core::build_scdet_args(path, start_sec, duration_sec, threshold);
+            let (_, stderr) =
+                run_process_streaming(&ffmpeg, &args, &job.cancelled, &job.pid, |_| {}).map_err(
+                    |error| match error {
+                        JobError::Cancelled => CLIP_JOB_CANCELLED.to_string(),
+                        JobError::Failed(message) => message,
+                    },
+                )?;
+            let scenes = vc_core::finalize_scene_analysis(
+                &stderr,
                 start_sec,
                 duration_sec,
-                fps: 2.0,
-                long_side: 960,
-                plates: false,
-                proxy: None,
-            };
-            vc_core::vision::detect(&request, &info, &|| false, &mut |_| {})
+                threshold,
+                vc_core::DEFAULT_MIN_SHOT_SEC,
+            );
+            // Medio fotograma antes: el primero de la toma ya sale encuadrado.
+            let half_frame = 0.5 / info.video.fps.max(24.0);
+            Ok::<_, String>(
+                scenes
+                    .cuts
+                    .iter()
+                    .map(|cut| cut.time_sec - start_sec - half_frame)
+                    .collect::<Vec<f64>>(),
+            )
         });
-        match detected {
-            Ok(detected) => {
-                let mut samples: Vec<vc_core::ReframeSample> = Vec::new();
-                for frame in &detected {
-                    let Some(best) = frame
-                        .boxes
-                        .iter()
-                        .filter(|item| item.kind == vc_core::VisionKind::Face)
-                        .max_by(|left, right| left.area().total_cmp(&right.area()))
-                    else {
-                        continue;
-                    };
-                    let (cx, cy) = best.center();
-                    samples.push(vc_core::ReframeSample {
-                        time_sec: (frame.time_sec - start_sec).max(0.0),
-                        center_x: cx.clamp(0.0, 1.0),
-                        center_y: cy.clamp(0.0, 1.0),
-                        confidence: 0.9,
-                    });
-                }
-                if samples.is_empty() {
-                    analyze_reframe_core(path, start_sec, duration_sec)
-                        .map_err(|error| error.to_string())?
-                } else {
-                    ReframeAnalysis {
-                        duration_sec: if duration_sec.is_finite() && duration_sec > 0.0 {
-                            duration_sec
-                        } else {
-                            detected.last().map(|frame| frame.time_sec - start_sec).unwrap_or(0.0)
-                        },
-                        samples,
-                    }
-                }
-            }
-            Err(_) => analyze_reframe_core(path, start_sec, duration_sec)
-                .map_err(|error| error.to_string())?,
-        }
+        let faces = if vision_installed {
+            vc_core::vision::detect(
+                &vc_core::VisionRequest {
+                    path,
+                    start_sec,
+                    duration_sec,
+                    fps: REFRAME_FACE_FPS,
+                    long_side: REFRAME_LONG_SIDE,
+                    plates: false,
+                    proxy: None,
+                },
+                &info,
+                &|| job.is_cancelled(),
+                &mut job.reporter(0.0, 0.95),
+            )
+            .map_err(clip_job_error)
+        } else {
+            Ok(Vec::new())
+        };
+        let cuts = cuts
+            .join()
+            .unwrap_or_else(|_| Err("Falló el análisis de cortes.".to_string()));
+        Ok::<_, String>((cuts?, faces?))
+    })?;
+    let fallback = if vc_core::reframe_needs_fallback(&faces, start_sec, &cuts, duration_sec) {
+        analyze_reframe_core(path, start_sec, duration_sec, &cuts)
+            .map_err(|error| error.to_string())?
+            .samples
     } else {
-        analyze_reframe_core(path, start_sec, duration_sec).map_err(|error| error.to_string())?
+        Vec::new()
     };
-    let _ = write_json_cache(&cache_path, &analysis);
-    Ok(analysis)
+    if job.is_cancelled() {
+        return Err(CLIP_JOB_CANCELLED.to_string());
+    }
+    Ok(ReframeObservations {
+        faces,
+        cuts,
+        fallback,
+    })
 }
 
 /// Sigue una zona del video. Cancelable con `cancel_encode`; va emitiendo

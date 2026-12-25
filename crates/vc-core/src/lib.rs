@@ -92,7 +92,7 @@ pub use quality::{
     search_supported,
 };
 pub use reframe::{
-    REFRAME_FPS, ReframeAnalysis, ReframeSample, analyze_reframe,
+    REFRAME_FPS, ReframeAnalysis, ReframeView, ReframeSample, analyze_reframe, needs_fallback as reframe_needs_fallback, plan_reframe,
     build_reframe_args as build_reframe_extract_args,
 };
 pub use scene::{

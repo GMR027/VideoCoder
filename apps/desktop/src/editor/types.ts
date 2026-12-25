@@ -108,11 +108,15 @@ export interface ReframeSample {
   centerX: number;
   centerY: number;
   confidence: number;
+  /** Primer punto de una toma nueva: salta en vez de deslizarse. */
+  cut: boolean;
 }
 
 export interface ReframeAnalysis {
   durationSec: number;
   samples: ReframeSample[];
+  facesFound: boolean;
+  visionInstalled: boolean;
 }
 
 export interface EditorTransform {

@@ -50,6 +50,7 @@ import {
   appendStartForAudioTrack,
   audioStartForAudioTrack,
   autoReframeForBaseClip,
+  reframeView,
   defaultAudioTrackRole,
   defaultDucking,
   appendStartForTrack,
@@ -1365,13 +1366,28 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
       if (sourceSpan <= 0.05) {
         return;
       }
-      onToast("Analizando el sujeto del clip…");
+      const view = reframeView(clip, asset, current.canvas);
+      if (!view || (view.x > 0.995 && view.y > 0.995)) {
+        onToast(
+          "El lienzo ya tiene la proporción del clip. Cámbialo antes, por ejemplo a 9:16.",
+        );
+        return;
+      }
       try {
-        const analysis = await invoke<ReframeAnalysis>("analyze_reframe", {
-          path: asset.path,
-          startSec: clip.trimStartSec,
-          durationSec: sourceSpan,
-        });
+        const analysis = await runClipJob<ReframeAnalysis>(
+          "Siguiendo al sujeto…",
+          "analyze_reframe",
+          {
+            path: asset.path,
+            startSec: clip.trimStartSec,
+            durationSec: sourceSpan,
+            view,
+          },
+        );
+        if (!analysis) {
+          onToast("Auto-reframe cancelado.");
+          return;
+        }
         const result = autoReframeForBaseClip(
           clip,
           asset,
@@ -1398,13 +1414,19 @@ export const EditorView = forwardRef<EditorViewHandle, Props>(function EditorVie
           ),
         }));
         onToast(
-          `Auto-reframe aplicado con ${result.transformKeyframes.length} keyframes. Ajusta el lienzo a 9:16 para exportar vertical.`,
+          `Auto-reframe aplicado (${result.transformKeyframes.length} puntos). ${
+            analysis.facesFound
+              ? "Sigue a la persona principal."
+              : analysis.visionInstalled
+                ? "No hay caras visibles: sigue el movimiento y el color."
+                : "Sigue el movimiento y el color; con Visión local (Ajustes → Herramientas) seguiría caras."
+          }`,
         );
       } catch (error) {
         onToast(`No se pudo analizar el auto-reframe: ${String(error)}`);
       }
     },
-    [onToast, projectRef, update],
+    [onToast, projectRef, runClipJob, update],
   );
 
   const changeVideoFade = useCallback(

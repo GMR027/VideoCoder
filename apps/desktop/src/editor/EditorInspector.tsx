@@ -1547,12 +1547,11 @@ export function EditorInspector({
                 >
                   <div className="inspector-info-box">
                     <span>
-                      Sigue al sujeto del clip con análisis local de piel,
-                      bordes y movimiento. Para exportar <strong>9:16</strong>,
-                      cambia primero el lienzo a vertical (1080×1920); el
-                      auto-reframe llenará el lienzo y paneó para seguir al
-                      sujeto. Después puedes corregir keyframes a mano o
-                      activar <strong>Guías</strong> en la vista previa.
+                      Mantiene en cuadro a la persona principal y salta limpio
+                      en cada corte. Cambia antes el lienzo, por ejemplo a{" "}
+                      <strong>9:16</strong>. Después puedes corregir los puntos
+                      a mano o activar <strong>Guías</strong> en la vista
+                      previa.
                     </span>
                   </div>
                   <div className="inspector-button-row">
@@ -1587,8 +1586,7 @@ export function EditorInspector({
                     </button>
                   </div>
                   <div className="field-note">
-                    El análisis se guarda en caché por archivo y rango. El
-                    resultado es editable como cualquier keyframe.
+                    El análisis se guarda: repetirlo con otro lienzo es inmediato.
                   </div>
                 </InspectorSection>
               )}
